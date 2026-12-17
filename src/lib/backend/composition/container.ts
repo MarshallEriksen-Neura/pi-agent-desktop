@@ -17,6 +17,7 @@ import type {
   RemoteProviderSyncPort,
   SessionRepositoryPort,
   UpdaterPort,
+  WeixinPort,
   WindowPort,
   WorkspaceFsPort,
 } from "../ports";
@@ -51,6 +52,7 @@ export interface BackendPorts {
   projectCatalog: ProjectCatalogPort;
   providerAuth: ProviderAuthPort;
   remoteControl: RemoteControlPort;
+  weixin: WeixinPort;
   remoteConversations: RemoteConversationsPort;
   remoteProfiles: RemotePiProfilePort;
   remoteTerminal: RemoteTerminalPort;

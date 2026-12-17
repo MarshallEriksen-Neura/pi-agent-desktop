@@ -34,6 +34,7 @@ const entries = [
   ".tmp/backend-tests/tests/backend/all.test.js",
   ".tmp/backend-tests/tests/backend/isolated.test.js",
   ".tmp/backend-tests/tests/backend/repository-inspector.test.js",
+  ".tmp/backend-tests/tests/backend/weixin-settings.test.js",
 ];
 let failed = false;
 for (const entry of entries) {

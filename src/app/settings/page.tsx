@@ -21,6 +21,7 @@ import {
   Image as ImageIcon,
   ImageOff,
   Radio,
+  MessagesSquare,
   FileText,
   ArrowDownToLine,
   ChevronRight,
@@ -76,6 +77,7 @@ import {
 import { PetSettings } from "@/components/PetSettings";
 import { ShortcutsSettings } from "@/components/ShortcutsSettings";
 import { RemoteControlSection } from "@/components/remote-control/RemoteControlSection";
+import { WeixinSection } from "@/components/WeixinSection";
 import { RemoteAgentSettings } from "@/components/RemoteAgentSettings";
 import { ProviderAuthSection } from "@/components/provider-auth/ProviderAuthSection";
 
@@ -131,6 +133,7 @@ type SettingsCategory =
   | "runtime"
   | "accounts"
   | "remote"
+  | "weixin"
   | "advanced";
 
 /**
@@ -271,6 +274,12 @@ export default function PiSettingsPage() {
       title: t("settings.category.accounts"),
       detail: t("settings.category.accountsDetail"),
       icon: <KeyRound size={15} />,
+    },
+    {
+      id: "weixin",
+      title: t("settings.category.weixin"),
+      detail: t("settings.category.weixinDetail"),
+      icon: <MessagesSquare size={15} />,
     },
     {
       id: "remote",
@@ -630,7 +639,7 @@ export default function PiSettingsPage() {
       </InsetGroup>}
 
       {/* scope switch — mirrors `pi config` (Tab toggles global/project) */}
-      {!remoteMode && category !== "remote" && <InsetGroup
+      {!remoteMode && category !== "remote" && category !== "weixin" && <InsetGroup
         header={t("settings.scope")}
         footer={
           scope === "global"
@@ -651,7 +660,9 @@ export default function PiSettingsPage() {
         </div>
       </InsetGroup>}
 
-      {category === "remote" ? (
+      {category === "weixin" ? (
+        <WeixinSection />
+      ) : category === "remote" ? (
         <RemoteControlSection />
       ) : !remoteMode && category === "accounts" ? (
         <ProviderAuthSection />

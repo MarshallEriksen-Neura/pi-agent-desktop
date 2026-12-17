@@ -15,6 +15,7 @@ import { useExtUi } from "./ext-ui";
 import { t } from "../i18n";
 import type { GenerateTitleInput, SessionRepositoryPort, SessionScope } from "../backend/ports";
 import type { ExecutionBinding } from "../backend/ports/execution-target";
+import type { WeixinSessionFork } from "../backend/ports/weixin";
 import { getBackendKind, getPort } from "../backend/composition/container";
 import {
   readCurrentPiSessionPath,
@@ -96,6 +97,7 @@ interface SessionsStore {
   /** Re-scope history to another project (called after the workspace switches). */
   switchProject: (projectRoot: string) => Promise<void>;
   newSession: () => Promise<void>;
+  openWeixinFork: (fork: WeixinSessionFork, name: string, activateWorkspace: () => void) => Promise<void>;
   switchSession: (id: string) => Promise<void>;
   renameSession: (id: string, name: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
@@ -797,8 +799,12 @@ async function ensureTaskStarted(
   let binding = opts.executionBinding;
   let attachAfter: number | undefined;
   if (binding !== undefined && binding.kind === "ssh") {
-    const prepared = await prepareRemoteBinding(binding, (next) =>
-      persistExecutionBinding(taskId, next),
+    const prepared = await prepareRemoteBinding(
+      binding,
+      (next) => persistExecutionBinding(taskId, next),
+      undefined,
+      undefined,
+      opts.resumePath,
     );
     const completed = prepared.binding;
     binding = completed;
@@ -1056,6 +1062,40 @@ export const useSessions = create<SessionsStore>((set, get) => ({
     await flushSave();
     releaseIdleTask(activeId);
     await startFresh(projectRoot);
+  },
+
+  openWeixinFork: async ({ projectRoot, executionBinding, sessionPath }, name, activateWorkspace) => {
+    const scope = executionScopeKey(executionBinding, projectRoot);
+    const meta = {
+      ...createMeta(scope, executionBinding),
+      name,
+      sessionPath,
+    };
+    await flushSave();
+    // Keep the fork in desktop history even when the Pi connection needs a retry.
+    await backendSave(meta, []);
+    const current = get();
+    if (current.initialized && current.projectRoot === scope &&
+      sameExecutionScope(current.executionBinding, executionBinding)) {
+      set({ sessions: [meta, ...current.sessions] });
+    } else {
+      const sessions = await backendList(scope, executionBinding);
+      resetTaskRegistry();
+      set({
+        initialized: true,
+        projectRoot: scope,
+        sessions: [meta, ...sessions.filter((session) => session.id !== meta.id)],
+        trashedSessions: [],
+        trashLoaded: false,
+        activeId: null,
+        executionBinding,
+      });
+      sessions.forEach((session) => setSessionTitle(session.id, session.name));
+      announceExecutionTarget(executionBinding);
+    }
+    setSessionTitle(meta.id, name);
+    activateWorkspace();
+    await get().switchSession(meta.id);
   },
 
   switchSession: async (id) => {

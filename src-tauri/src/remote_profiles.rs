@@ -26,6 +26,8 @@ const LAUNCHER_PATH_SENTINEL: &str = "-";
 const LAUNCHER_PROTOCOL_VERSION: u32 = 1;
 /// Embedded so the installed launcher cannot drift from this build.
 const LAUNCHER_SOURCE: &str = include_str!("../../remote-launcher/pi-desktop-launcher");
+const WEIXIN_QUESTIONNAIRE_SOURCE: &str =
+    include_str!("weixin/interaction/weixin-questionnaire.js");
 const SSH_CONNECT_TIMEOUT_OPTION: &str = "ConnectTimeout=15";
 /// `ConnectTimeout` only covers dialing. Without a liveness probe on the
 /// established channel, a network partition leaves the local `ssh` blocked on a
@@ -286,7 +288,7 @@ struct CapabilitiesReply {
 
 /// This build's embedded launcher revision. Must equal `launcherRevision` in
 /// `remote-launcher/pi-desktop-launcher`; a test pins the two together.
-const LAUNCHER_REVISION: u32 = 28;
+const LAUNCHER_REVISION: u32 = 30;
 /// The task-state version this build's launcher reads and writes.
 const LAUNCHER_STATUS_VERSION: u32 = 1;
 
@@ -311,6 +313,8 @@ struct LauncherPayload<'a> {
     /// Only present for `--start-detached`; the run payload has no task.
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_task_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    weixin_questionnaire: bool,
 }
 
 /// `--attach`'s payload is its own shape: it addresses a task rather than describing
@@ -749,6 +753,23 @@ pub fn ssh_launch_spec(
     binding: &ExecutionBinding,
     resume_path: Option<&str>,
 ) -> Result<LaunchSpec, String> {
+    ssh_launch_spec_with_questionnaire(profile, binding, resume_path, false)
+}
+
+pub(crate) fn ssh_weixin_launch_spec(
+    profile: &RemotePiProfile,
+    binding: &ExecutionBinding,
+    resume_path: Option<&str>,
+) -> Result<LaunchSpec, String> {
+    ssh_launch_spec_with_questionnaire(profile, binding, resume_path, true)
+}
+
+fn ssh_launch_spec_with_questionnaire(
+    profile: &RemotePiProfile,
+    binding: &ExecutionBinding,
+    resume_path: Option<&str>,
+    weixin_questionnaire: bool,
+) -> Result<LaunchSpec, String> {
     let ExecutionBinding::Ssh {
         remote_cwd,
         launcher_protocol_version,
@@ -770,6 +791,7 @@ pub fn ssh_launch_spec(
         *launcher_protocol_version,
         resume_path,
         None,
+        weixin_questionnaire,
     )?;
     Ok(ssh_spec_for(
         &profile.ssh_host,
@@ -832,6 +854,15 @@ pub fn ssh_start_detached_spec(
     binding: &ExecutionBinding,
     resume_path: Option<&str>,
 ) -> Result<LaunchSpec, String> {
+    ssh_start_detached_spec_with_questionnaire(profile, binding, resume_path, false)
+}
+
+fn ssh_start_detached_spec_with_questionnaire(
+    profile: &RemotePiProfile,
+    binding: &ExecutionBinding,
+    resume_path: Option<&str>,
+    weixin_questionnaire: bool,
+) -> Result<LaunchSpec, String> {
     let ExecutionBinding::Ssh {
         remote_cwd,
         launcher_protocol_version,
@@ -854,6 +885,7 @@ pub fn ssh_start_detached_spec(
         *launcher_protocol_version,
         resume_path,
         Some(task_id),
+        weixin_questionnaire,
     )?;
     Ok(ssh_spec_for(
         &profile.ssh_host,
@@ -977,6 +1009,7 @@ fn encode_launcher_payload(
     protocol_version: u32,
     resume_path: Option<&str>,
     remote_task_id: Option<&str>,
+    weixin_questionnaire: bool,
 ) -> Result<String, String> {
     let resume_path = resume_path.filter(|path| !path.is_empty());
     if let Some(path) = resume_path {
@@ -997,6 +1030,7 @@ fn encode_launcher_payload(
         pi_executable,
         resume_path,
         remote_task_id,
+        weixin_questionnaire,
     };
     Ok(STANDARD
         .encode(serde_json::to_vec(&payload).map_err(|e| format!("encode launcher payload: {e}"))?))
@@ -2016,37 +2050,42 @@ pub async fn remote_task_stop(
 ) -> Result<RemoteTaskReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let profile = load_profile(&profile_id)?;
-        validate_remote_task_id(&remote_task_id)?;
-        let spec = ssh_task_spec(&profile, RemoteTaskMode::Stop, Some(&remote_task_id))?;
-        // Up to a 5s stop-confirmation wait on the far side, plus the round trip.
-        let reply = one_line_reply(&spec, STOP_TIMEOUT, &profile.launcher_path)?;
-        if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-            let code = reply
-                .get("errorCode")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("remoteStopFailed");
-            // Stopping something already gone is the desired end state, not an error.
-            if code == "taskNotFound" {
-                return Ok(RemoteTaskReport {
-                    remote_task_id,
-                    state: "exited".into(),
-                    stale: false,
-                    exists: false,
-                    pid: None,
-                    pi_alive: false,
-                    exit_code: None,
-                    stop_requested_at: None,
-                    stop_confirmed_at: None,
-                    base_sequence: None,
-                    next_sequence: None,
-                });
-            }
-            return Err(code.to_owned());
-        }
-        Ok(task_report(&remote_task_id, &reply))
+        stop_task_on_profile(&profile, &remote_task_id)
     })
     .await
     .map_err(|error| format!("remote task stop failed: {error}"))?
+}
+
+pub(crate) fn stop_task_on_profile(
+    profile: &RemotePiProfile,
+    remote_task_id: &str,
+) -> Result<RemoteTaskReport, String> {
+    validate_remote_task_id(remote_task_id)?;
+    let spec = ssh_task_spec(profile, RemoteTaskMode::Stop, Some(remote_task_id))?;
+    let reply = one_line_reply(&spec, STOP_TIMEOUT, &profile.launcher_path)?;
+    if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(task_report(remote_task_id, &reply));
+    }
+    let code = reply
+        .get("errorCode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("remoteStopFailed");
+    if code != "taskNotFound" {
+        return Err(code.to_owned());
+    }
+    Ok(RemoteTaskReport {
+        remote_task_id: remote_task_id.to_owned(),
+        state: "exited".into(),
+        stale: false,
+        exists: false,
+        pid: None,
+        pi_alive: false,
+        exit_code: None,
+        stop_requested_at: None,
+        stop_confirmed_at: None,
+        base_sequence: None,
+        next_sequence: None,
+    })
 }
 
 /// Opportunistic housekeeping: reap orphans and expired task directories.
@@ -2114,11 +2153,20 @@ pub fn send_to_remote_task(
     idempotency_key: Option<&str>,
 ) -> Result<bool, String> {
     let profile = load_profile(profile_id)?;
+    send_to_task_on_profile(&profile, remote_task_id, line, idempotency_key)
+}
+
+pub(crate) fn send_to_task_on_profile(
+    profile: &RemotePiProfile,
+    remote_task_id: &str,
+    line: &str,
+    idempotency_key: Option<&str>,
+) -> Result<bool, String> {
     if profile.lifecycle != LIFECYCLE_DETACHED {
         return Err("remote send requires a detached remote profile".into());
     }
     validate_remote_task_id(remote_task_id)?;
-    let spec = ssh_task_spec(&profile, RemoteTaskMode::Send, Some(remote_task_id))?;
+    let spec = ssh_task_spec(profile, RemoteTaskMode::Send, Some(remote_task_id))?;
     // pi reads newline-delimited JSON, and the launcher forwards stdin verbatim, so the
     // terminator has to be here rather than assumed downstream.
     let body = match idempotency_key {
@@ -2176,8 +2224,9 @@ pub fn send_to_remote_task(
 }
 
 /// The launcher's `--status` reply for one task, reduced to what the desktop acts on.
-struct RemoteTaskStatus {
-    state: String,
+pub(crate) struct RemoteTaskStatus {
+    pub(crate) state: String,
+    pub(crate) pi_alive: bool,
     pid: Option<i64>,
     supervisor_pid: Option<i64>,
     started_at: Option<i64>,
@@ -2187,7 +2236,7 @@ struct RemoteTaskStatus {
 
 /// `--status <id>`. `Ok(None)` means the task genuinely does not exist — distinct from
 /// an error, because a spent id and an unreachable host need different handling.
-fn read_remote_task(
+pub(crate) fn read_remote_task(
     profile: &RemotePiProfile,
     task_id: &str,
 ) -> Result<Option<RemoteTaskStatus>, String> {
@@ -2210,6 +2259,10 @@ fn read_remote_task(
             .and_then(serde_json::Value::as_u64)
     };
     Ok(Some(RemoteTaskStatus {
+        pi_alive: task
+            .get("piAlive")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         state: task
             .get("state")
             .and_then(serde_json::Value::as_str)
@@ -2255,6 +2308,66 @@ fn one_line_reply(
     serde_json::from_str(line.trim()).map_err(|error| format!("invalid task reply: {error}"))
 }
 
+/// Copy a completed Weixin transcript on the bound SSH host.
+pub(crate) fn fork_weixin_session(
+    binding: &ExecutionBinding,
+    path: &str,
+) -> Result<String, &'static str> {
+    let ExecutionBinding::Ssh {
+        profile_id,
+        remote_cwd,
+        ..
+    } = binding
+    else {
+        return Err("forkUnavailable");
+    };
+    let profile = load_profile(profile_id).map_err(|_| "target")?;
+    let mut validation_profile = profile.clone();
+    validation_profile.lifecycle = LIFECYCLE_ATTACHED.to_owned();
+    validate_binding(&validation_profile, binding).map_err(|_| "target")?;
+    validate_remote_path(path, "session transcript").map_err(|_| "forkUnavailable")?;
+    let capabilities = probe_launcher_capabilities(&profile.ssh_host, &profile.launcher_path)
+        .map_err(|_| "forkNetwork")?;
+    if capabilities.error_code.is_some() {
+        return Err("forkNetwork");
+    }
+    if !capabilities
+        .capabilities
+        .iter()
+        .any(|cap| cap == "pi-session-fork-v1")
+    {
+        return Err("forkUpgrade");
+    }
+    let payload = serde_json::json!({
+        "protocolVersion": LAUNCHER_PROTOCOL_VERSION,
+        "cwd": remote_cwd,
+        "resumePath": path,
+    });
+    let encoded = STANDARD.encode(serde_json::to_vec(&payload).map_err(|_| "forkUnavailable")?);
+    let spec = ssh_spec_for(
+        &profile.ssh_host,
+        &profile.launcher_path,
+        "--fork-session",
+        &encoded,
+        ConnectionReuse::Dedicated,
+    );
+    let response = one_line_reply(&spec, WORKSPACE_TIMEOUT, &profile.launcher_path)
+        .map_err(|_| "forkNetwork")?;
+    if response["ok"] != true {
+        return Err(match response["errorCode"].as_str() {
+            Some("sessionForkFailed") => "forkStorage",
+            _ => "forkUnavailable",
+        });
+    }
+    let session_path = response["sessionPath"].as_str().ok_or("forkUnavailable")?;
+    validate_remote_path(session_path, "forked session transcript")
+        .map_err(|_| "forkUnavailable")?;
+    if session_path == path || !session_path.ends_with(".jsonl") {
+        return Err("forkUnavailable");
+    }
+    Ok(session_path.to_owned())
+}
+
 /// What a detached task looks like to the desktop after `remote_task_ensure`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2284,6 +2397,7 @@ pub async fn remote_task_ensure(
     previous_task_id: Option<String>,
     remote_cwd: String,
     resume_path: Option<String>,
+    profile_revision: Option<u64>,
 ) -> Result<RemoteTaskHandle, String> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_remote_task(
@@ -2292,6 +2406,7 @@ pub async fn remote_task_ensure(
             previous_task_id.as_deref(),
             &remote_cwd,
             resume_path.as_deref(),
+            profile_revision,
         )
     })
     .await
@@ -2304,8 +2419,55 @@ fn ensure_remote_task(
     previous_task_id: Option<&str>,
     remote_cwd: &str,
     resume_path: Option<&str>,
+    profile_revision: Option<u64>,
 ) -> Result<RemoteTaskHandle, String> {
     let profile = load_profile(profile_id)?;
+    if profile_revision.is_some_and(|revision| revision != profile.revision) {
+        return Err("remote profile revision changed".to_owned());
+    }
+    ensure_task_on_profile(
+        &profile,
+        remote_task_id,
+        previous_task_id,
+        remote_cwd,
+        resume_path,
+    )
+}
+
+fn ensure_task_on_profile(
+    profile: &RemotePiProfile,
+    remote_task_id: &str,
+    previous_task_id: Option<&str>,
+    remote_cwd: &str,
+    resume_path: Option<&str>,
+) -> Result<RemoteTaskHandle, String> {
+    ensure_task_with_questionnaire(
+        profile,
+        remote_task_id,
+        previous_task_id,
+        remote_cwd,
+        resume_path,
+        false,
+    )
+}
+
+pub(crate) fn ensure_weixin_task_on_profile(
+    profile: &RemotePiProfile,
+    remote_task_id: &str,
+    remote_cwd: &str,
+    resume_path: Option<&str>,
+) -> Result<RemoteTaskHandle, String> {
+    ensure_task_with_questionnaire(profile, remote_task_id, None, remote_cwd, resume_path, true)
+}
+
+fn ensure_task_with_questionnaire(
+    profile: &RemotePiProfile,
+    remote_task_id: &str,
+    previous_task_id: Option<&str>,
+    remote_cwd: &str,
+    resume_path: Option<&str>,
+    weixin_questionnaire: bool,
+) -> Result<RemoteTaskHandle, String> {
     if profile.lifecycle != LIFECYCLE_DETACHED {
         return Err("remote task setup requires a detached remote profile".into());
     }
@@ -2319,7 +2481,7 @@ fn ensure_remote_task(
         }
     }
 
-    if let Some(task) = read_remote_task(&profile, task_id)? {
+    if let Some(task) = read_remote_task(profile, task_id)? {
         return Ok(RemoteTaskHandle {
             remote_task_id: task_id.to_owned(),
             state: task.state,
@@ -2342,7 +2504,12 @@ fn ensure_remote_task(
         remote_task_id: Some(task_id.to_owned()),
         remote_task_pending: true,
     };
-    let spec = ssh_start_detached_spec(&profile, &binding, resume_path)?;
+    let spec = ssh_start_detached_spec_with_questionnaire(
+        profile,
+        &binding,
+        resume_path,
+        weixin_questionnaire,
+    )?;
     let reply = one_line_reply(&spec, WORKSPACE_TIMEOUT, &profile.launcher_path)?;
     if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         let code = reply
@@ -2352,7 +2519,7 @@ fn ensure_remote_task(
         // A concurrent retry may win after the status probe. Recover by reading the
         // exact same id; never mint or redirect to another process here.
         if code == "taskAlreadyRunning" {
-            if let Some(task) = read_remote_task(&profile, task_id)? {
+            if let Some(task) = read_remote_task(profile, task_id)? {
                 return Ok(RemoteTaskHandle {
                     remote_task_id: task_id.to_owned(),
                     state: task.state,
@@ -2627,11 +2794,12 @@ fn run_remote_management(
     });
     let body = serde_json::to_string(&envelope)
         .map_err(|error| format!("cannot encode remote management request: {error}"))?;
-    let request_limit = if request.get("operation").and_then(serde_json::Value::as_str) == Some("writeMcpConfig") {
-        2 * 1024 * 1024
-    } else {
-        MANAGEMENT_REQUEST_MAX_BYTES
-    };
+    let request_limit =
+        if request.get("operation").and_then(serde_json::Value::as_str) == Some("writeMcpConfig") {
+            2 * 1024 * 1024
+        } else {
+            MANAGEMENT_REQUEST_MAX_BYTES
+        };
     if body.len() > request_limit {
         return Err("remote management request exceeded its size limit".into());
     }
@@ -2728,9 +2896,16 @@ pub async fn remote_pi_management_request(
             .and_then(serde_json::Value::as_str)
             .ok_or("remote management request has no operation")?;
         let timeout = match operation {
-            "inspect" | "readSkillSource" | "inspectModels" | "fetchProviderModels" | "inspectMcp" | "readMcpConfig" | "discoverMcpSources" => MANAGEMENT_INSPECT_TIMEOUT,
+            "inspect"
+            | "readSkillSource"
+            | "inspectModels"
+            | "fetchProviderModels"
+            | "inspectMcp"
+            | "readMcpConfig"
+            | "discoverMcpSources" => MANAGEMENT_INSPECT_TIMEOUT,
             "browseSkillSource" => MANAGEMENT_BROWSE_TIMEOUT,
-            "mutatePackage" | "mutateSkill" | "mutateModels" | "setEnabledModels" | "writeMcpConfig" => MANAGEMENT_MUTATION_TIMEOUT,
+            "mutatePackage" | "mutateSkill" | "mutateModels" | "setEnabledModels"
+            | "writeMcpConfig" => MANAGEMENT_MUTATION_TIMEOUT,
             _ => {
                 return Err(format!(
                     "unsupported remote management operation `{operation}`"
@@ -2742,17 +2917,35 @@ pub async fn remote_pi_management_request(
             "readMcpConfig" | "discoverMcpSources" => Some("pi-mcp-config-read-v1"),
             "writeMcpConfig" => Some("pi-mcp-config-write-v1"),
             "inspectModels" | "fetchProviderModels" => Some("pi-models-read-v1"),
-            "mutateModels" if request.get("changes").and_then(serde_json::Value::as_array)
-                .is_some_and(|changes| changes.iter().any(|change| change.get("kind")
-                    .and_then(serde_json::Value::as_str) == Some("provider.apiKey"))) => Some("pi-models-credentials-v1"),
+            "mutateModels"
+                if request
+                    .get("changes")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|changes| {
+                        changes.iter().any(|change| {
+                            change.get("kind").and_then(serde_json::Value::as_str)
+                                == Some("provider.apiKey")
+                        })
+                    }) =>
+            {
+                Some("pi-models-credentials-v1")
+            }
             "mutateModels" | "setEnabledModels" => Some("pi-models-mutate-v1"),
             _ => None,
         };
         if let Some(required) = required_capability {
             let probe = probe_launcher_capabilities(&profile.ssh_host, &profile.launcher_path)?;
-            if let Some(error) = probe.error { return Err(error); }
-            if !probe.capabilities.iter().any(|capability| capability == required) {
-                return Err(format!("launcher-upgrade-required: remote launcher does not support {required}"));
+            if let Some(error) = probe.error {
+                return Err(error);
+            }
+            if !probe
+                .capabilities
+                .iter()
+                .any(|capability| capability == required)
+            {
+                return Err(format!(
+                    "launcher-upgrade-required: remote launcher does not support {required}"
+                ));
             }
         }
         run_remote_management(&profile, Some(&remote_cwd), request, timeout)
@@ -2775,7 +2968,7 @@ pub async fn remote_profile_capabilities(id: String) -> Result<LauncherCapabilit
     .map_err(|error| format!("remote capability probe failed: {error}"))?
 }
 
-fn ssh_options() -> &'static [&'static str] {
+pub(crate) fn ssh_options() -> &'static [&'static str] {
     &[
         "-T",
         "-o",
@@ -3059,18 +3252,24 @@ fn check_readiness(
         checks: Vec::new(),
     };
 
-    let encoded =
-        match encode_launcher_payload(remote_cwd, pi_executable, protocol_version, None, None) {
-            Ok(value) => value,
-            Err(error) => {
-                report.checks.push(RemoteReadinessCheck::failed(
-                    CHECK_SSH,
-                    "invalid_payload",
-                    error,
-                ));
-                return finish_report(report);
-            }
-        };
+    let encoded = match encode_launcher_payload(
+        remote_cwd,
+        pi_executable,
+        protocol_version,
+        None,
+        None,
+        false,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            report.checks.push(RemoteReadinessCheck::failed(
+                CHECK_SSH,
+                "invalid_payload",
+                error,
+            ));
+            return finish_report(report);
+        }
+    };
     // The target switch's first hop, and the natural moment to stand the shared master
     // up: everything the user does next on this host rides on it.
     ensure_control_master(host);
@@ -3589,10 +3788,15 @@ fn install_launcher_to(
         .arg("pi-desktop-launcher-install")
         .arg(shell_quote(&requested));
 
+    let source = LAUNCHER_SOURCE.replacen(
+        "__PI_DESKTOP_QUESTIONNAIRE_SOURCE__",
+        &STANDARD.encode(WEIXIN_QUESTIONNAIRE_SOURCE),
+        1,
+    );
     let output = run_bounded_command(
         &spec,
         INSTALL_TIMEOUT,
-        Some(LAUNCHER_SOURCE),
+        Some(&source),
         PREFLIGHT_OUTPUT_MAX_BYTES,
     )?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -3684,17 +3888,16 @@ pub fn ssh_config_hosts() -> Result<Vec<String>, String> {
     Ok(hosts)
 }
 
-struct BoundedCommandOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
+pub(crate) struct BoundedCommandOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
     stderr: Vec<u8>,
-    timed_out: bool,
+    pub(crate) timed_out: bool,
 }
 
 /// Runs one short-lived `ssh` command with bounded output and a hard deadline.
-/// `stdin_body` is written and the pipe closed before output is collected, which
-/// is how the launcher installer receives the script body.
-fn run_bounded_command(
+/// Write stdin concurrently so a stalled SSH peer cannot bypass the deadline.
+pub(crate) fn run_bounded_command(
     spec: &LaunchSpec,
     timeout: Duration,
     stdin_body: Option<&str>,
@@ -3716,13 +3919,13 @@ fn run_bounded_command(
     let mut child = command
         .spawn()
         .map_err(|error| format!("ssh failed to start: {error}"))?;
-    if let Some(body) = stdin_body {
+    let stdin_writer = if let Some(body) = stdin_body {
         let mut stdin = child.stdin.take().ok_or("ssh stdin was unavailable")?;
-        // Dropping the handle closes the pipe, which the remote `cat` needs.
-        stdin
-            .write_all(body.as_bytes())
-            .map_err(|error| format!("cannot write to ssh stdin: {error}"))?;
-    }
+        let bytes = body.as_bytes().to_vec();
+        Some(thread::spawn(move || stdin.write_all(&bytes)))
+    } else {
+        None
+    };
     let stdout = child.stdout.take().ok_or("ssh stdout was unavailable")?;
     let stderr = child.stderr.take().ok_or("ssh stderr was unavailable")?;
     let stdout_reader = thread::spawn(move || {
@@ -3758,6 +3961,14 @@ fn run_bounded_command(
         thread::sleep(Duration::from_millis(25));
     };
 
+    if let Some(writer) = stdin_writer {
+        let result = writer
+            .join()
+            .map_err(|_| "ssh stdin writer panicked".to_owned())?;
+        if status.success() && !timed_out {
+            result.map_err(|error| format!("cannot write to ssh stdin: {error}"))?;
+        }
+    }
     let stdout = stdout_reader
         .join()
         .map_err(|_| "ssh stdout reader panicked".to_owned())?

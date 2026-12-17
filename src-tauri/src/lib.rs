@@ -17,6 +17,7 @@ mod repository;
 mod skills_cli;
 mod typesafe;
 mod updater;
+mod weixin;
 mod wsl;
 
 #[cfg(all(test, windows))]
@@ -96,6 +97,7 @@ fn shutdown_backend_claimed(app: &AppHandle) {
     }
     // Stop the remote listener and cancel remote runtimes before the desktop
     // Pi process is terminated by the coordinator below.
+    app.state::<weixin::Channel>().shutdown();
     app.state::<RemoteControlState>().shutdown();
     app.state::<remote_terminal::RemoteTerminalState>()
         .shutdown();
@@ -350,11 +352,27 @@ pub fn run() {
         .manage(PiProc::default())
         .manage(BackendLifecycle::default())
         .manage(RemoteControlState::default())
+        .manage(weixin::Channel::default())
+        .manage(weixin::server::Manager::default())
         .manage(remote_terminal::RemoteTerminalState::default())
         .manage(provider_auth::ProviderAuthState::default())
         .manage(remote_provider_sync::RemoteProviderSyncState::default())
         .manage(chat_store::ChatDb::default())
         .invoke_handler(tauri::generate_handler![
+            weixin::weixin_targets,
+            weixin::weixin_connect,
+            weixin::weixin_pin,
+            weixin::weixin_pause,
+            weixin::weixin_resume,
+            weixin::weixin_configure,
+            weixin::weixin_history,
+            weixin::weixin_fork_session,
+            weixin::weixin_status,
+            weixin::desktop_worker::weixin_desktop_worker_configure,
+            weixin::weixin_reply_to_question,
+            weixin::weixin_set_power_mode,
+            weixin::server::weixin_server_manage,
+            weixin::weixin_disconnect,
             chat_store::chat_sessions_list,
             chat_store::chat_session_load,
             chat_store::chat_session_save,
@@ -461,6 +479,9 @@ pub fn run() {
             app_quit
         ])
         .setup(|app| {
+            if let Ok(root) = app.path().app_data_dir() {
+                app.state::<weixin::Channel>().start(root.join("weixin"));
+            }
             if let Err(e) = app
                 .state::<RemoteControlState>()
                 .restore_on_startup(app.handle())

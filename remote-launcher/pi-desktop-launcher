@@ -5,6 +5,14 @@ set -eu
 
 mode=${1:-}
 payload=${2:-}
+# The desktop installer replaces this marker with a base64 copy of its bundled
+# extension. Uninstalled copies of this template still support ordinary Pi RPC.
+questionnaire_source='__PI_DESKTOP_QUESTIONNAIRE_SOURCE__'
+questionnaire_capability=''
+case "$questionnaire_source" in
+  __*) questionnaire_source='' ;;
+  *) questionnaire_capability=',"weixin-questionnaire-v1"' ;;
+esac
 
 # Answered in `sh`, before any node discovery, and deliberately first: a desktop
 # needs to know what this launcher supports even when node is missing or broken,
@@ -36,7 +44,7 @@ if [ "$mode" = "--capabilities" ]; then
     printf '%s\n' 'capabilities_invalid_arguments' >&2
     exit 64
   fi
-  printf '%s\n' '{"launcherProtocolVersion":1,"launcherRevision":28,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1"]}'
+  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":30,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1"' "$questionnaire_capability" ']}'
   exit 0
 fi
 
@@ -79,7 +87,7 @@ elif [ "$mode" = "--stop" ] || [ "$mode" = "--send" ]; then
 elif [ "$mode" = "--run" ] || [ "$mode" = "--preflight" ] || \
      [ "$mode" = "--start-detached" ] || [ "$mode" = "--supervise" ] || \
      [ "$mode" = "--attach" ] || [ "$mode" = "--workspace" ] || \
-     [ "$mode" = "--repository" ]; then
+     [ "$mode" = "--repository" ] || [ "$mode" = "--fork-session" ]; then
   if [ "$#" -ne 2 ] || [ -z "$payload" ]; then
     printf '%s\n' 'missing launcher payload' >&2
     exit 64
@@ -141,11 +149,30 @@ fi
 
 export PI_DESKTOP_LAUNCHER_PAYLOAD="$decoded"
 export PI_DESKTOP_LAUNCHER_MODE="$mode"
+export PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE=''
+case "$mode" in
+  --run|--supervise) export PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE="$questionnaire_source" ;;
+esac
 # `--start-detached` re-enters this same file as `--supervise`, so it needs its own
 # path. `node -e` leaves nothing useful in argv, but `sh` still has $0.
 export PI_DESKTOP_LAUNCHER_SELF="$0"
 exec node -e 'eval(require("node:fs").readFileSync(3, "utf8"))' 3<<'__PI_DESKTOP_NODE__'
 const { spawn } = require("node:child_process");
+
+function addWeixinQuestionnaire(enabled, args, parentDirectory) {
+  const source = process.env.PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE;
+  delete process.env.PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE;
+  if (!enabled || !source) return;
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const directory = fs.mkdtempSync(path.join(parentDirectory, "pi-weixin-extension-"));
+  process.once("exit", () => {
+    try { fs.rmSync(directory, { recursive: true, force: true }); } catch { /* best effort */ }
+  });
+  const filename = path.join(directory, "weixin-questionnaire.js");
+  fs.writeFileSync(filename, Buffer.from(source, "base64"), { flag: "wx", mode: 0o600 });
+  args.push("--extension", filename);
+}
 
 const PREFLIGHT_TIMEOUT_MS = 10_000;
 const MAX_DIAGNOSTIC_BYTES = 16 * 1024;
@@ -3216,12 +3243,144 @@ if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--manage") runManagement();
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--provider-sync") runProviderSync();
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--workspace") runWorkspaceMode();
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--repository") runRepositoryMode();
+else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--fork-session") runSessionForkMode();
 else if (TASK_MODES.includes(process.env.PI_DESKTOP_LAUNCHER_MODE)) runTaskMode();
 else runLauncherMode();
 
 function fail(message, code = 65) {
   process.stderr.write(`${message}\n`);
   process.exit(code);
+}
+
+// Copy a settled transcript without starting Pi or loading its extensions.
+// The new desktop session and the Weixin session can then append independently.
+function runSessionForkMode() {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { homedir } = require("node:os");
+  const { randomUUID } = require("node:crypto");
+  const { fileURLToPath } = require("node:url");
+  const MAX_SESSION_BYTES = 32 * 1024 * 1024;
+  const MAX_SETTINGS_BYTES = 1024 * 1024;
+  const validPath = (value) => typeof value === "string" && value.startsWith("/") &&
+    Buffer.byteLength(value) <= MAX_WORKSPACE_PATH_BYTES && !/[\u0000-\u001f\u007f]/.test(value);
+  let temporary;
+  let reply;
+  let errorCode = "invalidSessionPath";
+  const readBounded = (file, limit, rejectSymlink = false) => {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) |
+      (rejectSymlink ? fs.constants.O_NOFOLLOW ?? 0 : 0);
+    const fd = fs.openSync(file, flags);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) throw new Error("invalidSessionPath");
+      if (stat.size > limit) throw new RangeError();
+      const bytes = Buffer.alloc(stat.size + 1);
+      let count = 0;
+      while (count < bytes.length) {
+        const read = fs.readSync(fd, bytes, count, bytes.length - count, null);
+        if (read === 0) break;
+        count += read;
+      }
+      const latest = fs.fstatSync(fd);
+      if (count !== stat.size || latest.size !== stat.size || latest.mtimeMs !== stat.mtimeMs ||
+          latest.ctimeMs !== stat.ctimeMs) throw new Error("fileChanged");
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count));
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  const readSessionDir = (settings) => {
+    try {
+      const value = JSON.parse(readBounded(settings, MAX_SETTINGS_BYTES))?.sessionDir;
+      if (value !== undefined && value !== null && typeof value !== "string") throw new Error();
+      return value;
+    } catch (error) {
+      if (error.code === "ENOENT" || error instanceof SyntaxError) return undefined;
+      throw error;
+    }
+  };
+  const resolveConfigPath = (value, cwd) => {
+    if (value === "~") return homedir();
+    if (value.startsWith("~/")) return path.join(homedir(), value.slice(2));
+    if (value.startsWith("file://")) return fileURLToPath(value);
+    return path.resolve(cwd, value);
+  };
+  try {
+    const raw = process.env.PI_DESKTOP_LAUNCHER_PAYLOAD ?? "";
+    if (Buffer.byteLength(raw) > 20 * 1024) throw new Error();
+    const request = JSON.parse(raw);
+    if (request?.protocolVersion !== 1 || !validPath(request.cwd) || !validPath(request.resumePath) ||
+        path.extname(request.resumePath) !== ".jsonl") throw new Error();
+    const cwd = fs.realpathSync(request.cwd);
+    if (!fs.statSync(cwd).isDirectory()) throw new Error();
+
+    const env = projectAgentEnvironment(cwd);
+    const agent = resolveConfigPath(env.PI_CODING_AGENT_DIR || "~/.pi/agent", cwd);
+    let settings = env.PI_CODING_AGENT_SESSION_DIR;
+    if (!settings) {
+      const projectSetting = readSessionDir(path.join(cwd, ".pi", "settings.json"));
+      settings = projectSetting === undefined
+        ? readSessionDir(path.join(agent, "settings.json"))
+        : projectSetting;
+    }
+    const encodedCwd = cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
+    const sessionDir = fs.realpathSync(settings
+      ? resolveConfigPath(settings, cwd)
+      : path.join(agent, "sessions", "--" + encodedCwd + "--"));
+    const source = fs.realpathSync(request.resumePath);
+    if (path.dirname(source) !== sessionDir || path.extname(source) !== ".jsonl" ||
+        fs.lstatSync(request.resumePath).isSymbolicLink()) throw new Error();
+
+    errorCode = "invalidSession";
+    let transcript;
+    try {
+      transcript = readBounded(source, MAX_SESSION_BYTES, true);
+    } catch (error) {
+      if (error instanceof RangeError) errorCode = "sessionTooLarge";
+      throw error;
+    }
+    const newline = transcript.indexOf("\n");
+    if (newline < 1 || !transcript.endsWith("\n")) throw new Error();
+    const header = JSON.parse(transcript.slice(0, newline));
+    if (header?.type !== "session" || ![1, 2, 3].includes(header.version) ||
+        typeof header.id !== "string" || !header.id ||
+        !path.isAbsolute(header.cwd ?? "") || fs.realpathSync(header.cwd) !== cwd) throw new Error();
+    const body = transcript.slice(newline + 1);
+    if (!body.trim()) throw new Error();
+    for (let start = 0, end; start < body.length; start = end + 1) {
+      end = body.indexOf("\n", start);
+      const entry = JSON.parse(body.slice(start, end));
+      if (typeof entry?.type !== "string" || entry.type === "session") throw new Error();
+    }
+
+    errorCode = "sessionForkFailed";
+    const id = randomUUID();
+    const timestamp = new Date().toISOString();
+    const candidate = path.join(sessionDir, timestamp.replace(/[:.]/g, "-") + "_" + id + ".jsonl");
+    const pending = path.join(sessionDir, ".fork-" + id + ".tmp");
+    const fd = fs.openSync(pending, "wx", 0o600);
+    temporary = pending;
+    try {
+      const next = { type: "session", version: header.version, id, timestamp, cwd, parentSession: source };
+      fs.writeFileSync(fd, JSON.stringify(next) + "\n");
+      fs.writeFileSync(fd, body);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // Publish the complete file with an exclusive operation. Another fork
+    // cannot replace it or see a partially written transcript.
+    fs.linkSync(temporary, candidate);
+    reply = { ok: true, sessionPath: candidate };
+  } catch {
+    reply = { ok: false, errorCode };
+  } finally {
+    if (temporary) {
+      try { fs.unlinkSync(temporary); } catch {}
+    }
+  }
+  taskReply(reply);
 }
 
 /** Run and preflight: the original V1 surface, now explicitly not reachable
@@ -3260,6 +3419,7 @@ function runLauncherMode() {
     payload.protocolVersion !== 1 ||
     (!cwdOptional && !validRemotePath(payload.cwd)) ||
     !validExecutable(payload.piExecutable) ||
+    (payload.weixinQuestionnaire !== undefined && typeof payload.weixinQuestionnaire !== "boolean") ||
     (payload.resumePath !== null &&
       payload.resumePath !== undefined &&
       !validRemotePath(payload.resumePath))
@@ -3355,6 +3515,11 @@ function runLauncherMode() {
     const args = ["--mode", "rpc"];
     if (typeof payload.resumePath === "string" && payload.resumePath.length > 0) {
       args.push("--session", payload.resumePath);
+    }
+    try {
+      addWeixinQuestionnaire(payload.weixinQuestionnaire === true, args, require("node:os").tmpdir());
+    } catch {
+      fail("cannot prepare the Weixin questionnaire extension");
     }
 
     const child = spawn(payload.piExecutable, args, {
@@ -3971,6 +4136,7 @@ function runTaskMode() {
         typeof payload.piExecutable !== "string" || payload.piExecutable.length === 0 ||
         Buffer.byteLength(payload.piExecutable) > maxPathBytes ||
         controlChar.test(payload.piExecutable) ||
+        (payload.weixinQuestionnaire !== undefined && typeof payload.weixinQuestionnaire !== "boolean") ||
         (payload.resumePath !== null && payload.resumePath !== undefined && !validPath(payload.resumePath)) ||
         (payload.previousTaskId !== null && payload.previousTaskId !== undefined &&
           !TASK_ID_PATTERN.test(payload.previousTaskId))) {
@@ -4486,6 +4652,7 @@ function runTaskMode() {
         cwd: payload.cwd,
         piExecutable: payload.piExecutable,
         resumePath: payload.resumePath ?? null,
+        ...(payload.weixinQuestionnaire === true ? { weixinQuestionnaire: true } : {}),
         stdinReady: fifoReady,
         journal: { liveSegment: segmentName(1), baseSequence: 1, liveBaseSequence: 1, nextSequence: 1, totalBytes: 0 },
       });
@@ -4702,6 +4869,7 @@ function runTaskMode() {
     }
     let child;
     try {
+      addWeixinQuestionnaire(initial.weixinQuestionnaire === true, args, directory);
       child = spawn(payload.piExecutable, args, {
         cwd: payload.cwd,
         stdio: ["pipe", "pipe", "pipe"],

@@ -9,6 +9,7 @@ import type {
 
 export interface RemoteTaskEnsureRequest {
   profileId: string;
+  profileRevision?: number;
   /** Write-ahead id to start or reattach. Detached starts must always supply it. */
   remoteTaskId: string;
   /** Old spent id, recorded only for remote journal diagnostics. */

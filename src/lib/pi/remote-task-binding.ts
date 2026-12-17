@@ -42,7 +42,8 @@ export async function prepareRemoteBinding(
   binding: ExecutionBinding,
   persistBinding: PersistBinding,
   profilesPort: RemotePiProfilePort = getPort("remoteProfiles"),
-  mintTaskId: MintTaskId = defaultMintTaskId
+  mintTaskId: MintTaskId = defaultMintTaskId,
+  resumePath?: string
 ): Promise<PreparedRemoteBinding> {
   // Attached remote and local both start Pi directly; there is no task to address.
   if (binding.kind !== "ssh") return { binding, taskReplaced: false };
@@ -54,6 +55,13 @@ export async function prepareRemoteBinding(
     // Deleted out from under a live conversation. Inventing a binding would hide the
     // actionable profile error and could silently redirect execution.
     return { binding, taskReplaced: false };
+  }
+  if (
+    profile.revision !== binding.profileRevision ||
+    profile.sshHost !== binding.hostAlias ||
+    profile.launcherProtocolVersion !== binding.launcherProtocolVersion
+  ) {
+    throw new Error("Remote execution profile changed");
   }
   if (profile.lifecycle !== "detached") {
     // A profile changed back to attached must not carry detached-only state.
@@ -105,9 +113,11 @@ export async function prepareRemoteBinding(
 
   let handle = await profilesPort.ensureTask({
     profileId: binding.profileId,
+    profileRevision: binding.profileRevision,
     remoteTaskId: taskId,
     previousTaskId,
     remoteCwd: binding.remoteCwd,
+    ...(resumePath ? { resumePath } : {}),
   });
   if (handle.remoteTaskId !== taskId) {
     throw new Error(
@@ -130,9 +140,11 @@ export async function prepareRemoteBinding(
     binding = replacement;
     handle = await profilesPort.ensureTask({
       profileId: binding.profileId,
+      profileRevision: binding.profileRevision,
       remoteTaskId: taskId,
       previousTaskId,
       remoteCwd: binding.remoteCwd,
+      ...(resumePath ? { resumePath } : {}),
     });
     if (handle.remoteTaskId !== taskId) {
       throw new Error(

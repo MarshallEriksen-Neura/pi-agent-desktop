@@ -34,6 +34,7 @@ import type { RemoteConversationSnapshot } from "@pi/remote-control-contracts";
 import { useT } from "@/lib/i18n";
 import { SectionLabel } from "./primitives";
 import { SessionTrashDialog } from "./SessionTrashDialog";
+import { WeixinHistory } from "./WeixinHistory";
 
 //─── Tree editing context ─────────────────────────────────────────────────────
 
@@ -402,6 +403,7 @@ export function Sidebar() {
           {visibleSessions.map((s) => (
             <SessionRow key={s.id} s={s} active={s.id === activeId} />
           ))}
+          <WeixinHistory />
           {sessions.length > SESSION_COLLAPSE_THRESHOLD && (
             <motion.button
               whileTap={{ scale: 0.97 }}

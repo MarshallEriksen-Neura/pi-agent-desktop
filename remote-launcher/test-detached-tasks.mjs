@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -58,7 +59,7 @@ function launcherEnv(home, extra = {}) {
 
 /** Every task mode answers with exactly one JSON line and exits 0, even on failure. */
 function run(home, args, options = {}) {
-  const result = spawnSync(shell, [launcher, ...args], {
+  const result = spawnSync(shell, [options.launcherPath ?? launcher, ...args], {
     encoding: "utf8",
     env: launcherEnv(home, options.env),
     input: options.input,
@@ -268,6 +269,53 @@ test("the capability handshake advertises detached tasks", () => {
     }
     // Not advertised: it is how the launcher re-enters itself, not a desktop call.
     assert.equal(reply.capabilities.includes("supervise-v1"), false);
+  });
+});
+
+test("bundled Weixin questionnaire loads only for opted-in Pi sessions", { skip: !posix }, () => {
+  withHome((home) => {
+    const extension = readFileSync(
+      resolve("src-tauri/src/weixin/interaction/weixin-questionnaire.js"),
+    );
+    const launcherPath = join(home, "questionnaire-launcher");
+    writeFileSync(launcherPath, readFileSync(launcher, "utf8").replace(
+      "__PI_DESKTOP_QUESTIONNAIRE_SOURCE__",
+      extension.toString("base64"),
+    ));
+    const options = { launcherPath };
+    assert.ok(run(home, ["--capabilities"], options).capabilities.includes("weixin-questionnaire-v1"));
+    assert.ok(!run(home, ["--capabilities"]).capabilities.includes("weixin-questionnaire-v1"));
+
+    const piExecutable = join(home, "fake-pi");
+    writeFileSync(piExecutable, [
+      "#!/usr/bin/env node",
+      'const path = process.argv[process.argv.indexOf("--extension") + 1];',
+      'const loaded = process.argv.includes("--extension");',
+      'const digest = loaded ? require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(path)).digest("hex") : null;',
+      'console.log(JSON.stringify({ loaded, digest, inheritedSource: !!process.env.PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE }));',
+      "",
+    ].join("\n"), { mode: 0o700 });
+    const base = { protocolVersion: 1, cwd: home, piExecutable };
+    const regular = run(home, ["--run", encode(base)], options);
+    assert.deepEqual(regular, { loaded: false, digest: null, inheritedSource: false });
+    const configured = { ...base, weixinQuestionnaire: true };
+    const attached = run(home, ["--run", encode(configured)], options);
+    assert.deepEqual(attached, {
+      loaded: true,
+      digest: createHash("sha256").update(extension).digest("hex"),
+      inheritedSource: false,
+    });
+
+    const taskId = "questionnaire-0001";
+    const started = run(home, ["--start-detached", encode({ ...configured, remoteTaskId: taskId })], options);
+    assert.ok(started.ok, JSON.stringify(started));
+    waitFor(home, taskId, (task) => task.state === "exited");
+    const lines = readdirSync(taskDir(home, taskId))
+      .filter((file) => file.startsWith("events-"))
+      .flatMap((file) => readFileSync(join(taskDir(home, taskId), file), "utf8").trim().split("\n"))
+      .map((line) => JSON.parse(line));
+    const output = lines.find((line) => line.stream === "stdout");
+    assert.deepEqual(JSON.parse(output.data), attached);
   });
 });
 
@@ -686,6 +734,29 @@ test("attach replays a terminal task in order and reports why it detached", () =
     assert.deepEqual(frames.at(-1), {
       type: "detached", reason: "taskExited", exitCode: 0, nextSequence: 5,
     });
+  });
+});
+
+test("a new attach recovers a Weixin result after its earlier watcher left", () => {
+  withHome((home) => {
+    const remoteTaskId = "weixin-replay-01";
+    const response = { type: "response", command: "prompt", id: "weixin-prompt", success: true };
+    const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] };
+    seedTask(home, remoteTaskId);
+    const first = seedJournal(home, remoteTaskId, [{ base: 1, lines: [stdoutRecord(JSON.stringify(response))] }]);
+    seedTask(home, remoteTaskId, { supervisorPid: process.pid, pid: process.pid, journal: first });
+    const before = attach(home, { remoteTaskId, follow: false });
+    assert.equal(before.at(-1).reason, "caughtUp");
+    assert.deepEqual(before.filter((frame) => frame.stream === "stdout").map((frame) => JSON.parse(frame.data)), [response]);
+
+    const reply = { type: "agent_end", messages: [message] };
+    const state = { type: "response", command: "get_state", id: "weixin-session-file", success: true, data: { sessionFile: "/workspace/test.jsonl" } };
+    const journal = seedJournal(home, remoteTaskId, [{ base: 1, lines: [response, reply, state].map((line) => stdoutRecord(JSON.stringify(line))) }]);
+    seedTask(home, remoteTaskId, { state: "exited", exitCode: 0, pid: null, supervisorPid: null, journal });
+    const after = attach(home, { remoteTaskId, follow: false });
+    assert.equal(after[0].remoteTaskId, remoteTaskId);
+    assert.equal(after.at(-1).reason, "taskExited");
+    assert.deepEqual(after.filter((frame) => frame.stream === "stdout").map((frame) => JSON.parse(frame.data)), [response, reply, state]);
   });
 });
 

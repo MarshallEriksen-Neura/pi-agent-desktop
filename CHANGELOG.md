@@ -6,6 +6,15 @@ All notable changes to Pi Desktop will be documented in this file.
 
 ---
 
+## [0.18.3-alpha.1]
+
+- 新增微信接入。可在微信切换工作区、会话和模型，填写 Pi 问卷并继续原任务。
+- 支持将微信接收端部署到常驻 Linux 网关。电脑休眠或关机时，仍可选择已配置的 SSH 工作区。
+- 工作区离线时保留原任务。用户可改派到其他工作区，或等待原工作区恢复。
+- 本次 Alpha 提供桌面安装包以及 Linux x86_64 和 ARM64 网关包。
+
+---
+
 ## [0.18.2] — 2026-11-26
 
 ### Fixed

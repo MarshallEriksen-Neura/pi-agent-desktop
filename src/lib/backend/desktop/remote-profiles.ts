@@ -31,6 +31,7 @@ export const desktopRemotePiProfilePort: RemotePiProfilePort = {
   ensureTask: (request) =>
     desktopInvoke<RemoteTaskHandle>("remote_task_ensure", {
       profileId: request.profileId,
+      profileRevision: request.profileRevision,
       remoteTaskId: request.remoteTaskId,
       previousTaskId: request.previousTaskId ?? null,
       remoteCwd: request.remoteCwd,

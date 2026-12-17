@@ -133,6 +133,7 @@ test("a fresh task id is persisted before the remote start and acknowledged afte
   ]);
   assert.deepEqual(requests, [{
     profileId: "remote-build",
+    profileRevision: 1,
     remoteTaskId: "t-0000000a0001",
     previousTaskId: undefined,
     remoteCwd: "/srv/app",
@@ -156,6 +157,42 @@ test("a failed write-ahead save prevents any remote start", async () => {
     /sqlite unavailable/,
   );
   assert.deepEqual(requests, []);
+});
+
+test("a detached desktop copy starts Pi with the copied session path", async () => {
+  const { port, requests } = fakePort([profile()], (request) =>
+    handle({ remoteTaskId: request.remoteTaskId }),
+  );
+  const saved = persistedBindings();
+  await prepareRemoteBinding(
+    ssh("remote-build"),
+    saved.persist,
+    port,
+    () => "t-0000000a0001",
+    "/home/test/.pi/agent/sessions/desktop-copy.jsonl",
+  );
+  assert.equal(requests[0]?.resumePath, "/home/test/.pi/agent/sessions/desktop-copy.jsonl");
+  assert.equal(requests[0]?.profileRevision, 1);
+  assert.equal(pendingOf(saved.bindings[0]), true);
+  assert.equal(pendingOf(saved.bindings[1]), false);
+});
+
+test("a copied session never starts on a newer revision of the SSH profile", async () => {
+  const { port, requests, statusRequests } = fakePort([profile({ revision: 2 })], () => handle());
+  const saved = persistedBindings();
+  await assert.rejects(
+    prepareRemoteBinding(
+      ssh("remote-build"),
+      saved.persist,
+      port,
+      () => "t-0000000a0001",
+      "/home/test/.pi/agent/sessions/desktop-copy.jsonl",
+    ),
+    /profile changed/,
+  );
+  assert.deepEqual(requests, []);
+  assert.deepEqual(statusRequests, []);
+  assert.deepEqual(saved.bindings, []);
 });
 
 test("a live completed task is reattached without a host start", async () => {

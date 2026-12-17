@@ -3,3 +3,5 @@
 # would compile CRLF into the binary and the shebang line would fail on Linux. Pinning
 # it to LF makes the checked-out bytes the shipped bytes.
 remote-launcher/pi-desktop-launcher text eol=lf
+remote-launcher/pi-weixin-manage.sh text eol=lf
+remote-launcher/test-weixin-manage.sh text eol=lf

@@ -24,6 +24,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
+          prerelease: ${{ contains(github.ref_name, '-alpha.') }}
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
@@ -132,6 +133,7 @@ jobs:
           args: ${{ matrix.args }}
 
   android:
+    if: ${{ !contains(github.ref_name, '-alpha.') }}
     needs: create-release
     runs-on: ubuntu-22.04
     steps:
@@ -199,8 +201,54 @@ jobs:
           files: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
           fail_on_unmatched_files: false
 
+  weixin-service:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            architecture: x86_64
+            target: x86_64-unknown-linux-gnu
+          - platform: ubuntu-22.04-arm
+            architecture: aarch64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.platform }}
+    env:
+      WEIXIN_TARGET: ${{ matrix.target }}
+      WEIXIN_ASSET: pi-weixin-service-linux-${{ matrix.architecture }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Weixin service and checksum
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            export PI_WEIXIN_SERVICE_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          cargo build --locked --release --manifest-path crates/pi-weixin-service/Cargo.toml \
+            --target "$WEIXIN_TARGET" --target-dir target/weixin-service --bin pi-weixin-service
+          mkdir -p artifacts
+          install -m 0755 "target/weixin-service/$WEIXIN_TARGET/release/pi-weixin-service" "artifacts/$WEIXIN_ASSET"
+          "artifacts/$WEIXIN_ASSET" version
+          cd artifacts
+          sha256sum "$WEIXIN_ASSET" > "$WEIXIN_ASSET.sha256"
+
+      - name: Upload Weixin service to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          files: |
+            artifacts/${{ env.WEIXIN_ASSET }}
+            artifacts/${{ env.WEIXIN_ASSET }}.sha256
+          fail_on_unmatched_files: true
+
   publish-release:
-    needs: [release, android]
+    needs: [release, android, weixin-service]
+    if: ${{ always() && !cancelled() && needs.release.result == 'success' && needs.weixin-service.result == 'success' && (needs.android.result == 'success' || (contains(github.ref_name, '-alpha.') && needs.android.result == 'skipped')) }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -229,5 +277,6 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           draft: false
+          prerelease: ${{ contains(github.ref_name, '-alpha.') }}
           files: latest.json
-          make_latest: true
+          make_latest: ${{ contains(github.ref_name, '-alpha.') && 'false' || 'true' }}

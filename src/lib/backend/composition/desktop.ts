@@ -14,6 +14,7 @@ import { createDesktopPiProcessPort } from "../desktop/pi-process";
 import { desktopProjectCatalogPort } from "../desktop/project-catalog";
 import { createDesktopProviderAuthPort } from "../desktop/provider-auth";
 import { desktopRemoteControlPort } from "../desktop/remote-control";
+import { desktopWeixinPort } from "../desktop/weixin";
 import { desktopRemoteProviderSyncPort } from "../desktop/remote-provider-sync";
 import { desktopRemotePiProfilePort } from "../desktop/remote-profiles";
 import { desktopRemoteTerminalPort } from "../desktop/remote-terminal";
@@ -47,6 +48,7 @@ export function createDesktopBackendPorts(): BackendPorts {
     projectCatalog: desktopProjectCatalogPort,
     providerAuth: createDesktopProviderAuthPort(),
     remoteControl: desktopRemoteControlPort,
+    weixin: desktopWeixinPort,
     remoteProfiles: desktopRemotePiProfilePort,
     remoteTerminal: desktopRemoteTerminalPort,
     remoteProviderSync: desktopRemoteProviderSyncPort,

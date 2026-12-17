@@ -118,6 +118,8 @@ function fakePorts(label = "fake"): BackendPorts {
       readPackageLock: async () => null,
     },
     createPiManagement: () => unreachablePort<PiManagementPort>("createPiManagement"),
+    createMcpConfiguration: () => unreachablePort<ReturnType<BackendPorts["createMcpConfiguration"]>>("createMcpConfiguration"),
+    createModelConfiguration: () => unreachablePort<ReturnType<BackendPorts["createModelConfiguration"]>>("createModelConfiguration"),
     window: {
       close: async () => undefined,
       quit: async () => undefined,
@@ -188,6 +190,7 @@ function fakePorts(label = "fake"): BackendPorts {
        snapshots keeps that true: a stub that answers plausibly would let a
        future test pass against a fake that proves nothing. */
     remoteControl: unreachablePort<RemoteControlPort>("remoteControl"),
+    weixin: unreachablePort<BackendPorts["weixin"]>("weixin"),
     remoteConversations: unreachablePort<RemoteConversationsPort>("remoteConversations"),
     remoteProfiles: unreachablePort<RemotePiProfilePort>("remoteProfiles"),
     remoteProviderSync: unreachablePort<RemoteProviderSyncPort>("remoteProviderSync"),

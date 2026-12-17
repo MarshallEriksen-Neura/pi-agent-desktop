@@ -127,5 +127,6 @@ export type {
   SessionScope,
 } from "./session-repository";
 export type { UpdaterPort } from "./updater";
+export type { WeixinPort, WeixinRecord, WeixinReplies, WeixinSessionFork, WeixinStatus, WeixinTarget } from "./weixin";
 export type { WindowCloseRequest, WindowEventName, WindowPort } from "./window";
 export type { FileIndexDto, FsEntryDto, WorkspaceFsPort } from "./workspace-fs";

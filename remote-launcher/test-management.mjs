@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
   symlinkSync,
@@ -336,7 +337,7 @@ test("capabilities advertise independently gated read and mutation support", () 
     });
     assert.equal(result.status, 0, result.stderr);
     const reply = JSON.parse(result.stdout.trim());
-    assert.equal(reply.launcherRevision, 28);
+    assert.equal(reply.launcherRevision, 30);
     for (const capability of [
       "pi-packages-read-v1",
       "pi-packages-mutate-v1",
@@ -350,9 +351,110 @@ test("capabilities advertise independently gated read and mutation support", () 
       "pi-models-read-v1",
       "pi-models-mutate-v1",
       "pi-models-credentials-v1",
+      "pi-session-fork-v1",
     ]) assert.ok(reply.capabilities.includes(capability), capability);
   });
 });
+
+test("session fork creates an independent private transcript in Pi's effective session root", () => {
+  withScratch(({ home, project }) => {
+    const piDir = join(project, ".pi");
+    const agent = join(piDir, "agent");
+    const configured = join(project, "transcripts");
+    mkdirSync(agent, { recursive: true });
+    mkdirSync(configured);
+    writeFileSync(join(agent, "models.json"), "{}");
+    writeFileSync(join(agent, "settings.json"), JSON.stringify({ sessionDir: "./transcripts" }));
+    const original = join(configured, "original.jsonl");
+    const message = '{"type":"message","id":"abcdef12","parentId":null,"message":{"role":"user","content":"fixture"}}\n';
+    const source = JSON.stringify({ type: "session", version: 3, id: "original", cwd: project }) + "\n" + message;
+    writeFileSync(original, source);
+
+    const first = forkSession(home, project, original);
+    const second = forkSession(home, project, original);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.notEqual(first.sessionPath, second.sessionPath);
+    const [headerLine, ...entries] = readFileSync(first.sessionPath, "utf8").split("\n");
+    const header = JSON.parse(headerLine);
+    assert.equal(header.type, "session");
+    assert.equal(header.version, 3);
+    assert.match(header.id, /^[0-9a-f-]{36}$/);
+    assert.equal(header.cwd, realpathSync(project));
+    assert.equal(header.parentSession, realpathSync(original));
+    assert.equal(entries.join("\n"), message);
+    assert.equal(readFileSync(original, "utf8"), source);
+    assert.equal(readdirSync(configured).length, 3, "temporary files are removed");
+    if (posix) assert.equal(statSync(first.sessionPath).mode & 0o777, 0o600);
+  });
+});
+
+test("session fork rejects paths outside the session root and invalid or oversized transcripts", () => {
+  withScratch(({ base, home, project }) => {
+    const dir = join(base, "sessions");
+    mkdirSync(dir);
+    const other = join(base, "other.jsonl");
+    const session = join(dir, "session.jsonl");
+    const options = { PI_CODING_AGENT_SESSION_DIR: dir };
+    const header = JSON.stringify({ type: "session", version: 3, id: "source", cwd: project }) + "\n";
+    writeFileSync(other, header + '{"type":"message"}\n');
+    assert.deepEqual(forkSession(home, project, other, options), { ok: false, errorCode: "invalidSessionPath" });
+
+    if (posix) {
+      symlinkSync(other, session);
+      assert.deepEqual(forkSession(home, project, session, options), { ok: false, errorCode: "invalidSessionPath" });
+      rmSync(session);
+    }
+    writeFileSync(session, JSON.stringify({ type: "session", version: 3, id: "source", cwd: base }) + '\n{"type":"message"}\n');
+    assert.deepEqual(forkSession(home, project, session, options), { ok: false, errorCode: "invalidSession" });
+    writeFileSync(session, header + '{"type":"message"');
+    assert.deepEqual(forkSession(home, project, session, options), { ok: false, errorCode: "invalidSession" });
+    writeFileSync(session, Buffer.alloc(32 * 1024 * 1024 + 1));
+    assert.deepEqual(forkSession(home, project, session, options), { ok: false, errorCode: "sessionTooLarge" });
+    assert.deepEqual(readdirSync(dir), ["session.jsonl"]);
+  });
+});
+
+test("session fork respects project settings that clear the agent session directory", () => {
+  withScratch(({ home, project }) => {
+    const resolvedCwd = realpathSync(project);
+    const agent = join(home, ".pi", "agent");
+    const encodedCwd = resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
+    const expected = join(agent, "sessions", "--" + encodedCwd + "--");
+    mkdirSync(expected, { recursive: true });
+    writeFileSync(join(agent, "settings.json"), JSON.stringify({ sessionDir: "./global" }));
+    mkdirSync(join(project, ".pi"));
+    writeFileSync(join(project, ".pi", "settings.json"), JSON.stringify({ sessionDir: "" }));
+    const original = join(expected, "original.jsonl");
+    const header = JSON.stringify({ type: "session", version: 3, id: "source", cwd: resolvedCwd });
+    writeFileSync(original, header + '\n{"type":"message"}\n');
+    const reply = forkSession(home, project, original);
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal(readdirSync(expected).length, 2);
+  });
+});
+
+function forkSession(home, project, source, options = {}) {
+  const payload = Buffer.from(JSON.stringify({
+    protocolVersion: 1,
+    cwd: toLauncherPath(project),
+    resumePath: toLauncherPath(source),
+  })).toString("base64");
+  const result = spawnSync(shell, [launcher, "--fork-session", payload], {
+    env: {
+      ...launcherEnv(home),
+      PI_CODING_AGENT_DIR: "",
+      PI_CODING_AGENT_SESSION_DIR: "",
+      ...options,
+    },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(result.error, undefined, result.error?.message);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  return JSON.parse(result.stdout);
+}
 
 test("Pi CLI management uses the fixed executable and arguments from the envelope", () => {
   withScratch(({ home, project, bin }) => {

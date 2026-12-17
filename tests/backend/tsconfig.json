@@ -20,7 +20,10 @@
       // into the emit and no runtime require is created.
       "@pi/remote-control-contracts": ["../../packages/remote-control-contracts/src/index.ts"],
       "@pi/remote-control-contracts/*": ["../../packages/remote-control-contracts/src/*"],
-      "@appica/ui-react/button": ["../../node_modules/@appica/ui-react/dist/components/button/index.d.ts"]
+      "@appica/ui-react/button": ["../../node_modules/@appica/ui-react/dist/components/button/index.d.ts"],
+      "@appica/ui-react/switch": ["../../node_modules/@appica/ui-react/dist/components/switch/switch.d.ts"],
+      "@appica/ui-react/toggle": ["../../node_modules/@appica/ui-react/dist/components/toggle/toggle.d.ts"],
+      "@appica/ui-react/toggle-group": ["../../node_modules/@appica/ui-react/dist/components/toggle-group/toggle-group.d.ts"]
     }
   },
   "include": [

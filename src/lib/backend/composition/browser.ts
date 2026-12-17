@@ -10,6 +10,7 @@ import { createMockPiProcessPort } from "../mock/pi-process";
 import { createMockProjectCatalogPort } from "../mock/project-catalog";
 import { mockProviderAuthPort } from "../mock/provider-auth";
 import { createMockRemoteControlPort } from "../mock/remote-control";
+import { mockWeixinPort } from "../mock/weixin";
 import { mockRemoteProviderSyncPort } from "../mock/remote-provider-sync";
 import { createMockRemotePiProfilePort } from "../mock/remote-profiles";
 import { mockRemoteConversationsPort } from "../mock/remote-conversations";
@@ -50,6 +51,7 @@ export function createBrowserBackendPorts(): BackendPorts {
     projectCatalog: createMockProjectCatalogPort(),
     providerAuth: mockProviderAuthPort,
     remoteControl: createMockRemoteControlPort(),
+    weixin: mockWeixinPort,
     remoteConversations: mockRemoteConversationsPort,
     piConfiguration,
     createMcpConfiguration: (binding, root) => {

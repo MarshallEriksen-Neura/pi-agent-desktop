@@ -9,7 +9,8 @@ import {
   switchRemoteWorkspaceProject,
   switchWorkspaceProject,
 } from "./orchestration/project-switch";
-import { useSessions } from "./pi/sessions";
+import { projectKey, useSessions } from "./pi/sessions";
+import type { WeixinSessionFork } from "./backend/ports/weixin";
 import {
   LOCAL_WORKSPACE_TARGET,
   workspaceFsFor,
@@ -101,6 +102,7 @@ interface WorkspaceStore {
   openProject: (path: string) => Promise<void>;
   /** Open a directory on the current *remote* target. Local paths use `openProject`. */
   openRemoteProject: (path: string) => Promise<void>;
+  openWeixinFork: (fork: WeixinSessionFork, name: string) => Promise<void>;
   /** Native folder picker → openProject. */
   pickProject: () => Promise<void>;
   /** `targetId` defaults to the store's current one — the pair is the identity. */
@@ -313,6 +315,42 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
       set({ recents });
     } catch {
       // list stays as-is on failure
+    }
+  },
+
+  openWeixinFork: async (fork, name) => {
+    if (get().mock || get().switching) throw new Error("Workspace is busy");
+    set({ switching: true, loadError: null });
+    try {
+      const catalog = getPort("projectCatalog");
+      const binding = fork.executionBinding;
+      const targetId = workspaceTargetIdFor(binding);
+      const root = binding.kind === "local"
+        ? await catalog.resolve(fork.projectRoot)
+        : binding.remoteCwd;
+      const top = await workspaceFsFor(targetId).listDir(root);
+      const previous = get();
+      const changed = targetId !== previous.targetId || projectKey(root) !== projectKey(previous.root);
+      await useSessions.getState().openWeixinFork({ ...fork, projectRoot: root }, name, () => {
+        // The local process resolves its cwd from this store.
+        if (changed) {
+          set({
+            root, targetId, initialized: true, entries: { [root]: top },
+            expanded: {}, docs: {}, docHashes: {}, conflicts: {},
+          });
+          useUI.getState().setActiveFile("");
+        }
+      });
+      if (changed) {
+        if (binding.kind === "local") {
+          await catalog.commit(root);
+          await get().loadRecents();
+        } else {
+          set({ recents: await catalog.commitRemote(root, targetId) });
+        }
+      }
+    } finally {
+      set({ switching: false });
     }
   },
 
