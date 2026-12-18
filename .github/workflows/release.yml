@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_android:
+        description: Build and publish the Android package for this tag
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -14,6 +19,7 @@ env:
 
 jobs:
   create-release:
+    if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-22.04
     outputs:
       release_id: ${{ steps.create_release.outputs.id }}
@@ -36,8 +42,10 @@ jobs:
       matrix:
         include:
           - platform: "macos-latest"
+            runner: macos-15
             args: "--target aarch64-apple-darwin --bundles app,dmg"
           - platform: "macos-latest"
+            runner: macos-15-intel
             args: "--target x86_64-apple-darwin --bundles app,dmg"
           - platform: "ubuntu-22.04"
             args: "--bundles appimage,deb,rpm"
@@ -45,7 +53,7 @@ jobs:
             args: "--bundles nsis,msi"
             includeRelease: true
 
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner || matrix.platform }}
     env:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
     steps:
@@ -133,7 +141,7 @@ jobs:
           args: ${{ matrix.args }}
 
   android:
-    if: ${{ !contains(github.ref_name, '-alpha.') }}
+    if: ${{ inputs.publish_android == true && !contains(github.ref_name, '-alpha.') }}
     needs: create-release
     runs-on: ubuntu-22.04
     steps:
@@ -248,7 +256,7 @@ jobs:
 
   publish-release:
     needs: [release, android, weixin-service]
-    if: ${{ always() && !cancelled() && needs.release.result == 'success' && needs.weixin-service.result == 'success' && (needs.android.result == 'success' || (contains(github.ref_name, '-alpha.') && needs.android.result == 'skipped')) }}
+    if: ${{ always() && !cancelled() && needs.release.result == 'success' && needs.weixin-service.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -271,6 +279,28 @@ jobs:
             --release-tag "${{ github.ref_name }}" \
             --metadata-json meta.json \
             --output latest.json
+
+      - name: Verify updater coverage and Weixin checksums
+        run: |
+          for arch in x86_64 aarch64; do
+            (cd artifacts && sha256sum --check "pi-weixin-service-linux-$arch.sha256")
+          done
+          python3 - <<'PY'
+          import json
+          import os
+          with open("latest.json", encoding="utf-8") as manifest_file:
+              manifest = json.load(manifest_file)
+          if manifest["version"] != os.environ["GITHUB_REF_NAME"].removeprefix("v"):
+              raise SystemExit("Updater manifest version differs from the release tag")
+          required = {
+              "windows-x86_64", "windows-x86_64-msi", "windows-x86_64-nsis",
+              "linux-x86_64", "linux-x86_64-appimage", "linux-x86_64-deb", "linux-x86_64-rpm",
+              "darwin-aarch64", "darwin-aarch64-app", "darwin-x86_64", "darwin-x86_64-app",
+          }
+          missing = required.difference(manifest["platforms"])
+          if missing:
+              raise SystemExit(f"Missing updater platforms: {sorted(missing)}")
+          PY
 
       - name: Upload latest.json and publish release
         uses: softprops/action-gh-release@v2
