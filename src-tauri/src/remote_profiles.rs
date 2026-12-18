@@ -3903,6 +3903,16 @@ pub(crate) fn run_bounded_command(
     stdin_body: Option<&str>,
     max_output_bytes: usize,
 ) -> Result<BoundedCommandOutput, String> {
+    run_bounded_command_with_input_progress(spec, timeout, stdin_body, max_output_bytes, None)
+}
+
+pub(crate) fn run_bounded_command_with_input_progress(
+    spec: &LaunchSpec,
+    timeout: Duration,
+    stdin_body: Option<&str>,
+    max_output_bytes: usize,
+    on_written: Option<Box<dyn Fn(usize) + Send>>,
+) -> Result<BoundedCommandOutput, String> {
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -3922,7 +3932,19 @@ pub(crate) fn run_bounded_command(
     let stdin_writer = if let Some(body) = stdin_body {
         let mut stdin = child.stdin.take().ok_or("ssh stdin was unavailable")?;
         let bytes = body.as_bytes().to_vec();
-        Some(thread::spawn(move || stdin.write_all(&bytes)))
+        Some(thread::spawn(move || {
+            if let Some(on_written) = on_written {
+                let mut written = 0;
+                for chunk in bytes.chunks(64 * 1024) {
+                    stdin.write_all(chunk)?;
+                    written += chunk.len();
+                    on_written(written);
+                }
+                Ok(())
+            } else {
+                stdin.write_all(&bytes)
+            }
+        }))
     } else {
         None
     };

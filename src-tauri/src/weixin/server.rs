@@ -2,7 +2,8 @@ use super::{
     blocking, interaction::QuestionView, stop, Channel, HistoryRecord, Record, Replies, Store,
 };
 use crate::remote_profiles::{
-    load_profile, run_bounded_command, shell_quote, ssh_options, ExecutionBinding, RemotePiProfile,
+    load_profile, run_bounded_command_with_input_progress, shell_quote, ssh_options,
+    ExecutionBinding, RemotePiProfile,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use pi_backend_core::pi_process::{LaunchSpec, PiProcess, ProcessEvent, ProcessLimits};
@@ -18,6 +19,8 @@ use tauri::State;
 
 const MANAGER: &str = include_str!("../../../remote-launcher/pi-weixin-manage.sh");
 const MAX_BINARY: usize = 24 * 1024 * 1024;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const OWNER_KEY: &str = "server_receiver";
 const RELEASE_ORIGIN: &str =
     "https://github.com/MarshallEriksen-Neura/pi-agent-desktop/releases/download";
@@ -107,6 +110,7 @@ struct QuestionReply {
 enum Action {
     Status,
     Install,
+    InstallProgress,
     Configure,
     Pair,
     Pin,
@@ -138,6 +142,8 @@ pub(crate) struct ServerStatus {
     worker_health: Vec<WorkerHealth>,
     linked: bool,
     upgrade_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_progress: Option<InstallProgress>,
 }
 
 impl ServerStatus {
@@ -225,6 +231,7 @@ impl ServerStatus {
             ssh_workspaces,
             desktop_workspaces,
             worker_health,
+            install_progress: None,
         }
     }
 }
@@ -236,6 +243,78 @@ fn string(value: &Value) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct Manager {
     control: tokio::sync::Mutex<Option<Pairing>>,
+    installation: Mutex<Option<(String, InstallTracker)>>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallProgress {
+    stage: &'static str,
+    completed_bytes: Option<usize>,
+    total_bytes: Option<usize>,
+}
+
+#[derive(Clone)]
+struct InstallTracker(Arc<Mutex<InstallProgress>>);
+
+impl InstallTracker {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(InstallProgress {
+            stage: "checking",
+            completed_bytes: None,
+            total_bytes: None,
+        })))
+    }
+
+    fn set(&self, stage: &'static str, counts: Option<(usize, Option<usize>)>) {
+        if let Ok(mut current) = self.0.lock() {
+            *current = InstallProgress {
+                stage,
+                completed_bytes: counts.map(|(received, _)| received),
+                total_bytes: counts.and_then(|(_, total)| total),
+            };
+        }
+    }
+
+    fn snapshot(&self) -> Option<InstallProgress> {
+        self.0.lock().ok().map(|progress| progress.clone())
+    }
+}
+
+struct InstallGuard<'a>(&'a Manager);
+
+impl Drop for InstallGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut installation) = self.0.installation.lock() {
+            *installation = None;
+        }
+    }
+}
+
+impl Manager {
+    fn install_tracker(
+        &self,
+        profile_id: &str,
+    ) -> Result<(InstallGuard<'_>, InstallTracker), String> {
+        let mut installation = self.installation.lock().map_err(|_| "storage")?;
+        if installation.is_some() {
+            return Err("busy".into());
+        }
+        let tracker = InstallTracker::new();
+        *installation = Some((profile_id.to_owned(), tracker.clone()));
+        Ok((InstallGuard(self), tracker))
+    }
+
+    fn progress_status(&self, profile_id: &str) -> Result<ServerStatus, String> {
+        let installation = self.installation.lock().map_err(|_| "storage")?;
+        Ok(ServerStatus {
+            install_progress: installation
+                .as_ref()
+                .filter(|(id, _)| id == profile_id)
+                .and_then(|(_, tracker)| tracker.snapshot()),
+            ..ServerStatus::default()
+        })
+    }
 }
 
 struct Pairing {
@@ -248,6 +327,9 @@ fn spec(profile: &RemotePiProfile, script: &str, argument: &str) -> LaunchSpec {
     let mut ssh = LaunchSpec::new("ssh");
     for &option in ssh_options() {
         ssh = ssh.arg(option);
+    }
+    if script == UPLOAD {
+        ssh = ssh.arg("-C");
     }
     ssh.arg(profile.ssh_host.clone())
         .arg("sh")
@@ -263,22 +345,53 @@ async fn execute(
     action: &str,
     input: Option<String>,
 ) -> Result<Value, String> {
+    execute_with_progress(profile, script, action, input, None).await
+}
+
+async fn execute_with_progress(
+    profile: &RemotePiProfile,
+    script: &str,
+    action: &str,
+    input: Option<String>,
+    progress: Option<InstallTracker>,
+) -> Result<Value, String> {
     let ssh = spec(profile, script, action);
+    let uploading = script == UPLOAD;
+    let timeout = if uploading {
+        UPLOAD_TIMEOUT
+    } else {
+        CONTROL_TIMEOUT
+    };
     let output_limit = if action == "history" {
         8 * 1024 * 1024
     } else {
         128 * 1024
     };
     blocking(move || {
-        let output = run_bounded_command(
+        let on_written: Option<Box<dyn Fn(usize) + Send>> = progress.map(|tracker| {
+            let total = input.as_ref().map_or(0, String::len);
+            Box::new(move |written| {
+                if written == total {
+                    tracker.set("confirmingUpload", None);
+                } else {
+                    tracker.set("uploading", Some((written, Some(total))));
+                }
+            }) as Box<dyn Fn(usize) + Send>
+        });
+        let output = run_bounded_command_with_input_progress(
             &ssh,
-            Duration::from_secs(60),
+            timeout,
             input.as_deref(),
             output_limit,
+            on_written,
         )
         .map_err(|_| "unreachable")?;
         if output.timed_out {
-            return Err("unreachable");
+            return Err(if uploading {
+                "uploadTimeout"
+            } else {
+                "requestTimeout"
+            });
         }
         if output.stdout.len() > output_limit {
             return Err("protocol");
@@ -290,9 +403,15 @@ async fn execute(
                 .filter(Value::is_object)
         });
         if !output.status.success() {
-            return value
-                .filter(|reply| reply["ok"] == false)
-                .ok_or("unreachable");
+            return value.filter(|reply| reply["ok"] == false).ok_or(
+                if output.status.code() == Some(255) {
+                    "unreachable"
+                } else if uploading {
+                    "uploadFailed"
+                } else {
+                    "protocol"
+                },
+            );
         }
         value.ok_or("protocol")
     })
@@ -397,7 +516,11 @@ fn configure_payload(profile: &RemotePiProfile, input: &Input) -> Result<String,
     Ok(payload.to_string())
 }
 
-async fn download(url: String, limit: usize) -> Result<Vec<u8>, String> {
+async fn download(
+    url: String,
+    limit: usize,
+    progress: Option<&InstallTracker>,
+) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
@@ -415,12 +538,21 @@ async fn download(url: String, limit: usize) -> Result<Vec<u8>, String> {
     {
         return Err("artifact".into());
     }
+    let total = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok());
+    if let Some(tracker) = progress {
+        tracker.set("downloading", Some((0, total)));
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "artifact")? {
         if bytes.len() + chunk.len() > limit {
             return Err("artifact".into());
         }
         bytes.extend_from_slice(&chunk);
+        if let Some(tracker) = progress {
+            tracker.set("downloading", Some((bytes.len(), total)));
+        }
     }
     Ok(bytes)
 }
@@ -440,7 +572,11 @@ fn verify_download(bytes: &[u8], sha_file: &[u8], asset: &str) -> Result<String,
     Ok(digest.to_ascii_lowercase())
 }
 
-async fn install(profile: &RemotePiProfile, input: &Input) -> Result<ServerStatus, String> {
+async fn install(
+    profile: &RemotePiProfile,
+    input: &Input,
+    progress: &InstallTracker,
+) -> Result<ServerStatus, String> {
     let payload = if input.action == Action::Install {
         Some(configure_payload(profile, input)?)
     } else {
@@ -463,18 +599,32 @@ async fn install(profile: &RemotePiProfile, input: &Input) -> Result<ServerStatu
     }
     let asset = format!("pi-weixin-service-linux-{arch}");
     let url = format!("{RELEASE_ORIGIN}/v{}/{asset}", env!("CARGO_PKG_VERSION"));
-    let sha = download(format!("{url}.sha256"), 512).await?;
-    let bytes = download(url, MAX_BINARY).await?;
+    progress.set("downloadingChecksum", None);
+    let sha = download(format!("{url}.sha256"), 512, None).await?;
+    progress.set("downloading", Some((0, None)));
+    let bytes = download(url, MAX_BINARY, Some(progress)).await?;
+    progress.set("verifying", None);
     let digest = verify_download(&bytes, &sha, &asset)?;
-    let result = execute(profile, UPLOAD, &digest, Some(STANDARD.encode(bytes))).await?;
+    let encoded = STANDARD.encode(bytes);
+    progress.set("uploading", Some((0, Some(encoded.len()))));
+    let result = execute_with_progress(
+        profile,
+        UPLOAD,
+        &digest,
+        Some(encoded),
+        Some(progress.clone()),
+    )
+    .await?;
     if result["ok"] != true {
         return Err("artifact".into());
     }
+    progress.set("settingUp", None);
     let state = manager(profile, "setup", None).await?;
     if state.error.is_some() {
         return Ok(state);
     }
     if let Some(payload) = payload {
+        progress.set("configuring", None);
         manager(profile, "configure", Some(payload)).await
     } else {
         Ok(state)
@@ -696,6 +846,9 @@ pub(crate) async fn weixin_server_manage(
     remote: State<'_, Manager>,
     input: Input,
 ) -> Result<ServerStatus, String> {
+    if input.action == Action::InstallProgress {
+        return remote.progress_status(&input.profile_id);
+    }
     let id = input.profile_id.clone();
     let profile = blocking(move || load_profile(&id).map_err(|_| "target")).await?;
     let mut pairing = remote.control.lock().await;
@@ -753,7 +906,11 @@ pub(crate) async fn weixin_server_manage(
     }
     match input.action {
         Action::Status | Action::CancelPair => manager(&profile, "status", None).await,
-        Action::Install | Action::Upgrade => install(&profile, &input).await,
+        Action::Install | Action::Upgrade => {
+            let (_guard, tracker) = remote.install_tracker(&profile.id)?;
+            install(&profile, &input, &tracker).await
+        }
+        Action::InstallProgress => remote.progress_status(&input.profile_id),
         Action::Configure => {
             let payload = configure_payload(&profile, &input)?;
             manager(&profile, "configure", Some(payload)).await
@@ -822,6 +979,49 @@ pub(crate) async fn weixin_server_manage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installation_progress_is_profile_scoped_and_released_after_completion() {
+        let manager = Manager::default();
+        assert!(manager
+            .progress_status("host")
+            .unwrap()
+            .install_progress
+            .is_none());
+        {
+            let (_guard, tracker) = manager.install_tracker("host").unwrap();
+            assert_eq!(
+                manager
+                    .progress_status("host")
+                    .unwrap()
+                    .install_progress
+                    .unwrap()
+                    .stage,
+                "checking"
+            );
+            tracker.set("uploading", Some((512, Some(1024))));
+            let value = manager
+                .progress_status("host")
+                .unwrap()
+                .install_progress
+                .unwrap();
+            assert_eq!(value.stage, "uploading");
+            assert_eq!(value.completed_bytes, Some(512));
+            assert_eq!(value.total_bytes, Some(1024));
+            assert!(manager
+                .progress_status("other")
+                .unwrap()
+                .install_progress
+                .is_none());
+            assert!(manager.install_tracker("other").is_err());
+        }
+        assert!(manager
+            .progress_status("host")
+            .unwrap()
+            .install_progress
+            .is_none());
+        assert!(manager.install_tracker("other").is_ok());
+    }
 
     #[test]
     fn gateway_configuration_round_trips_ssh_and_desktop_workspaces() {

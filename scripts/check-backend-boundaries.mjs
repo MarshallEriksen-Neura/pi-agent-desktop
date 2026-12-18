@@ -46,6 +46,11 @@ const EXPECTED_COMMAND_NAMES = [
   // Read-only remote workspace browsing (V2.3).
   "remote_workspace_request",
   "remote_repository_request",
+  "typesafe_eval",
+  "weixin_configure", "weixin_connect", "weixin_desktop_worker_configure",
+  "weixin_disconnect", "weixin_fork_session", "weixin_history", "weixin_pause",
+  "weixin_pin", "weixin_reply_to_question", "weixin_resume", "weixin_server_manage",
+  "weixin_set_power_mode", "weixin_status", "weixin_targets",
 ].sort();
 const EXPECTED_PI_EVENTS = ["pi://exit", "pi://line", "pi://stderr"];
 

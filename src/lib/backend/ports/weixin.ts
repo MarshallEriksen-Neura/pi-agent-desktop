@@ -15,7 +15,14 @@ export interface WeixinPowerStatus {
 }
 
 export type WeixinServerAction = "status" | "install" | "configure" | "pair" | "pin" | "cancelPair"
-  | "start" | "stop" | "upgrade" | "answerQuestion";
+  | "start" | "stop" | "upgrade" | "answerQuestion" | "installProgress";
+
+export interface WeixinInstallProgress {
+  stage: "checking" | "downloadingChecksum" | "downloading" | "verifying" | "uploading"
+    | "confirmingUpload" | "settingUp" | "configuring";
+  completedBytes?: number | null;
+  totalBytes?: number | null;
+}
 
 export interface WeixinQuestion {
   taskId: number;
@@ -89,6 +96,7 @@ export interface WeixinServerStatus {
   desktopWorkspaces?: WeixinDesktopWorkspace[] | null;
   workerHealth?: WeixinWorkerHealth[] | null;
   upgradeAvailable?: boolean | null;
+  installProgress?: WeixinInstallProgress | null;
 }
 
 /** Login credentials, routing details and the polling cursor stay in the native process. */

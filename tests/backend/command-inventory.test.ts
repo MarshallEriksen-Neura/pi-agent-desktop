@@ -69,7 +69,8 @@ test("locks the strict desktop adapter boundary and command inventory", () => {
   // recycling into chat_session_delete, adds pi_session_read, and adds recycle-bin
   // list / purge / restore, bringing the combined inventory to 97. The automatic
   // provider sync command and target-aware Pi CLI apply command bring it to 99.
-  assert.equal(result.inventory.commandUniqueCount, 99);
+  // The TypeSafe evaluation bridge and 14 WeChat commands bring it to 114.
+  assert.equal(result.inventory.commandUniqueCount, 114);
 });
 
 test("locks the desktop command names and Pi process event names", () => {
@@ -199,6 +200,21 @@ test("locks the desktop command names and Pi process event names", () => {
     // is not allowed to read the response
     "skills_search",
     "ssh_config_hosts",
+    "typesafe_eval",
+    "weixin_configure",
+    "weixin_connect",
+    "weixin_desktop_worker_configure",
+    "weixin_disconnect",
+    "weixin_fork_session",
+    "weixin_history",
+    "weixin_pause",
+    "weixin_pin",
+    "weixin_reply_to_question",
+    "weixin_resume",
+    "weixin_server_manage",
+    "weixin_set_power_mode",
+    "weixin_status",
+    "weixin_targets",
     "workspace_root",
   ]);
 });

@@ -7,21 +7,14 @@
  * panel never hammers a doomed call on every keystroke — env is fixed for a
  * process lifetime, so caching within a session is safe.
  */
-import { desktopInvoke, DesktopInvokeError } from "@/lib/backend/desktop/invoke";
+import { DesktopInvokeError } from "@/lib/backend/desktop/invoke";
+import { evaluateTypeSafe, type SystemOneResponse } from "@/lib/backend/desktop/typesafe";
 
 export interface RerankCandidate {
   /** stable id; the caller maps it back to the real object */
   id: string;
   /** the text Jev scores against the query (e.g. `${name}: ${description}`) */
   text: string;
-}
-
-interface SystemOneAnswer {
-  type: string;
-  noul?: number;
-}
-interface SystemOneResponse {
-  answers: Record<string, SystemOneAnswer>;
 }
 
 // Flipped false the first time the backend reports the key is missing; the rest
@@ -54,10 +47,7 @@ export async function rerankCandidates(
 
   let res: SystemOneResponse;
   try {
-    res = await desktopInvoke<SystemOneResponse>("typesafe_eval", {
-      state: query,
-      questions,
-    });
+    res = await evaluateTypeSafe(query, questions);
   } catch (e) {
     if (e instanceof DesktopInvokeError && e.message.includes("not-configured")) {
       notConfigured = true;

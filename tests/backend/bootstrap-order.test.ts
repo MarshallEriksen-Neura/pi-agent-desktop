@@ -47,7 +47,7 @@ test("locks AppShell synchronous setup and async desktop startup order", () => {
        The workspace init is now the first await in the chain. */
     "void useWorkspace",
     ".then(() => useSessions.getState().init(useWorkspace.getState().root ?? \"\"))",
-    ".then(() => useCliUpdate.getState().checkOnLaunch())",
+    "void useCliUpdate.getState().checkOnLaunch(useSessions.getState().executionBinding);",
   ]);
 });
 
@@ -104,7 +104,7 @@ test("locks desktop pet autolaunch behavior after main bootstrap effect", () => 
 });
 
 test("creates the pet webview outside synchronous IPC with a single-flight guard", () => {
-  const source = fs.readFileSync(petWindowPath, "utf8");
+  const source = fs.readFileSync(petWindowPath, "utf8").replace(/\r\n/g, "\n");
 
   for (const command of ["pet_window_prewarm", "pet_window_show", "pet_window_toggle"]) {
     assert.match(

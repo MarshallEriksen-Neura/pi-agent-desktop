@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import type { WeixinReplies, WeixinServerInput, WeixinServerStatus, WeixinStatus } from "../../src/lib/backend/ports/weixin";
+import type { WeixinInstallProgress, WeixinReplies, WeixinServerInput, WeixinServerStatus, WeixinStatus } from "../../src/lib/backend/ports/weixin";
 
 before(() => GlobalRegistrator.register());
 after(() => GlobalRegistrator.unregister());
@@ -224,6 +224,9 @@ test("WeChat power preferences and explicit server pairing stay separate", async
   const expectedDesktop = [{ deviceId, workspaceId: desktopTarget.id, label: desktopTarget.label }];
   const desktopCalls: Array<[string, string[]]> = [];
   let latePair: ((value: WeixinServerStatus) => void) | undefined;
+  let finishInstall: (() => void) | undefined;
+  let installProgress: WeixinInstallProgress | undefined;
+  const statusWaiters: Array<(value: WeixinServerStatus) => void> = [];
   const calls: WeixinServerInput[] = [];
   ports.remoteProfiles.list = async () => [{
     id: "host", revision: 1, name: "Host", sshHost: "host",
@@ -246,10 +249,19 @@ test("WeChat power preferences and explicit server pairing stay separate", async
   ports.weixin.manageServer = async (input) => {
     calls.push(input);
     switch (input.action) {
-      case "install": return remote = {
-        ...remote, installed: true, version: "1.0", workspaces: input.workspaces,
-        sshWorkspaces: input.sshWorkspaces, desktopWorkspaces: input.desktopWorkspaces,
-      };
+      case "install": return new Promise((resolve) => {
+        installProgress = { stage: "downloading", completedBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024 };
+        finishInstall = () => {
+          installProgress = undefined;
+          resolve(remote = {
+            ...remote, installed: true, version: "1.0", workspaces: input.workspaces,
+            sshWorkspaces: input.sshWorkspaces, desktopWorkspaces: input.desktopWorkspaces,
+          });
+          statusWaiters.splice(0).forEach((waiter) => waiter(remote));
+        };
+      });
+      case "installProgress": return { ...remote, installProgress };
+      case "status": return installProgress ? new Promise((resolve) => statusWaiters.push(resolve)) : remote;
       case "configure": return remote = {
         ...remote, workspaces: input.workspaces,
         sshWorkspaces: input.sshWorkspaces, desktopWorkspaces: input.desktopWorkspaces,
@@ -294,7 +306,33 @@ test("WeChat power preferences and explicit server pairing stay separate", async
     fireEvent.change(alias, { target: { value: "worker" } });
     fireEvent.click(await view.findByRole("checkbox", { name: desktopTarget.label }));
     fireEvent.click(button("Install service"));
+    assert.ok(view.getByText("Checking server…"));
+    assert.equal(button("Install service").disabled, true);
+    await waitFor(() => assert.ok(finishInstall));
+    await waitFor(() => {
+      assert.equal(view.getByRole("progressbar", { name: "Downloading installation package…" }).getAttribute("aria-valuenow"), "25");
+      assert.ok(view.getByText("2.0 / 8.0 MiB"));
+    }, { timeout: 2500 });
+    installProgress = { stage: "uploading", completedBytes: 5 * 1024 * 1024, totalBytes: 8 * 1024 * 1024 };
+    await waitFor(() => {
+      assert.equal(view.getByRole("progressbar", { name: "Sending package to SSH…" }).getAttribute("aria-valuenow"), "62");
+    }, { timeout: 2500 });
+    installProgress = { stage: "confirmingUpload" };
+    await waitFor(() => {
+      assert.ok(view.getByText("Waiting for the server to verify the upload…"));
+      assert.equal(view.queryByRole("progressbar"), null);
+      assert.equal(button("Install service").disabled, true);
+    }, { timeout: 2500 });
+    // Reopening the settings while SSH is occupied can leave normal status pending.
+    fireEvent.click(view.getByRole("button", { name: /This computer/ }));
+    assert.equal(view.queryByText("Waiting for the server to verify the upload…"), null);
+    fireEvent.click(view.getByRole("button", { name: /SSH server/ }));
+    await waitFor(() => assert.ok(statusWaiters.length > 0));
+    await waitFor(() => assert.ok(view.getByText("Waiting for the server to verify the upload…")), { timeout: 2500 });
+    await act(async () => finishInstall?.());
     await waitFor(() => assert.ok(button("Show QR code")));
+    assert.equal(view.queryByText("Installation in progress"), null);
+    assert.equal(view.queryByRole("progressbar"), null);
     assert.deepEqual(calls.find(({ action }) => action === "install")?.workspaces, ["/home/pi/project", "/home/pi/docs"]);
     assert.deepEqual(calls.find(({ action }) => action === "install")?.sshWorkspaces, [{ host: "worker", path: "/srv/project" }]);
     assert.deepEqual(calls.find(({ action }) => action === "install")?.desktopWorkspaces, expectedDesktop);

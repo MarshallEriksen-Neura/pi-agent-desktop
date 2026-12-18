@@ -211,7 +211,13 @@ test("new remote sessions mint their own task without changing historical task b
       delete: async () => {},
     } satisfies Partial<SessionRepositoryPort> as unknown as SessionRepositoryPort;
     const remoteProfiles = {
-      list: async () => [{ id: binding.profileId, lifecycle: "detached" }],
+      list: async () => [{
+        id: binding.profileId,
+        revision: binding.profileRevision,
+        sshHost: binding.hostAlias,
+        launcherProtocolVersion: binding.launcherProtocolVersion,
+        lifecycle: "detached",
+      }],
       taskStatus: async (_profileId: string, remoteTaskId: string) => {
         statusRequests.push(remoteTaskId);
         return { exists: true, state: "running" };

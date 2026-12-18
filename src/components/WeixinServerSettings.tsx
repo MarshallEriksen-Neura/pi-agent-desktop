@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@appica/ui-react/button";
 import { QRCodeSVG } from "qrcode.react";
+import { LoaderCircle } from "lucide-react";
 import { GroupRow, InsetGroup } from "@/components/settings-ui";
 import { WeixinPendingQuestion } from "@/components/WeixinPendingQuestion";
 import { getPort } from "@/lib/backend/composition/container";
@@ -10,6 +11,7 @@ import type { RemotePiProfile } from "@/lib/backend/ports/execution-target";
 import type {
   WeixinDesktopWorkerStatus,
   WeixinDesktopWorkspace,
+  WeixinInstallProgress,
   WeixinReplies,
   WeixinServerAction,
   WeixinServerInput,
@@ -31,6 +33,7 @@ const fieldStyle = {
 
 const errorCodes = new Set([
   "unsupported", "notInstalled", "unreachable", "serviceManager", "artifact",
+  "uploadTimeout", "uploadFailed", "requestTimeout",
   "busy", "workspace", "pair", "auth", "storage", "managedRemotely", "protocol", "target", "desktopWorker",
 ]);
 
@@ -79,6 +82,44 @@ const phaseKeys: Record<string, string> = {
   linked: "settings.weixin.server.linked",
   stopped: "settings.weixin.server.stopped",
 };
+
+const INSTALL_POLL_INTERVAL = 600;
+const INITIAL_INSTALL_PROGRESS: WeixinInstallProgress = { stage: "checking" };
+
+function InstallProgress({ progress }: { progress: WeixinInstallProgress }) {
+  const t = useT();
+  const completed = progress.completedBytes;
+  const total = progress.totalBytes;
+  const hasBytes = typeof completed === "number" && Number.isFinite(completed) && completed >= 0;
+  const hasTotal = typeof total === "number" && Number.isFinite(total) && total > 0;
+  const percentage = hasBytes && hasTotal ? Math.min(100, Math.floor(completed * 100 / total)) : undefined;
+  const formatMiB = (value: number) => (value / (1024 * 1024)).toFixed(1);
+  const stage = t("settings.weixin.server.installProgress." + progress.stage);
+  const byteText = hasBytes ? hasTotal
+    ? t("settings.weixin.server.installProgress.transferred", { completed: formatMiB(completed), total: formatMiB(total) })
+    : t("settings.weixin.server.installProgress.transferredUnknown", { completed: formatMiB(completed) })
+    : undefined;
+  return (
+    <div style={{ borderTop: "1px solid var(--separator)", padding: "13px 16px 15px", display: "grid", gap: 9 }}>
+      <div role="status" aria-live="polite" style={{ display: "flex", alignItems: "center", gap: 9 }}>
+        <LoaderCircle size={17} className="motion-safe:animate-spin" aria-hidden="true"
+          style={{ color: "var(--accent)", flexShrink: 0 }} />
+        <div style={{ minWidth: 0, flex: 1, display: "grid", gap: 3 }}>
+          <div style={{ color: "var(--text-primary)", fontSize: 13 }}>{stage}</div>
+        </div>
+        {percentage !== undefined && <span style={{ color: "var(--text-secondary)", fontSize: 12, fontVariantNumeric: "tabular-nums" }}>{percentage}%</span>}
+      </div>
+      {percentage !== undefined && (
+        <div role="progressbar" aria-label={stage} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percentage}
+          style={{ marginLeft: 26, height: 5, borderRadius: 999, background: "var(--separator)", overflow: "hidden" }}>
+          <div className="motion-safe:transition-[width] motion-safe:duration-300"
+            style={{ width: percentage + "%", height: "100%", borderRadius: 999, background: "var(--accent)" }} />
+        </div>
+      )}
+      {byteText && <div style={{ marginLeft: 26, color: "var(--text-tertiary)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>{byteText}</div>}
+    </div>
+  );
+}
 
 interface DesktopSelection {
   previous?: WeixinDesktopWorkerStatus | null;
@@ -155,7 +196,10 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
   const t = useT();
   const port = getPort("weixin");
   const [status, setStatus] = useState<WeixinServerStatus>();
-  const [pending, setPending] = useState<WeixinServerAction>();
+  const [pendingAction, setPending] = useState<WeixinServerAction>();
+  const [installProgress, setInstallProgress] = useState<WeixinInstallProgress>();
+  const pending = pendingAction ?? (installProgress ? "install" : undefined);
+  const installing = pending === "install" || pending === "upgrade" || installProgress !== undefined;
   const [failure, setFailure] = useState<string>();
   const [pin, setPin] = useState("");
   const [editingFolders, setEditingFolders] = useState(false);
@@ -165,6 +209,7 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
   const [desktopSelection, setDesktopSelection] = useState<string[]>([]);
   const generation = useRef(0);
   const mutation = useRef(false);
+  const progressGeneration = useRef(0);
 
   const request = useCallback(async (
     action: WeixinServerAction,
@@ -180,6 +225,10 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
     if (!poll) {
       mutation.current = true;
       setPending(action);
+      if (action === "install" || action === "upgrade") {
+        progressGeneration.current++;
+        setInstallProgress(INITIAL_INSTALL_PROGRESS);
+      }
     }
     try {
       let result: WeixinServerStatus;
@@ -198,6 +247,10 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
       }
       if (id !== generation.current) return;
       setStatus(result);
+      if (action === "status" && !poll) {
+        progressGeneration.current++;
+        setInstallProgress(result.installProgress ?? undefined);
+      }
       if (result.phase !== "pin") setPin("");
       if (action === "configure" && !result.error) setEditingFolders(false);
       if (desktop && desktop.selected.length === 0 && desktop.previous?.profileId === profileId && !result.error) {
@@ -211,6 +264,10 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
     } finally {
       if (id === generation.current && !poll) {
         mutation.current = false;
+        if (action === "install" || action === "upgrade") {
+          progressGeneration.current++;
+          setInstallProgress(undefined);
+        }
         setPending(undefined);
       }
     }
@@ -220,6 +277,7 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
     void request("status");
     return () => {
       generation.current++;
+      progressGeneration.current++;
       mutation.current = false;
     };
   }, [request]);
@@ -234,6 +292,37 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
     }).catch(() => undefined);
     return () => { live = false; };
   }, [port]);
+
+  // Progress is queried separately because normal management requests can wait for SSH.
+  const trackInstallProgress = pendingAction === "status" || installing;
+  useEffect(() => {
+    if (!trackInstallProgress) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let observedInstall = false;
+    const poll = async () => {
+      const revision = progressGeneration.current;
+      try {
+        const result = await port.manageServer({ profileId, action: "installProgress" });
+        if (live && revision === progressGeneration.current) {
+          const progress = result.installProgress ?? undefined;
+          if (!progress && observedInstall && !mutation.current) {
+            void request("status");
+          }
+          observedInstall = Boolean(progress);
+          setInstallProgress(progress);
+        }
+      } catch {
+        // A transient progress query failure should not replace the operation's result.
+      }
+      if (live) timer = setTimeout(poll, INSTALL_POLL_INTERVAL);
+    };
+    timer = setTimeout(poll, INSTALL_POLL_INTERVAL);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [port, profileId, request, trackInstallProgress]);
 
   const pairing = pairingPhases.has(status?.phase ?? "");
   const running = status?.running === true;
@@ -451,7 +540,13 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
           </Button>
         }
       >
-        <GroupRow first title={t("settings.weixin.server.state")} detail={<span role="status">{t(stateKey)}</span>} />
+        <GroupRow first title={t("settings.weixin.server.state")} detail={
+          <span role="status" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {pending === "status" && !installing && <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
+            {t(installing ? pending === "upgrade" ? "settings.weixin.server.installProgress.upgrade" : "settings.weixin.server.installProgress.active" : stateKey)}
+          </span>
+        } />
+        {installing && <InstallProgress progress={installProgress ?? INITIAL_INSTALL_PROGRESS} />}
         {status?.version && <GroupRow title={t("settings.weixin.server.version")} detail={status.version} />}
         {status?.bootEnabled != null && (
           <GroupRow
@@ -476,6 +571,7 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
             trailing={
               <Button size="sm" disabled={Boolean(pending) || !validPaths}
                 onClick={() => configureWorkspaces("install")}>
+                {installing && <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
                 {t("settings.weixin.server.install")}
               </Button>
             }
@@ -546,7 +642,10 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
                 )}
                 {status.upgradeAvailable && (
                   <Button size="sm" variant="outline" disabled={Boolean(pending)}
-                    onClick={() => void request("upgrade")}>{t("settings.weixin.server.upgrade")}</Button>
+                    onClick={() => void request("upgrade")}>
+                    {pending === "upgrade" && <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
+                    {t("settings.weixin.server.upgrade")}
+                  </Button>
                 )}
               </div>
             }
