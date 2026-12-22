@@ -1,97 +1,33 @@
-name: Release
-
+name: Build v0.18.5 ARM64 fallback
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
-    inputs:
-      publish_android:
-        description: Build and publish the Android package for this tag
-        type: boolean
-        default: false
-
 permissions:
   contents: write
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  create-release:
-    if: ${{ github.ref_type == 'tag' }}
-    runs-on: ubuntu-22.04
-    outputs:
-      release_id: ${{ steps.create_release.outputs.id }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Create draft release
-        id: create_release
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          prerelease: ${{ contains(github.ref_name, '-alpha.') }}
-          name: ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
-          generate_release_notes: true
-
-  release:
-    needs: create-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: "macos-latest"
-            runner: macos-15
-            args: "--target aarch64-apple-darwin --bundles app,dmg"
-          - platform: "macos-latest"
-            runner: macos-15-intel
-            args: "--target x86_64-apple-darwin --bundles app,dmg"
-          - platform: "ubuntu-22.04"
-            args: "--bundles appimage,deb,rpm"
-          - platform: "windows-latest"
-            args: "--bundles nsis,msi"
-            includeRelease: true
-
-    runs-on: ${{ matrix.runner || matrix.platform }}
+  macos:
+    runs-on: macos-15-intel
     env:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux build dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+        with:
+          ref: refs/tags/v0.18.5
+      - name: Check immutable release source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-      - name: Setup Node
-        uses: actions/setup-node@v4
+          test "$(git rev-parse HEAD)" = 70dafa5fc6c0a04a61651a3220e97b5fdd4e9ce5
+          gh release view v0.18.5 --json isDraft,databaseId --jq 'select(.isDraft) | .databaseId' | grep -Fx 492840804
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Add macOS build target
-        if: matrix.platform == 'macos-latest'
-        run: rustup target add ${{ contains(matrix.args, 'aarch64') && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
-
-      - name: Install dependencies
-        # CI runners do not need the Windows junction workaround. Use normal
-        # workspace links so packages built later resolve their generated dist/.
-        run: pnpm install --no-frozen-lockfile --config.inject-workspace-packages=false
-
-      - name: Build workspace packages
-        # @pi/remote-control-contracts ships via dist/ — build workspace
-        # packages before the desktop/mobile apps can resolve them.
-        run: pnpm -r --filter "./packages/**" build
-
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add aarch64-apple-darwin
+      - run: pnpm install --no-frozen-lockfile --config.inject-workspace-packages=false
+      - run: pnpm -r --filter "./packages/**" build
       - name: Import Apple certificate
-        if: matrix.platform == 'macos-latest' && env.APPLE_CERTIFICATE != ''
+        if: env.APPLE_CERTIFICATE != ''
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -104,209 +40,18 @@ jobs:
           security import /tmp/cert.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" build.keychain
 
-      - name: Build and release (Windows creates the GitHub release)
-        if: matrix.includeRelease
+      - name: Build and upload the signed ARM64 package
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # optional Windows code signing (set the secrets to enable)
-          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          # The cc-no-brepro wrapper path is resolved by src-tauri/.cargo/config.toml
-          # via `relative = true`, so no CC_/CXX_ override is needed here.
-        with:
-          projectPath: .
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          releaseDraft: true
-          includeRelease: true
-          args: ${{ matrix.args }}
-
-      - name: Build and upload (macOS / Linux)
-        if: ${{ !matrix.includeRelease }}
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # macOS signing + notarization
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: .
-          releaseId: ${{ needs.create-release.outputs.release_id }}
+          releaseId: 492840804
           releaseDraft: true
-          args: ${{ matrix.args }}
-
-  android:
-    if: ${{ inputs.publish_android == true && !contains(github.ref_name, '-alpha.') }}
-    needs: create-release
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          # Capacitor CLI requires Node >= 22
-          node-version: 22
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
-      - name: Install dependencies
-        run: pnpm install --no-frozen-lockfile --config.inject-workspace-packages=false
-
-      - name: Build workspace packages
-        # @pi/remote-control-contracts ships via dist/ — build it (and any
-        # sibling packages) before the app so TS/vite can resolve them.
-        run: pnpm -r --filter "./packages/**" build
-
-      - name: Build web assets
-        run: pnpm --filter mobile build
-
-      - name: Sync Capacitor
-        run: pnpm --filter mobile cap:sync
-
-      - name: Decode release keystore
-        if: env.PI_KEYSTORE_BASE64 != ''
-        env:
-          PI_KEYSTORE_BASE64: ${{ secrets.PI_KEYSTORE_BASE64 }}
-        run: |
-          echo "$PI_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/pi-release.keystore"
-          echo "PI_KEYSTORE_PATH=$RUNNER_TEMP/pi-release.keystore" >> "$GITHUB_ENV"
-
-      - name: Build release APK
-        working-directory: apps/mobile/android
-        env:
-          PI_KEYSTORE_PATH: ${{ env.PI_KEYSTORE_PATH }}
-          PI_KEYSTORE_PASSWORD: ${{ secrets.PI_KEYSTORE_PASSWORD }}
-          PI_KEY_ALIAS: ${{ secrets.PI_KEY_ALIAS }}
-          PI_KEY_PASSWORD: ${{ secrets.PI_KEY_PASSWORD }}
-        run: |
-          chmod +x gradlew
-          TAG_VERSION="${{ github.ref_name }}"
-          ./gradlew assembleRelease \
-            -PversionName="${TAG_VERSION#v}" \
-            --no-daemon
-
-      - name: Upload APK to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          draft: true
-          files: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
-          fail_on_unmatched_files: false
-
-  weixin-service:
-    needs: create-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-22.04
-            architecture: x86_64
-            target: x86_64-unknown-linux-gnu
-          - platform: ubuntu-22.04-arm
-            architecture: aarch64
-            target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.platform }}
-    env:
-      WEIXIN_TARGET: ${{ matrix.target }}
-      WEIXIN_ASSET: pi-weixin-service-linux-${{ matrix.architecture }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build Weixin service and checksum
-        run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            export PI_WEIXIN_SERVICE_VERSION="${GITHUB_REF_NAME#v}"
-          fi
-          cargo build --locked --release --manifest-path crates/pi-weixin-service/Cargo.toml \
-            --target "$WEIXIN_TARGET" --target-dir target/weixin-service --bin pi-weixin-service
-          mkdir -p artifacts
-          install -m 0755 "target/weixin-service/$WEIXIN_TARGET/release/pi-weixin-service" "artifacts/$WEIXIN_ASSET"
-          "artifacts/$WEIXIN_ASSET" version
-          cd artifacts
-          sha256sum "$WEIXIN_ASSET" > "$WEIXIN_ASSET.sha256"
-
-      - name: Upload Weixin service to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          draft: true
-          files: |
-            artifacts/${{ env.WEIXIN_ASSET }}
-            artifacts/${{ env.WEIXIN_ASSET }}.sha256
-          fail_on_unmatched_files: true
-
-  publish-release:
-    needs: [release, android, weixin-service]
-    if: ${{ always() && !cancelled() && needs.release.result == 'success' && needs.weixin-service.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped') }}
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download all release assets
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p artifacts
-          gh release download "${{ github.ref_name }}" -D artifacts --repo MarshallEriksen-Neura/pi-agent-desktop
-
-      - name: Generate latest.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release view "${{ github.ref_name }}" --repo MarshallEriksen-Neura/pi-agent-desktop --json body,publishedAt > meta.json
-          python3 .github/scripts/generate_updater_manifest.py \
-            --assets-dir artifacts \
-            --repo MarshallEriksen-Neura/pi-agent-desktop \
-            --release-tag "${{ github.ref_name }}" \
-            --metadata-json meta.json \
-            --output latest.json
-
-      - name: Verify updater coverage and Weixin checksums
-        run: |
-          for arch in x86_64 aarch64; do
-            (cd artifacts && sha256sum --check "pi-weixin-service-linux-$arch.sha256")
-          done
-          python3 - <<'PY'
-          import json
-          import os
-          with open("latest.json", encoding="utf-8") as manifest_file:
-              manifest = json.load(manifest_file)
-          if manifest["version"] != os.environ["GITHUB_REF_NAME"].removeprefix("v"):
-              raise SystemExit("Updater manifest version differs from the release tag")
-          required = {
-              "windows-x86_64", "windows-x86_64-msi", "windows-x86_64-nsis",
-              "linux-x86_64", "linux-x86_64-appimage", "linux-x86_64-deb", "linux-x86_64-rpm",
-              "darwin-aarch64", "darwin-aarch64-app", "darwin-x86_64", "darwin-x86_64-app",
-          }
-          missing = required.difference(manifest["platforms"])
-          if missing:
-              raise SystemExit(f"Missing updater platforms: {sorted(missing)}")
-          PY
-
-      - name: Upload latest.json and publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-alpha.') }}
-          files: latest.json
-          make_latest: ${{ contains(github.ref_name, '-alpha.') && 'false' || 'true' }}
+          includeUpdaterJson: false
+          args: --target aarch64-apple-darwin --bundles app,dmg
