@@ -32,6 +32,15 @@ function replies(t: TFunc): WeixinReplies {
     elapsed: t("settings.weixin.reply.elapsed"),
     more: t("settings.weixin.reply.more"),
     done: t("settings.weixin.reply.done"),
+    attachment: {
+      attachmentReceiving: t("settings.weixin.attachmentReceiving"),
+      attachmentPrompt: t("settings.weixin.attachmentPrompt"),
+      attachmentTooLarge: t("settings.weixin.attachmentTooLarge"),
+      attachmentFailed: t("settings.weixin.attachmentFailed"),
+      attachmentUnavailable: t("settings.weixin.attachmentUnavailable"),
+      attachmentCapacity: t("settings.weixin.attachmentCapacity"),
+      attachmentQuestion: t("settings.weixin.attachmentQuestion"),
+    },
     interaction: {
       waiting: t("settings.weixin.interaction.waiting"),
       unavailable: t("settings.weixin.interaction.unavailable"),

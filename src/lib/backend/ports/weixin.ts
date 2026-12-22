@@ -136,6 +136,7 @@ export type WeixinReplies = Record<
       | "offline" | "online" | "waitingTarget" | "routePrompt" | "waitForTarget" | "routeFooter",
     string
   >;
+  attachment?: Record<string, string>;
   interaction?: Record<
     "waiting" | "unavailable" | "expired" | "choose" | "text" | "confirm" | "invalid"
       | "accepted" | "cancelled" | "show" | "stale",

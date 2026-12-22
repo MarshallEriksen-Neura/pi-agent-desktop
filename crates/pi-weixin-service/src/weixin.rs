@@ -1,3 +1,5 @@
+#[path = "../../../src-tauri/src/weixin/attachment.rs"]
+mod attachment;
 #[path = "../../../src-tauri/src/weixin/fork.rs"]
 mod fork;
 #[path = "../../../src-tauri/src/weixin/ilink.rs"]
@@ -110,6 +112,8 @@ pub(crate) struct Replies {
     menu: Option<router::MenuCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interaction: Option<interaction::Copy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachment: Option<std::collections::BTreeMap<String, String>>,
     help: String,
     busy: String,
     ready: String,
@@ -152,6 +156,7 @@ fn default_replies() -> Replies {
         done: "已完成".into(),
         menu: None,
         interaction: None,
+        attachment: None,
     }
 }
 

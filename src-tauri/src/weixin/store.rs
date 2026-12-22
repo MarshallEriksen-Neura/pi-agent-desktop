@@ -90,6 +90,7 @@ impl Store {
         db(connection.execute_batch(
             "
             PRAGMA synchronous=FULL;
+            PRAGMA secure_delete=FAST;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS session (target TEXT PRIMARY KEY, path TEXT NOT NULL);
@@ -118,6 +119,10 @@ impl Store {
                 task INTEGER PRIMARY KEY, request TEXT NOT NULL, revision TEXT NOT NULL,
                 expires INTEGER NOT NULL, prompt TEXT NOT NULL, draft TEXT NOT NULL,
                 feedback TEXT, input TEXT
+            );
+            CREATE TABLE IF NOT EXISTS task_attachment (
+                task INTEGER NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL,
+                mime TEXT, bytes BLOB NOT NULL, PRIMARY KEY(task, position)
             );
             CREATE TABLE IF NOT EXISTS task (
                 id INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
@@ -171,6 +176,12 @@ impl Store {
         let data = serde_json::to_string(binding).map_err(|_| "storage")?;
         let mut connection = self.conn()?;
         let transaction = db(connection.transaction())?;
+        // Attachments and reply tokens belong to the original binding.
+        db(transaction.execute(
+            "UPDATE task SET state='stopped' WHERE id IN (SELECT task FROM task_attachment)",
+            [],
+        ))?;
+        db(transaction.execute("DELETE FROM task_attachment", []))?;
         // A new login establishes a new reply scope, even when the bot identity stays the same.
         db(transaction.execute("DELETE FROM task_reply", []))?;
         db(transaction.execute("DELETE FROM task_question", []))?;
@@ -190,7 +201,7 @@ impl Store {
         let mut connection = self.conn()?;
         let transaction = db(connection.transaction())?;
         db(transaction.execute_batch(
-            "DELETE FROM meta; DELETE FROM task; DELETE FROM seen; DELETE FROM session;
+            "DELETE FROM meta; DELETE FROM task_attachment; DELETE FROM task; DELETE FROM seen; DELETE FROM session;
              DELETE FROM detached; DELETE FROM detached_interaction_delivery;
              DELETE FROM task_question;
              DELETE FROM session_source; DELETE FROM task_reply;
@@ -211,7 +222,8 @@ impl Store {
              );
              UPDATE task SET state=CASE WHEN state='queued' THEN 'confirm' ELSE 'unknown' END
              WHERE state='queued' OR (state IN ('running','awaiting_input')
-                AND id NOT IN (SELECT task FROM detached));",
+                AND id NOT IN (SELECT task FROM detached));
+             DELETE FROM task_attachment WHERE task IN (SELECT id FROM task WHERE state='unknown');",
         ))?;
         db(transaction.commit())
     }
@@ -414,6 +426,7 @@ impl Store {
                     params![path, id, target],
                 ))?;
             }
+            db(transaction.execute("DELETE FROM task_attachment WHERE task=?1", [id]))?;
             db(transaction.execute("DELETE FROM detached WHERE task=?1", [id]))?;
             db(transaction.execute("DELETE FROM task_question WHERE task=?1", [id]))?;
             db(transaction.execute("DELETE FROM detached_interaction_delivery WHERE task=?1", [id]))?;
@@ -461,8 +474,37 @@ impl Store {
         state: &str,
         context: &str,
     ) -> Result<Option<i64>> {
+        self.stage_with_attachments(message_id, target, prompt, created, state, context, &[])
+    }
+
+    pub fn stage_with_attachments(
+        &self,
+        message_id: &str,
+        target: &super::runner::Target,
+        prompt: &str,
+        created: u64,
+        state: &str,
+        context: &str,
+        files: &[super::attachment::Attachment],
+    ) -> Result<Option<i64>> {
         let mut connection = self.conn()?;
         let transaction = db(connection.transaction())?;
+        if !files.is_empty() {
+            let (used, pending): (usize, usize) = db(transaction.query_row(
+                "SELECT COALESCE(SUM(length(bytes)),0),COUNT(DISTINCT task) FROM task_attachment",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ))?;
+            if pending >= 32 {
+                return Err("attachmentCapacity");
+            }
+            let incoming: usize = files.iter().map(|file| file.bytes.len()).sum();
+            if incoming > super::attachment::MAX_BYTES
+                || used.saturating_add(incoming) > 64 * 1024 * 1024
+            {
+                return Err("attachmentCapacity");
+            }
+        }
         if message_exists(&transaction, message_id)? {
             return Ok(None);
         }
@@ -485,6 +527,12 @@ impl Store {
             ],
         ))?;
         let id = transaction.last_insert_rowid();
+        for (position, file) in files.iter().enumerate() {
+            db(transaction.execute(
+                "INSERT INTO task_attachment(task,position,name,mime,bytes) VALUES(?1,?2,?3,?4,?5)",
+                params![id, position, file.name, file.mime, file.bytes],
+            ))?;
+        }
         if matches!(state, "queued" | "offline") {
             save_reply_context(&transaction, id, context)?;
         }
@@ -497,6 +545,21 @@ impl Store {
         Ok(Some(id))
     }
 
+    pub fn attachments(&self, task: i64) -> Result<Vec<super::attachment::Attachment>> {
+        let connection = self.conn()?;
+        let mut query = db(connection.prepare(
+            "SELECT name,mime,bytes FROM task_attachment WHERE task=?1 ORDER BY position",
+        ))?;
+        let files = db(query.query_map([task], |row| {
+            Ok(super::attachment::Attachment {
+                name: row.get(0)?,
+                mime: row.get(1)?,
+                bytes: row.get(2)?,
+            })
+        }))?;
+        db(files.collect())
+    }
+
     pub fn transition(&self, id: i64, from: &str, to: &str, answer: &str) -> Result<bool> {
         let mut connection = self.conn()?;
         let transaction = db(connection.transaction())?;
@@ -504,6 +567,9 @@ impl Store {
             "UPDATE task SET state=?1,answer=?2 WHERE id=?3 AND state=?4",
             params![to, answer, id, from],
         ))? == 1;
+        if changed && matches!(to, "stopped" | "failed") {
+            db(transaction.execute("DELETE FROM task_attachment WHERE task=?1", [id]))?;
+        }
         if changed && matches!(to, "confirm" | "stopped" | "failed") {
             db(transaction.execute("DELETE FROM task_reply WHERE task=?1", [id]))?;
         }
@@ -814,6 +880,55 @@ fn migrate_conversations(connection: &mut Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn attachments_follow_rerouted_task_and_are_removed_after_finish() {
+        let store = Store::open(None).unwrap();
+        let first = super::super::runner::Target::fixture("desktop");
+        let second = super::super::runner::Target::fixture("server");
+        let files = [super::super::attachment::Attachment {
+            name: "report.txt".into(),
+            mime: None,
+            bytes: b"contents".to_vec(),
+        }];
+        let id = store
+            .stage_with_attachments(
+                "wx-attachment",
+                &first,
+                "Review",
+                1,
+                "offline",
+                "context",
+                &files,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .stage_with_attachments(
+                    "wx-attachment",
+                    &first,
+                    "Review",
+                    1,
+                    "offline",
+                    "context",
+                    &files
+                )
+                .unwrap(),
+            None
+        );
+        assert!(store.route_task(id, &second, "new-context", 2).unwrap());
+        let record = store.record(id).unwrap().unwrap();
+        assert_eq!(record.target_id, second.id);
+        assert_eq!(record.prompt, "Review");
+        assert_eq!(store.attachments(id).unwrap()[0].bytes, b"contents");
+        assert!(store.transition(id, "queued", "running", "").unwrap());
+        store
+            .finish(id, &second.id, "done", "Read report", None)
+            .unwrap();
+        assert!(store.attachments(id).unwrap().is_empty());
+    }
+
     use super::super::runner::Target;
     use super::*;
 

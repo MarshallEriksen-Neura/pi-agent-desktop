@@ -524,13 +524,23 @@ fn allowed_command(command: &Value) -> bool {
     };
     let keys = match command["type"].as_str() {
         Some("prompt")
+            if command["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(super::attachment::RPC_PREFIX))
+                && command["message"].as_str().is_some_and(|text| {
+                    text.starts_with("/pi-weixin-attachment-v1 ") && text.len() <= 264 * 1024
+                }) =>
+        {
+            &["type", "id", "message"][..]
+        }
+        Some("prompt")
             if command["message"]
                 .as_str()
-                .is_some_and(|text| !text.is_empty() && text.len() <= 32 * 1024) =>
+                .is_some_and(|text| !text.is_empty() && text.len() <= 33 * 1024) =>
         {
             &["type", "message"][..]
         }
-        Some("get_available_models" | "get_state") => &["type", "id"][..],
+        Some("get_available_models" | "get_state" | "get_commands") => &["type", "id"][..],
         Some("set_model")
             if ["provider", "modelId"].into_iter().all(|field| {
                 command[field]
@@ -584,7 +594,14 @@ fn safe_event(line: &str, directory: &Path) -> Option<Value> {
         "response"
             if matches!(
                 event["command"].as_str(),
-                Some("prompt" | "get_state" | "get_available_models" | "set_model" | "abort")
+                Some(
+                    "prompt"
+                        | "get_state"
+                        | "get_available_models"
+                        | "get_commands"
+                        | "set_model"
+                        | "abort"
+                )
             ) =>
         {
             let data = match event["command"].as_str()? {
@@ -597,6 +614,11 @@ fn safe_event(line: &str, directory: &Path) -> Option<Value> {
                         Some(format!("desktop:{}", path.file_name()?.to_str()?))
                     });
                     json!({"sessionFile":session,"model":model(&event["data"]["model"])})
+                }
+                "get_commands" => {
+                    json!({"commands":event["data"]["commands"].as_array().into_iter().flatten().filter(|command|
+                        command["name"] == super::attachment::COMMAND && command["source"] == "extension")
+                        .map(|command| json!({"name":command["name"],"source":"extension"})).collect::<Vec<_>>()})
                 }
                 "get_available_models" => {
                     json!({"models":event["data"]["models"].as_array().into_iter()
@@ -625,6 +647,15 @@ fn safe_event(line: &str, directory: &Path) -> Option<Value> {
             Some(json!({"type":"agent_end","willRetry":event["willRetry"],"messages":messages}))
         }
         "extension_ui_request" => {
+            if event["method"] == "notify"
+                && event["message"].as_str().is_some_and(|text| {
+                    text.starts_with(super::attachment::ACK_PREFIX) && text.len() <= 100
+                })
+            {
+                return Some(
+                    json!({"type":"extension_ui_request","method":"notify","message":event["message"]}),
+                );
+            }
             let mut filtered = serde_json::Map::new();
             let keys = [
                 "type",

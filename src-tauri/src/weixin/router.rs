@@ -1,4 +1,5 @@
 use super::{
+    attachment,
     ilink::{self, Account},
     interaction::{self, Exchange},
     runner::{detached, Session, Target},
@@ -53,17 +54,27 @@ impl Message {
             _ => msg["client_id"].as_str()?.to_owned(),
         };
         let items = msg["item_list"].as_array()?;
-        if items.len() != 1 || items[0]["type"] != 1 {
+        if items.is_empty() || items.len() > 16 {
             return None;
         }
-        let text = items[0]["text_item"]["text"].as_str()?.trim();
+        let text = items
+            .iter()
+            .filter(|item| item["type"] == 1)
+            .filter_map(|item| item["text_item"]["text"].as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let media = items
+            .iter()
+            .any(|item| matches!(item["type"].as_u64(), Some(2 | 4)));
         let context = msg["context_token"].as_str()?;
-        if id.is_empty() || id.len() > 256 || text.is_empty() || context.is_empty() {
+        if id.is_empty() || id.len() > 256 || (text.is_empty() && !media) || context.is_empty() {
             return None;
         }
         Some(Self {
             id: format!("{bot}:{id}"),
-            text: text.to_owned(),
+            text,
             context: context.to_owned(),
             created,
         })
@@ -705,41 +716,64 @@ impl Router {
             }
             _ if text.starts_with('/') => r.invalid,
             _ if text.len() > 32 * 1024 => r.too_long,
-            _ => {
-                let msg = msg.ok_or("protocol")?;
-                let Some(target) = self.target(self.active) else {
-                    return Ok(Some(r.missing));
-                };
-                let requires_confirmation = offline || self.queue.len() >= MAX_QUEUE;
-                let state = if target.availability() == Some(false) {
-                    "offline"
-                } else if requires_confirmation {
-                    "confirm"
+            _ => return self.enqueue(msg.ok_or("protocol")?, text, offline, &[]),
+        };
+        Ok(Some(response))
+    }
+
+    fn enqueue(
+        &mut self,
+        msg: &Message,
+        text: &str,
+        offline: bool,
+        files: &[attachment::Attachment],
+    ) -> Result<Option<String>> {
+        let r = self.binding.replies.clone();
+        if text.len() > 32 * 1024 {
+            return Ok(Some(r.too_long));
+        }
+        let response = {
+            let Some(target) = self.target(self.active) else {
+                return Ok(Some(r.missing));
+            };
+            let requires_confirmation = offline || self.queue.len() >= MAX_QUEUE;
+            let state = if target.availability() == Some(false) {
+                "offline"
+            } else if requires_confirmation {
+                "confirm"
+            } else {
+                "queued"
+            };
+            let staged = if files.is_empty() {
+                self.store
+                    .stage(&msg.id, target, text, msg.created, state, &msg.context)
+            } else {
+                self.store.stage_with_attachments(
+                    &msg.id,
+                    target,
+                    text,
+                    msg.created,
+                    state,
+                    &msg.context,
+                    files,
+                )
+            };
+            let Some(id) = staged? else { return Ok(None) };
+            if state == "offline" {
+                let record = self.store.record(id)?.ok_or("storage")?;
+                self.offer_route(record)
+            } else if requires_confirmation {
+                format!("#{id} · {}", r.confirm)
+            } else {
+                let queued = self.turn.is_some() || !self.queue.is_empty();
+                self.queue.push_back(Pending {
+                    id,
+                    context: msg.context.clone(),
+                });
+                if queued {
+                    format!("#{id} · {}", r.queued)
                 } else {
-                    "queued"
-                };
-                let Some(id) =
-                    self.store
-                        .stage(&msg.id, target, text, msg.created, state, &msg.context)?
-                else {
                     return Ok(None);
-                };
-                if state == "offline" {
-                    let record = self.store.record(id)?.ok_or("storage")?;
-                    self.offer_route(record)
-                } else if requires_confirmation {
-                    format!("#{id} · {}", r.confirm)
-                } else {
-                    let queued = self.turn.is_some() || !self.queue.is_empty();
-                    self.queue.push_back(Pending {
-                        id,
-                        context: msg.context.clone(),
-                    });
-                    if queued {
-                        format!("#{id} · {}", r.queued)
-                    } else {
-                        return Ok(None);
-                    }
                 }
             }
         };
@@ -789,7 +823,8 @@ impl Router {
             let model = menu::model(&self.store, &target.id)?;
             let root = self.root.clone();
             let execution = self.execution.clone();
-            if root.as_ref().is_some_and(SessionRoot::is_remembered) {
+            let files = self.store.attachments(task.id)?;
+            if files.is_empty() && root.as_ref().is_some_and(SessionRoot::is_remembered) {
                 match detached::is_enabled(&target) {
                     Ok(true) => {
                         let remote = format!("weixin-{}", super::vault::new_key()?);
@@ -888,7 +923,12 @@ impl Router {
                         let selected = preference.resolve(&target, &cancel)?;
                         session.set_model(&selected, &cancel)?;
                     }
-                    let answer = session.turn(&record.prompt, &cancel, &exchange)?;
+                    let answer = session.turn_with_attachments(
+                        &record.prompt,
+                        &files,
+                        &cancel,
+                        &exchange,
+                    )?;
                     let path = if root.is_some() {
                         session.path(&cancel)
                     } else {
@@ -1026,6 +1066,11 @@ impl Router {
                     &copy.unavailable,
                     None,
                 )?;
+            }
+            Outcome::Attached(Err(ref error)) if error.starts_with("attachment") => {
+                let message = attachment::copy(&self.binding.replies, error);
+                self.store
+                    .finish(id, &turn.target, "failed", &message, None)?;
             }
             Outcome::Attached(Err(ref error)) if error == "target_offline" => {
                 self.store.hold_after_failed_preflight(id)?;
@@ -1330,6 +1375,56 @@ pub(super) async fn listen(
                     continue;
                 };
                 if store.seen_message(&msg.id)? {
+                    continue;
+                }
+                let items = raw["item_list"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| matches!(item["type"].as_u64(), Some(2 | 4)))
+                    .collect::<Vec<_>>();
+                if !items.is_empty() {
+                    let result = if items.len() > attachment::MAX_ITEMS {
+                        Err("attachmentTooLarge")
+                    } else if router.current_question().is_some() {
+                        Err("attachmentQuestion")
+                    } else if msg.text.len() > 32 * 1024 {
+                        Err("attachmentTooLarge")
+                    } else if let Some(media) = items
+                        .into_iter()
+                        .map(attachment::Media::parse)
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        let notice =
+                            attachment::copy(&router.binding.replies, "attachmentReceiving");
+                        send(account, view, &store, &msg.context, &notice).await?;
+                        attachment::download(media).await.and_then(|files| {
+                            let prompt = if msg.text.is_empty() {
+                                attachment::copy(&router.binding.replies, "attachmentPrompt")
+                            } else {
+                                msg.text.clone()
+                            };
+                            router.enqueue(&msg, &prompt, msg.created < cutoff, &files)
+                        })
+                    } else {
+                        Err("attachmentFailed")
+                    };
+                    let reply = match result {
+                        Ok(reply) => reply,
+                        Err(error) if error.starts_with("attachment") => {
+                            if !store.claim(&msg.id)? {
+                                continue;
+                            }
+                            Some(attachment::copy(&router.binding.replies, error))
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let now = ilink::now_ms();
+                    store.set("received", &now.to_string())?;
+                    view.update(|status| status.last_received_at = Some(now));
+                    if let Some(reply) = reply {
+                        send(account, view, &store, &msg.context, &reply).await?;
+                    }
                     continue;
                 }
                 if router.is_interaction_input(&msg.text) {

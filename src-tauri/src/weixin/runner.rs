@@ -4,13 +4,17 @@ pub(super) mod detached;
 #[cfg(weixin_headless)]
 #[path = "../../../crates/pi-weixin-service/src/detached.rs"]
 pub(super) mod detached;
-use super::interaction::{Exchange, Request};
+use super::{
+    attachment,
+    interaction::{Exchange, Request},
+};
 #[cfg(not(weixin_headless))]
 use crate::projects::{self, RecentProject};
 #[cfg(not(weixin_headless))]
 use crate::remote_profiles::{self, ExecutionBinding, RemotePiProfile};
 #[cfg(weixin_headless)]
 use crate::weixin::ExecutionBinding;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use pi_backend_core::pi_process::{LaunchSpec, PiProcess, ProcessEvent, ProcessLimits};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -386,6 +390,8 @@ enum ModelResponse {
 }
 
 enum Reply {
+    AttachmentCapability(bool),
+    AttachmentAck(String),
     State(Option<String>),
     Model {
         id: String,
@@ -423,6 +429,33 @@ fn assistant(message: &Value) -> Option<String> {
 fn parse_event(line: &str) -> Option<Reply> {
     let event: Value = serde_json::from_str(line).ok()?;
     match event["type"].as_str()? {
+        "response"
+            if event["id"] == "weixin-attachment-commands"
+                && event["command"] == "get_commands" =>
+        {
+            Some(Reply::AttachmentCapability(
+                event["success"] == true
+                    && event["data"]["commands"]
+                        .as_array()
+                        .is_some_and(|commands| {
+                            commands.iter().any(|command| {
+                                command["name"] == attachment::COMMAND
+                                    && command["source"] == "extension"
+                            })
+                        }),
+            ))
+        }
+        "extension_ui_request"
+            if event["method"] == "notify"
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(attachment::ACK_PREFIX)) =>
+        {
+            let ack = event["message"]
+                .as_str()?
+                .strip_prefix(attachment::ACK_PREFIX)?;
+            (ack.len() <= 40).then(|| Reply::AttachmentAck(ack.to_owned()))
+        }
         "response"
             if event["id"]
                 .as_str()
@@ -705,10 +738,97 @@ impl Session {
         cancel: &AtomicBool,
         exchange: &Exchange,
     ) -> Result<String, String> {
+        self.turn_with_attachments(text, &[], cancel, exchange)
+    }
+
+    fn wait_for_attachment(
+        &self,
+        cancel: &AtomicBool,
+        mut matches: impl FnMut(Reply) -> Option<bool>,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + MODEL_STARTUP_TIMEOUT;
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            if self.overflow.load(Ordering::Acquire) {
+                break;
+            }
+            match self.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(Reply::Failed) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(event) => match matches(event) {
+                    Some(true) => return Ok(()),
+                    Some(false) => break,
+                    None => (),
+                },
+                Err(RecvTimeoutError::Timeout) => (),
+            }
+        }
+        Err("attachmentUnavailable".into())
+    }
+
+    fn prepare_attachments(
+        &self,
+        text: &str,
+        files: &[attachment::Attachment],
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.process
+            .send_json_line(r#"{"type":"get_commands","id":"weixin-attachment-commands"}"#)
+            .map_err(|_| "attachmentUnavailable")?;
+        self.wait_for_attachment(cancel, |reply| match reply {
+            Reply::AttachmentCapability(available) => Some(available),
+            _ => None,
+        })?;
+        let encoded = attachment::encode(files)?;
+        let token = super::vault::new_key()?;
+        for (index, chunk) in encoded
+            .as_bytes()
+            .chunks(attachment::TRANSFER_CHUNK)
+            .enumerate()
+        {
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            let ack = format!("{token}:{index}");
+            let command = json!({
+                "type":"prompt",
+                "id":format!("{}{ack}", attachment::RPC_PREFIX),
+                "message":format!("/{} {token} {index} {}", attachment::COMMAND, STANDARD.encode(chunk)),
+            });
+            self.process
+                .send_json_line(&command.to_string())
+                .map_err(|_| "attachmentUnavailable")?;
+            self.wait_for_attachment(cancel, |reply| match reply {
+                Reply::AttachmentAck(value) if value == ack => Some(true),
+                _ => None,
+            })?;
+        }
+        Ok(format!("{}:{token}\n{text}", attachment::COMMAND))
+    }
+
+    pub(super) fn turn_with_attachments(
+        &mut self,
+        text: &str,
+        files: &[attachment::Attachment],
+        cancel: &AtomicBool,
+        exchange: &Exchange,
+    ) -> Result<String, String> {
         self.validate_target()?;
         if cancel.load(Ordering::Acquire) {
             return Err("cancelled".into());
         }
+        let prepared;
+        let text = if files.is_empty() {
+            text
+        } else {
+            prepared = self.prepare_attachments(text, files, cancel)?;
+            &prepared
+        };
+        let attachment_failure = text
+            .strip_prefix(&format!("{}:", attachment::COMMAND))
+            .and_then(|text| text.split_once('\n'))
+            .map(|(token, _)| format!("{token}:failed"));
         let prompt = json!({"type":"prompt","message":text});
         self.process
             .send_json_line(&prompt.to_string())
@@ -724,7 +844,15 @@ impl Session {
                 return Err("overflow".into());
             }
             match self.events.recv_timeout(Duration::from_millis(100)) {
-                Ok(Reply::State(_) | Reply::Model { .. }) => (),
+                Ok(Reply::AttachmentAck(ack)) if attachment_failure.as_deref() == Some(&ack) => {
+                    return Err("attachmentUnavailable".into());
+                }
+                Ok(
+                    Reply::State(_)
+                    | Reply::Model { .. }
+                    | Reply::AttachmentCapability(_)
+                    | Reply::AttachmentAck(_),
+                ) => (),
                 Ok(Reply::Assistant(text)) => last = text,
                 Ok(Reply::Interaction(request)) => {
                     let request = request.map_err(|_| "interaction_unavailable")?;
@@ -754,6 +882,52 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn attachments_are_staged_before_prompt_and_require_worker_capability() {
+        let command = r#"
+            const readline = require('node:readline');
+            const send = value => console.log(JSON.stringify(value));
+            let pending = [];
+            readline.createInterface({input:process.stdin}).on('line', line => {
+                const request = JSON.parse(line);
+                if (request.type === 'get_commands') {
+                    const commands = process.argv[1] === 'old' ? [] : [
+                        {name:'pi-weixin-attachment-v1',source:'extension'}
+                    ];
+                    send({type:'response',command:'get_commands',id:request.id,success:true,data:{commands}});
+                } else if (request.message.startsWith('/pi-weixin-attachment-v1 ')) {
+                    const [, token, index, data] = request.message.split(' ');
+                    pending.push(Buffer.from(data, 'base64'));
+                    send({type:'extension_ui_request',method:'notify',message:'weixin-attachment-ack:'+token+':'+index});
+                } else {
+                    const files = JSON.parse(Buffer.concat(pending).toString());
+                    const file = Buffer.from(files[0].data, 'base64');
+                    const text = request.message.endsWith('\nReview') && file.length === 256 * 1024
+                        && file[0] === 42 && file[file.length - 1] === 42 && pending.length > 1 ? 'read attachment' : 'failed';
+                    send({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text}]}]});
+                }
+            });
+        "#;
+        let files = [attachment::Attachment {
+            name: "report.txt".into(),
+            mime: None,
+            bytes: vec![42; 256 * 1024],
+        }];
+        let exchange = Exchange::new(tokio::sync::mpsc::channel(1).0);
+        for variant in ["old", "new"] {
+            let spec = LaunchSpec::new("node").arg("-e").arg(command).arg(variant);
+            let mut session = Session::spawn(&spec, Target::fixture("test").binding).unwrap();
+            let result =
+                session.turn_with_attachments("Review", &files, &AtomicBool::new(false), &exchange);
+            if variant == "old" {
+                assert_eq!(result.unwrap_err(), "attachmentUnavailable");
+            } else {
+                assert_eq!(result.unwrap(), "read attachment");
+            }
+        }
+    }
+
     use super::*;
 
     #[cfg(not(weixin_headless))]

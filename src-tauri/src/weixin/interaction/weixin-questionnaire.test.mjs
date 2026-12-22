@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync, existsSync } from "node:fs";
 import weixinQuestionnaire from "./weixin-questionnaire.js";
 
 const questions = [
@@ -17,16 +18,21 @@ const questions = [
 function setup() {
   let tool;
   let beforeStart;
+  const events = new Map();
+  const commands = new Map();
   weixinQuestionnaire({
     registerTool(value) {
       tool = value;
     },
+    registerCommand(name, command) {
+      commands.set(name, command);
+    },
     on(event, handler) {
-      assert.equal(event, "before_agent_start");
-      beforeStart = handler;
+      events.set(event, handler);
+      if (event === "before_agent_start") beforeStart = handler;
     },
   });
-  return { tool, beforeStart };
+  return { tool, beforeStart, events, commands };
 }
 
 test("one RPC input contains the complete questionnaire and returns selected labels", async () => {
@@ -84,4 +90,40 @@ test("prefers the Weixin questionnaire when both tools are active for this run",
   options.selectedTools = ["read", "ask_user_question"];
   beforeStart({ systemPromptOptions: options });
   assert.deepEqual(options.selectedTools, ["read", "ask_user_question"]);
+});
+
+test("Weixin attachment transport stages bytes outside the workspace and supplies Pi image input", async () => {
+  const { events, commands } = setup();
+  const command = commands.get("pi-weixin-attachment-v1");
+  const token = "7".repeat(32);
+  const replies = [];
+  const ctx = { ui: { notify: (message) => replies.push(message) } };
+  const image = "iVBORw0KGgo=";
+  const wire = Buffer.from(JSON.stringify([
+    { name: "../../draft.txt", mime: null, data: Buffer.from("sample text").toString("base64") },
+    { name: "photo.png", mime: "image/png", data: image },
+  ]));
+  const parts = [wire.subarray(0, 35), wire.subarray(35)];
+  const send = (i, chunk) => command.handler(token + " " + i + " " + chunk.toString("base64"), ctx);
+  try {
+    await send(1, parts[1]);
+    assert.equal(replies.length, 0);
+    await send(0, parts[0]);
+    await send(1, parts[1]);
+    assert.equal(replies.length, 2);
+    const result = events.get("input")({ source: "rpc", text: "pi-weixin-attachment-v1:" + token + "\nInspect" }, ctx);
+    assert.equal(result.action, "transform");
+    assert.ok(result.text.startsWith("Inspect\n"));
+    assert.ok(!result.text.includes(image));
+    const [textPath, imagePath] = result.text.split("\n").slice(-2).map(line => JSON.parse(line));
+    assert.equal(readFileSync(textPath, "utf8"), "sample text");
+    assert.ok(!textPath.includes(".."));
+    assert.ok(existsSync(imagePath));
+    assert.deepEqual(result.images, [{ type: "image", mimeType: "image/png", data: image }]);
+    assert.deepEqual(events.get("input")({ source: "rpc", text: "pi-weixin-attachment-v1:" + token + "\nReplay" }, ctx), { action: "handled" });
+    events.get("session_shutdown")();
+    assert.equal(existsSync(textPath), false);
+  } finally {
+    events.get("session_shutdown")();
+  }
 });
