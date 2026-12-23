@@ -191,6 +191,9 @@ test("WeChat settings connect, manage workspaces, and continue a saved conversat
       const taskHistory = render(React.createElement(history.WeixinHistory));
       fireEvent.click(taskHistory.getByRole("button", { name: "WeChat task history" }));
       assert.ok(await taskHistory.findByText(/Laptop · Waiting for a WeChat reply/));
+      const dialog = taskHistory.getByRole("dialog", { name: "WeChat task history" });
+      assert.equal(dialog.parentElement?.parentElement === document.body, true, "History must render outside the sidebar");
+      assert.equal(dialog.textContent?.includes("Remote reply"), true);
       const actions = await taskHistory.findAllByRole("button", { name: "Continue on desktop", hidden: true });
       assert.equal(actions.length, 1);
       fireEvent.click(actions[0]);

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { MessagesSquare, X } from "lucide-react";
 import { getBackendKind, getPort } from "@/lib/backend/composition/container";
 import type { WeixinRecord } from "@/lib/backend/ports";
@@ -85,7 +86,7 @@ export function WeixinHistory() {
         <MessagesSquare size={13} />
         {t("settings.weixin.history")}
       </button>
-      {open && (
+      {open && createPortal(
         <div onClick={onClose}
           style={{ position: "fixed", inset: 0, zIndex: 1000, display: "grid", placeItems: "center",
             padding: 24, background: "rgba(0,0,0,0.36)" }}>
@@ -126,7 +127,8 @@ export function WeixinHistory() {
                     </details>
                   ))}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );
