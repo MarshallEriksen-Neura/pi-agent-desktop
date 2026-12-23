@@ -42,7 +42,8 @@ jobs:
       matrix:
         include:
           - platform: "macos-latest"
-            runner: macos-15
+            # Cross-build Apple Silicon on the runner verified for the v0.18.5 fallback.
+            runner: macos-15-intel
             args: "--target aarch64-apple-darwin --bundles app,dmg"
           - platform: "macos-latest"
             runner: macos-15-intel
