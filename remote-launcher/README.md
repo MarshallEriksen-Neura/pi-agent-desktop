@@ -83,8 +83,30 @@ Package and skill mutations carry the `stateToken` returned by `inspect`. The la
 
 The launcher resolves only `pi`, `skills`, or the `npx -y skills@latest` fallback and constructs their allowlisted arguments itself. Long-running commands execute in a dedicated process group when `setsid` is available; timeout sends TERM and then KILL to the group. Snapshot settings expose only `packages`; package locks expose only package versions. Diagnostics are bounded and redact URL userinfo and common authorization, token, password, secret, and API-key forms.
 
+### Detached task control
+
+Launcher revision 33 advertises `pi-task-control-v1`. The `--control` mode takes one Base64-encoded JSON request containing `protocolVersion: 1`, the expected server ID, the task ID, a controller UUID, and an operation. `inspect` reports the current claim, `acquire` claims an available task, `takeover` replaces an existing claim, `renew` extends a live matching claim, and `release` releases a matching claim. A claim lasts 45 seconds. Responses report ownership and the remaining time without including the holder's controller ID.
+
+Claim changes share the task's writer lock with `--send` and `--stop`. For a controlled task, sending a mutating RPC or stopping the task requires the matching controller UUID after the server ID in the command arguments. Read-only RPC queries and attach streams remain available to other devices. On takeover, subsequent commands from the previous controller receive `taskControlRequired`. Pending work already accepted by Pi continues while control changes hands.
+
+Tasks started through `--start-detached-session` or `--start-detached-native-session` require a claim before accepting mutations. A task created through the legacy start mode accepts existing clients until its first claim. Release and expiration preserve that task's requirement for a new claim. Weixin-managed tasks retain their existing control path.
+
+Launcher revision 34 advertises `pi-remote-session-pin-v1`. The `--run-native-session`, `--start-detached-native-session`, and `--attach-native-session` aliases require both `expectedServerId` and `expectedNativeSessionId` in the existing runtime payload. A pinned fresh start requires a resume transcript with the matching native session ID. An existing task can be attached before the transcript is flushed when Pi has published the matching ID. If the task changes sessions, the pinned attach closes with `sessionIdentityChanged`. New supervisors also record the session's start sequence so pinned attaches replay the current session's journal records.
+
+The remote projects response includes projects with a live detached task even if their recent-project entry is unavailable. Projects with busy tasks include a positive `busyTaskCount` and appear first, with recency ordering within each group.
+
+### Cross-device session recovery
+
+The remote session catalog uses the SSH account's existing Pi JSONL files. Projects with a running turn appear first in the project list. Opening a discovered live session attaches to its supervisor and replays the task journal. When the task has exited, the saved conversation can be resumed from its Pi JSONL file.
+
+Revision 34 advertises `pi-remote-session-pin-v1`. The `--run-native-session`, `--start-detached-native-session`, and `--attach-native-session` modes require the expected server and native session IDs. Resumed runs validate the transcript header. Live attachments validate the task's current native session association. A mismatch is reported as `sessionIdentityChanged`.
+
+Revision 35 advertises `pi-remote-sessions-sync-v1`. The `--sessions-sync` mode takes a Base64-encoded protocol 1 request with `operation: "sync"`, `cwd`, `expectedServerId`, and up to 200 distinct `{ id, version }` entries in `known`. An empty list returns the bounded catalog. Subsequent replies contain changed summaries in `changes` and IDs outside the current catalog window in `removedIds`. The window includes trash entries. Removal from the window alone does not imply deletion. The request limit is 48 KiB before encoding.
+
+Each summary has a `version` covering its visible fields and a `metadataVersion` covering title and trash state. A transcript append or task update can change the former while preserving the latter. The `--sessions` operations `rename`, `trash`, and `restore` require `expectedMetadataVersion` and return the updated summary. A stale token returns `sessionMetadataConflict`. Refresh the catalog to review the current state before retrying. Legacy list, read, and activate replies retain their original shape.
+
 ## Lifecycle
 
-Version 1 is attached to the SSH connection. Closing the app or stopping a conversation asks the launcher to terminate Pi, with a forced-kill fallback. Durable reattach, multi-client sharing, and guaranteed termination after network loss are not provided.
+Attached Pi starts with the SSH connection and receives a shutdown signal when that connection closes. During a network interruption the desktop may lose the connection before the server notices. The launcher checks for an existing session writer before resuming the saved conversation.
 
-The SSH channel carries a liveness probe (`ServerAliveInterval=15`, `ServerAliveCountMax=3`), so a network partition ends the connection after roughly 45 seconds instead of leaving the desktop blocked on a socket that will never answer. What ends is the local `ssh` process: the remote Pi is terminated by SIGHUP forwarding, which requires the remote sshd to notice the dead peer first, and that can lag well behind. So after a partition the desktop reports the remote process status as **unknown** and does not reconnect on its own — a reconnect could start a second Pi against a session file the first one still owns. Recovery is an explicit restart.
+Detached Pi runs under its supervisor and keeps running when the desktop closes its connection. Reconnecting uses the active task's journal cursor when the desktop still has the corresponding transcript in memory. Once the supervisor exits, the native transcript remains available after its task journal is reaped.

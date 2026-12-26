@@ -49,7 +49,7 @@ type Notice = {
   text: string;
 };
 
-const EMPTY_DRAFT: RemotePiProfileInput = { name: "", sshHost: "" };
+const EMPTY_DRAFT: RemotePiProfileInput = { name: "", sshHost: "", lifecycle: "detached" };
 
 /** Display order — mirrors CHECK_ORDER in `src-tauri/src/remote_profiles.rs`. */
 const CHECK_IDS: RemoteReadinessCheckId[] = [

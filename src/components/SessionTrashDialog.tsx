@@ -10,6 +10,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 
 export function SessionTrashDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useT();
+  const remoteTrash = useSessions((state) => state.remoteServerId !== null);
   const {
     trashedSessions,
     trashLoaded,
@@ -56,7 +57,7 @@ export function SessionTrashDialog({ open, onClose }: { open: boolean; onClose: 
     setBusyId(session.tombstoneId);
     setError("");
     try {
-      await restoreTrashedSession(session.tombstoneId);
+      await restoreTrashedSession(session.tombstoneId, session);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -123,7 +124,7 @@ export function SessionTrashDialog({ open, onClose }: { open: boolean; onClose: 
                   <p id={subtitleId} style={SUBTITLE}>{t("trash.subtitle")}</p>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  {sorted.length > 0 && (
+                  {!remoteTrash && sorted.length > 0 && (
                     <button
                       className="pi-row"
                       onClick={() => setConfirmEmpty(true)}
@@ -182,7 +183,7 @@ export function SessionTrashDialog({ open, onClose }: { open: boolean; onClose: 
                           >
                             {busy ? <Loader2 size={14} className="pi-spin" /> : <RotateCcw size={14} />}
                           </button>
-                          <button
+                          {!session.remoteServerId && <button
                             className="pi-row"
                             disabled={busy}
                             onClick={() => setPurgeTarget(session)}
@@ -191,7 +192,7 @@ export function SessionTrashDialog({ open, onClose }: { open: boolean; onClose: 
                             style={{ ...ICON_BUTTON, color: "var(--danger)" }}
                           >
                             <Trash2 size={14} />
-                          </button>
+                          </button>}
                         </div>
                       </div>
                     );

@@ -44,9 +44,28 @@ if [ "$mode" = "--capabilities" ]; then
     printf '%s\n' 'capabilities_invalid_arguments' >&2
     exit 64
   fi
-  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":31,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1"' "$questionnaire_capability" ']}'
+  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":35,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
   exit 0
 fi
+
+guarded=''
+pinned=''
+sessions_sync=0
+case "$mode" in
+  --sessions-sync)
+    sessions_sync=1
+    mode="--sessions"
+    ;;
+  --run-native-session|--attach-native-session|--start-detached-native-session)
+    guarded=1
+    pinned=1
+    mode=${mode%-native-session}
+    ;;
+  --run-session|--attach-session|--start-detached-session)
+    guarded=1
+    mode=${mode%-session}
+    ;;
+esac
 
 if [ "$mode" = "--manage" ]; then
   if [ "$#" -ne 1 ]; then
@@ -71,7 +90,7 @@ elif [ "$mode" = "--reap" ]; then
 elif [ "$mode" = "--status" ]; then
   # The only mode that takes an optional argument: with an id it reports one
   # task, without one it lists them.
-  if [ "$#" -gt 2 ]; then
+  if [ "$#" -gt 3 ] || { [ "$#" -eq 3 ] && { [ -z "$payload" ] || [ -z "$3" ]; }; }; then
     printf '%s\n' 'task_invalid_arguments' >&2
     exit 64
   fi
@@ -79,7 +98,8 @@ elif [ "$mode" = "--status" ]; then
 elif [ "$mode" = "--stop" ] || [ "$mode" = "--send" ]; then
   # A task id is already constrained to [a-z0-9-], so it travels as itself
   # rather than base64 — encoding it would only hide a malformed one.
-  if [ "$#" -ne 2 ] || [ -z "$payload" ]; then
+  if [ "$#" -lt 2 ] || [ "$#" -gt 4 ] || [ -z "$payload" ] || \
+     { [ "$#" -ge 3 ] && [ -z "$3" ]; } || { [ "$#" -eq 4 ] && [ -z "$4" ]; }; then
     printf '%s\n' 'task_invalid_arguments' >&2
     exit 64
   fi
@@ -87,7 +107,7 @@ elif [ "$mode" = "--stop" ] || [ "$mode" = "--send" ]; then
 elif [ "$mode" = "--run" ] || [ "$mode" = "--preflight" ] || \
      [ "$mode" = "--start-detached" ] || [ "$mode" = "--supervise" ] || \
      [ "$mode" = "--attach" ] || [ "$mode" = "--workspace" ] || \
-     [ "$mode" = "--repository" ] || [ "$mode" = "--fork-session" ]; then
+     [ "$mode" = "--repository" ] || [ "$mode" = "--fork-session" ] || [ "$mode" = "--sessions" ] || [ "$mode" = "--control" ]; then
   if [ "$#" -ne 2 ] || [ -z "$payload" ]; then
     printf '%s\n' 'missing launcher payload' >&2
     exit 64
@@ -149,6 +169,11 @@ fi
 
 export PI_DESKTOP_LAUNCHER_PAYLOAD="$decoded"
 export PI_DESKTOP_LAUNCHER_MODE="$mode"
+export PI_DESKTOP_SESSION_GUARDED="$guarded"
+export PI_DESKTOP_SESSION_PINNED="$pinned"
+export PI_DESKTOP_SESSIONS_SYNC="$sessions_sync"
+export PI_DESKTOP_EXPECTED_SERVER_ID="${3:-}"
+export PI_DESKTOP_TASK_CONTROLLER_ID="${4:-}"
 export PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE=''
 case "$mode" in
   --run|--supervise) export PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE="$questionnaire_source" ;;
@@ -1546,7 +1571,7 @@ async function runManagement() {
 // --- detached tasks (V2.1) -------------------------------------------------
 // Contract: docs/remote-agent-v2-supervisor-protocol.md. Every bound below comes
 // from a measurement in docs/remote-agent-v1-acceptance.md, not an estimate.
-const TASK_MODES = ["--start-detached", "--supervise", "--status", "--stop", "--send", "--reap", "--attach"];
+const TASK_MODES = ["--start-detached", "--supervise", "--status", "--stop", "--send", "--reap", "--attach", "--control"];
 const STATUS_VERSION = 1;
 /** Longest JSONL line observed was 8513 chars; this bounds a runaway one. */
 const MAX_EVENT_BYTES = 1024 * 1024;
@@ -1560,9 +1585,17 @@ const TASK_IDLE_TTL_MS = 6 * 60 * 60 * 1000;
 /** Per host. The launcher has no profile concept; a desktop may cap tighter. */
 const MAX_LIVE_TASKS = 8;
 const MAX_TASK_LIST = 64;
+const MAX_CATALOG_TASK_ENTRIES = 1024;
 const SUPERVISOR_START_TIMEOUT_MS = 15_000;
 const STOP_CONFIRM_TIMEOUT_MS = 5_000;
 const STDIN_LOCK_TIMEOUT_MS = 5_000;
+const TASK_CONTROL_TTL_MS = 45_000;
+const TASK_CONTROLLER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const TASK_READ_ONLY_COMMANDS = new Set([
+  "get_state", "get_messages", "get_last_assistant_text", "get_available_models",
+  "get_available_thinking_levels", "get_session_stats", "get_fork_messages",
+  "get_entries", "get_tree", "get_commands",
+]);
 const MAX_SEND_BYTES = 1024 * 1024;
 const STATUS_THROTTLE_MS = 1_000;
 // Where the "journal adds a hop, so latency is bounded but nonzero" cost lands.
@@ -1572,6 +1605,7 @@ const ATTACH_POLL_MS = 100;
 const SEND_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SEND_RECORDS = 256;
 const TASK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{7,63}$/;
+const NATIVE_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SEGMENT_PATTERN = /^events-(\d{12})\.jsonl$/;
 // Read-only workspace browsing (V2.3). Bounded because the reply crosses ssh as one
 // line: a directory with 100k entries or a 200 MB file must fail loudly, not stall a
@@ -3244,12 +3278,737 @@ else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--provider-sync") runProvider
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--workspace") runWorkspaceMode();
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--repository") runRepositoryMode();
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--fork-session") runSessionForkMode();
+else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--sessions") runRemoteSessionsMode();
 else if (TASK_MODES.includes(process.env.PI_DESKTOP_LAUNCHER_MODE)) runTaskMode();
 else runLauncherMode();
 
 function fail(message, code = 65) {
   process.stderr.write(`${message}\n`);
   process.exit(code);
+}
+
+function checkRemoteServerIdentity(expected, required = false) {
+  if (expected === undefined && !required) return;
+  remoteSessionStore().serverId(expected, required);
+}
+
+function guardTaskServerIdentity(expected, required = false) {
+  try { checkRemoteServerIdentity(expected, required); }
+  catch (error) {
+    taskFail(error?.message === "serverIdentityChanged" ? error.message : "invalidSessionRequest");
+  }
+}
+
+function checkNativeSessionPin(payload, required = process.env.PI_DESKTOP_SESSION_PINNED === "1") {
+  const expected = payload?.expectedNativeSessionId;
+  if ((expected !== undefined || required) &&
+      (typeof expected !== "string" || !NATIVE_SESSION_ID_PATTERN.test(expected))) {
+    throw new Error("invalidSessionRequest");
+  }
+  return expected;
+}
+
+function nativeSessionAnnouncement(event) {
+  const state = event?.type === "response" && event.command === "get_state" && event.success === true
+    ? event.data : null;
+  const announcedId = state?.sessionId ?? (event?.type === "session" ? event.id : undefined);
+  return {
+    id: typeof announcedId === "string" && NATIVE_SESSION_ID_PATTERN.test(announcedId) ? announcedId : undefined,
+    path: state?.sessionFile ?? state?.sessionPath,
+  };
+}
+
+// Shares Pi's native transcript, with launcher-owned metadata scoped to the
+// canonical remote workspace and the authenticated SSH account.
+function remoteSessionStore() {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { homedir } = require("node:os");
+  const { randomUUID, createHash } = require("node:crypto");
+  const { fileURLToPath } = require("node:url");
+  const root = path.join(homedir(), ".pi-desktop");
+  const catalog = path.join(root, "session-catalog");
+  const metadataRoot = path.join(catalog, "projects");
+  const idPattern = NATIVE_SESSION_ID_PATTERN;
+  const serverPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | noFollow;
+  const maxDirectoryEntries = 8192;
+  const maxTranscript = 2 * 1024 * 1024;
+  const failSession = (code) => { throw new Error(code); };
+  const validPath = (value) => typeof value === "string" && value.startsWith("/") &&
+    Buffer.byteLength(value) <= MAX_WORKSPACE_PATH_BYTES && !/[\u0000-\u001f\u007f]/.test(value);
+  const key = (value) => createHash("sha256").update(value).digest("hex");
+  const cwdOf = (value) => {
+    if (!validPath(value)) failSession("invalidSessionRequest");
+    try {
+      const real = fs.realpathSync(value);
+      if (validPath(real) && fs.statSync(real).isDirectory()) return real;
+    } catch { /* missing or inaccessible */ }
+    failSession("workspaceUnavailable");
+  };
+  const ensureDirectory = (directory) => {
+    try { fs.mkdirSync(directory, { mode: 0o700 }); } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    if (!fs.lstatSync(directory).isDirectory()) failSession("sessionStorageUnavailable");
+  };
+  const ensureCatalog = () => {
+    ensureDirectory(root);
+    ensureDirectory(catalog);
+  };
+  const fsyncDir = (directory) => {
+    if (process.platform === "win32") return;
+    const fd = fs.openSync(directory, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | noFollow);
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  };
+  const publish = (file, value, exclusive = false) => {
+    const directory = path.dirname(file);
+    const temporary = path.join(directory, "." + randomUUID() + ".tmp");
+    try {
+      const fd = fs.openSync(temporary, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(value) + "\n");
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      if (exclusive) fs.linkSync(temporary, file);
+      else fs.renameSync(temporary, file);
+      fsyncDir(directory);
+    } finally {
+      try { fs.unlinkSync(temporary); } catch { /* already renamed or removed */ }
+    }
+  };
+  const readBytes = (fd, count, position = 0) => {
+    const bytes = Buffer.alloc(count);
+    let used = 0;
+    while (used < count) {
+      const read = fs.readSync(fd, bytes, used, count - used, position + used);
+      if (read === 0) break;
+      used += read;
+    }
+    return bytes.subarray(0, used);
+  };
+  const readObject = (file, max = 16 * 1024, flags = readFlags) => {
+    let fd;
+    try {
+      fd = fs.openSync(file, flags);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > max) failSession("sessionStorageUnavailable");
+      return JSON.parse(readBytes(fd, stat.size).toString("utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+  };
+  const directoryEntries = (directory, max, operation) => {
+    let handle;
+    try {
+      if (!fs.lstatSync(directory).isDirectory()) failSession("sessionStorageUnavailable");
+      handle = fs.opendirSync(directory);
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+    try {
+      for (let count = 0, entry; (entry = handle.readSync()) !== null; count += 1) {
+        if (count >= max) failSession("sessionScanLimit");
+        operation(entry);
+      }
+    } finally { handle.closeSync(); }
+  };
+  const serverId = (expected, required = false) => {
+    if ((expected !== undefined || required) && (typeof expected !== "string" || !serverPattern.test(expected))) {
+      failSession("invalidSessionRequest");
+    }
+    const identity = path.join(catalog, "identity.json");
+    for (const directory of [root, catalog]) {
+      if (fs.existsSync(directory) && !fs.lstatSync(directory).isDirectory()) {
+        failSession("sessionStorageUnavailable");
+      }
+    }
+    let value = readObject(identity);
+    if (!value && expected !== undefined) failSession("serverIdentityChanged");
+    if (!value) {
+      ensureCatalog();
+      try { publish(identity, { version: 1, serverId: randomUUID() }, true); } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+      }
+      value = readObject(identity);
+    }
+    if (value?.version !== 1 || !serverPattern.test(value.serverId ?? "")) {
+      failSession("sessionStorageUnavailable");
+    }
+    if (expected !== undefined && expected !== value.serverId) failSession("serverIdentityChanged");
+    return value.serverId;
+  };
+  const projectRoot = (cwd) => path.join(metadataRoot, key(cwd));
+  const ensureProjectRoot = (cwd) => {
+    ensureCatalog();
+    ensureDirectory(metadataRoot);
+    const directory = projectRoot(cwd);
+    ensureDirectory(directory);
+    return directory;
+  };
+  const remember = (cwd) => {
+    publish(path.join(ensureProjectRoot(cwd), "project.json"), { cwd, updatedAt: Date.now() });
+  };
+  const metadata = (cwd, id, kind) => path.join(projectRoot(cwd), key(id) + "." + kind + ".json");
+  const forEachTaskStatus = (visit, { skipUnreadable = false } = {}) => {
+    const directory = path.join(root, "tasks");
+    directoryEntries(directory, MAX_CATALOG_TASK_ENTRIES, (entry) => {
+      if (!entry.isDirectory() || !TASK_ID_PATTERN.test(entry.name)) return;
+      const taskDirectory = path.join(directory, entry.name);
+      let status;
+      try { status = readObject(path.join(taskDirectory, "status.json"), MAX_EVENT_BYTES); }
+      catch (error) {
+        if (!skipUnreadable) throw error;
+        return;
+      }
+      if (status?.statusVersion === STATUS_VERSION) visit(entry.name, taskDirectory, status);
+    });
+  };
+  const liveTask = (status) => status.state === "running" && status.stale !== true &&
+    pidAlive(status.supervisorPid) && pidAlive(status.pid);
+  const taskUpdatedAt = (status) => {
+    if (Number.isSafeInteger(status.updatedAt) && status.updatedAt >= 0) return status.updatedAt;
+    if (Number.isSafeInteger(status.startedAt) && status.startedAt >= 0) return status.startedAt;
+    return 0;
+  };
+  const projects = () => {
+    const byCwd = new Map();
+    directoryEntries(metadataRoot, maxDirectoryEntries, (entry) => {
+      if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name)) return;
+      const value = readObject(path.join(metadataRoot, entry.name, "project.json"));
+      if (!validPath(value?.cwd) || !Number.isSafeInteger(value.updatedAt) ||
+          value.updatedAt < 0 || key(value.cwd) !== entry.name) return;
+      try {
+        if (cwdOf(value.cwd) === value.cwd) {
+          byCwd.set(value.cwd, { cwd: value.cwd, updatedAt: value.updatedAt });
+        }
+      } catch { /* deleted or moved workspace */ }
+    });
+    // Include projects even before Pi has published its session or written JSONL.
+    // Project discovery needs only task status and never scans transcripts.
+    forEachTaskStatus((_taskId, _taskDirectory, status) => {
+      if (!liveTask(status)) return;
+      let cwd;
+      try { cwd = cwdOf(status.cwd); } catch { return; }
+      const project = byCwd.get(cwd) ?? { cwd, updatedAt: 0 };
+      project.updatedAt = Math.max(project.updatedAt, taskUpdatedAt(status));
+      if (status.busy === true) project.busyTaskCount = (project.busyTaskCount ?? 0) + 1;
+      byCwd.set(cwd, project);
+    }, { skipUnreadable: true });
+    return Array.from(byCwd.values()).sort((a, b) =>
+      Number(b.busyTaskCount > 0) - Number(a.busyTaskCount > 0) ||
+      b.updatedAt - a.updatedAt || a.cwd.localeCompare(b.cwd)).slice(0, 100);
+  };
+  const resolveConfigPath = (value, cwd) => {
+    if (value === "~") return homedir();
+    if (value.startsWith("~/")) return path.join(homedir(), value.slice(2));
+    if (value.startsWith("file://")) return fileURLToPath(value);
+    return path.resolve(cwd, value);
+  };
+  const configuredSessionDir = (settings) => {
+    try {
+      const value = readObject(settings, 1024 * 1024, readFlags & ~noFollow)?.sessionDir;
+      return typeof value === "string" && value ? value : null;
+    } catch (error) {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+  };
+  const sessionDirectories = (cwd) => {
+    const env = projectAgentEnvironment(cwd);
+    const globalAgent = resolveConfigPath(process.env.PI_CODING_AGENT_DIR || "~/.pi/agent", cwd);
+    const agent = resolveConfigPath(env.PI_CODING_AGENT_DIR || "~/.pi/agent", cwd);
+    const configured = env.PI_CODING_AGENT_SESSION_DIR ||
+      configuredSessionDir(path.join(cwd, ".pi", "settings.json")) ||
+      configuredSessionDir(path.join(agent, "settings.json"));
+    const encodedCwd = cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
+    // Keep earlier default sessions discoverable when the project switches to an
+    // isolated agent directory or chooses a custom sessionDir.
+    const isolatedAgent = path.join(cwd, ".pi", "agent");
+    const candidates = [agent, globalAgent, isolatedAgent]
+      .map((base) => path.join(base, "sessions", "--" + encodedCwd + "--"));
+    if (configured) candidates.unshift(resolveConfigPath(configured, cwd));
+    const result = new Set();
+    for (const candidate of candidates) {
+      try {
+        const real = fs.realpathSync(candidate);
+        if (fs.statSync(real).isDirectory()) result.add(real);
+      } catch (error) { if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error; }
+    }
+    return result;
+  };
+  const readHeader = (bytes, cwd) => {
+    const newline = bytes.indexOf(0x0a);
+    if (newline < 0) return null;
+    try {
+      const header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, newline)));
+      if (header?.type === "session" && [1, 2, 3].includes(header.version) &&
+          idPattern.test(header.id ?? "") && cwdOf(header.cwd) === cwd) return header;
+    } catch { /* invalid or another workspace */ }
+    return null;
+  };
+  const withNativeFile = (file, read) => {
+    let fd;
+    try {
+      if (!fs.lstatSync(file).isFile()) return null;
+      fd = fs.openSync(file, readFlags);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) return null;
+      return read(fd, stat);
+    } catch (error) {
+      if (["ENOENT", "ELOOP", "ENOTDIR"].includes(error.code)) return null;
+      throw error;
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+  };
+  const truncate = (value, length) => typeof value === "string"
+    ? Array.from(value.replace(/\s+/g, " ").trim()).slice(0, length).join("")
+    : "";
+  const time = (value) => Math.max(0, Math.floor(value));
+  const summary = (cwd, file, display = true) => withNativeFile(file, (fd, stat) => {
+    const head = readBytes(fd, Math.min(stat.size, 16 * 1024));
+    const header = readHeader(head, cwd);
+    if (!header) return null;
+    const now = Number.isFinite(Date.parse(header.timestamp)) ? Date.parse(header.timestamp) : stat.birthtimeMs;
+    const result = { path: file, id: header.id, name: "", preview: "", createdAt: time(now), updatedAt: time(stat.mtimeMs) };
+    if (!display) return result;
+    const parseLines = (bytes, skipHeader) => {
+      const lines = bytes.toString("utf8").split("\n");
+      if (skipHeader) lines.shift();
+      if (lines.at(-1) !== "") lines.pop();
+      return lines.map((line) => { try { return JSON.parse(line); } catch { return null; } });
+    };
+    let nativeName = "";
+    let firstUser = "";
+    const records = parseLines(head, true);
+    if (stat.size > head.length) {
+      const tailStart = Math.max(1, stat.size - 16 * 1024);
+      records.push(...parseLines(readBytes(fd, stat.size - tailStart, tailStart), true));
+    }
+    for (const entry of records) {
+      if (entry?.type === "session_info") nativeName = truncate(entry.name, 120);
+      if (entry?.type !== "message" || !["user", "assistant"].includes(entry.message?.role)) continue;
+      const content = entry.message.content;
+      const value = Array.isArray(content)
+        ? content.filter((block) => block?.type === "text").map((block) => block.text).join(" ")
+        : content;
+      const preview = truncate(value, 160);
+      if (preview) result.preview = preview;
+      if (!firstUser && entry.message.role === "user") firstUser = truncate(value, 60);
+    }
+    result.name = nativeName || firstUser;
+    return withMetadata(cwd, result);
+  });
+  const readMetadata = (cwd, id) => {
+    const current = readObject(metadata(cwd, id, "state"));
+    const title = current ? null : readObject(metadata(cwd, id, "title"));
+    const trash = current ? null : readObject(metadata(cwd, id, "trash"));
+    const state = current ?? {
+      name: title?.name ?? "",
+      updatedAt: Math.max(title?.updatedAt ?? 0, trash?.updatedAt ?? 0),
+      deletedAt: trash?.deletedAt ?? null,
+    };
+    if (typeof state.name !== "string" || !Number.isSafeInteger(state.updatedAt) || state.updatedAt < 0 ||
+        (state.deletedAt !== null && (!Number.isSafeInteger(state.deletedAt) || state.deletedAt <= 0)) ||
+        (current && !serverPattern.test(state.revision ?? ""))) {
+      failSession("sessionStorageUnavailable");
+    }
+    return state;
+  };
+  const withMetadata = (cwd, entry) => {
+    const state = readMetadata(cwd, entry.id);
+    entry.metadataVersion = key(JSON.stringify([cwd, entry.id, state]));
+    entry.name = truncate(state.name, 120) || entry.name || "Pi session";
+    entry.updatedAt = Math.max(entry.updatedAt, state.updatedAt);
+    if (state.deletedAt !== null) {
+      entry.trashed = true;
+      entry.deletedAt = state.deletedAt;
+    }
+    return entry;
+  };
+  const nativePaths = (cwd) => {
+    const files = [];
+    for (const directory of sessionDirectories(cwd)) {
+      directoryEntries(directory, maxDirectoryEntries, (entry) => {
+        if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+          files.push(path.join(directory, entry.name));
+          if (files.length > maxDirectoryEntries) failSession("sessionScanLimit");
+        }
+      });
+    }
+    return files;
+  };
+  const nativeSession = (cwd, file) => {
+    if (!validPath(file) || path.extname(file) !== ".jsonl") return null;
+    try {
+      const resolved = fs.realpathSync(file);
+      if (!fs.lstatSync(file).isFile() || !sessionDirectories(cwd).has(path.dirname(resolved))) return null;
+      return summary(cwd, resolved, false);
+    } catch (error) {
+      if (["ENOENT", "ELOOP", "ENOTDIR"].includes(error.code)) return null;
+      throw error;
+    }
+  };
+  const resolveResume = (cwd, payload) => {
+    const native = payload.resumePath ? nativeSession(cwd, payload.resumePath) : null;
+    if (payload.expectedNativeSessionId !== undefined && native?.id !== payload.expectedNativeSessionId) {
+      failSession("sessionIdentityChanged");
+    }
+    return native;
+  };
+  const pidAlive = (pid) => {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
+  };
+  const writerDirectory = (cwd, id, kind = "writers") => path.join(catalog, kind, key(cwd + "\0" + id));
+  const writerClaims = (cwd, id, kind) => {
+    const directory = writerDirectory(cwd, id, kind);
+    const result = [];
+    directoryEntries(directory, 64, (entry) => {
+      if (!entry.isFile() || !serverPattern.test(entry.name)) return;
+      const file = path.join(directory, entry.name);
+      const owner = readObject(file);
+      if (owner && (pidAlive(owner.launcherPid) || pidAlive(owner.childPid))) {
+        result.push({ file, owner });
+      } else if (owner) {
+        try { fs.unlinkSync(file); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
+    });
+    return result;
+  };
+  const claimWriter = (cwd, id, taskId, kind = "writers") => {
+    ensureCatalog();
+    ensureDirectory(path.join(catalog, kind));
+    const directory = writerDirectory(cwd, id, kind);
+    ensureDirectory(directory);
+    const file = path.join(directory, randomUUID());
+    const owner = { launcherPid: process.pid, childPid: null, taskId };
+    const onExit = () => {
+      if (!pidAlive(owner.childPid)) release();
+    };
+    const release = () => {
+      try { fs.unlinkSync(file); } catch { /* owner is dead if cleanup also fails on exit */ }
+      process.removeListener("exit", onExit);
+    };
+    process.once("exit", onExit);
+    try {
+      // Publish each claimant under its own name before checking the others.
+      // Concurrent contenders can both lose; neither can miss an older live owner.
+      publish(file, owner, true);
+      if (writerClaims(cwd, id, kind).some((claim) => claim.file !== file)) failSession("sessionConflict");
+      return {
+        childStarted(pid) {
+          owner.childPid = pid;
+          publish(file, owner);
+        },
+        release,
+      };
+    } catch (error) { release(); throw error; }
+  };
+  const recoverLegacyAssociation = (directory) => {
+    const segments = [];
+    directoryEntries(directory, 128, (entry) => {
+      if (entry.isFile() && SEGMENT_PATTERN.test(entry.name)) segments.push(entry.name);
+    });
+    for (const segment of segments.sort().slice(-2).reverse()) {
+      const state = withNativeFile(path.join(directory, segment), (fd, stat) => {
+        const start = Math.max(0, stat.size - 256 * 1024);
+        const lines = readBytes(fd, stat.size - start, start).toString("utf8").split("\n");
+        if (start !== 0) lines.shift();
+        for (const line of lines.reverse()) {
+          try {
+            const frame = JSON.parse(line);
+            if (frame?.stream !== "stdout" || typeof frame.data !== "string") continue;
+            const event = JSON.parse(frame.data);
+            if (event?.type === "response" && event.command === "get_state" && event.success === true) {
+              return { sessionId: event.data?.sessionId, sessionPath: event.data?.sessionFile };
+            }
+            if (event?.type === "session" && typeof event.id === "string") return { sessionId: event.id };
+          } catch { /* possible incomplete journal append */ }
+        }
+        return null;
+      });
+      if (state?.sessionId || state?.sessionPath) return state;
+    }
+    return null;
+  };
+  const taskAssociation = (cwd, directory, status) => {
+    const legacy = status.sessionId === undefined && status.sessionPath === undefined
+      ? recoverLegacyAssociation(directory) : null;
+    const candidate = status.sessionPath ?? legacy?.sessionPath ?? status.resumePath;
+    const native = candidate ? nativeSession(cwd, candidate) : null;
+    const id = status.sessionId ?? legacy?.sessionId ?? native?.id;
+    if (typeof id !== "string" || !idPattern.test(id)) return null;
+    if (native && native.id !== id && (status.sessionPath || legacy?.sessionPath)) return null;
+    return id;
+  };
+  const liveTasks = (cwd) => {
+    const bySession = new Map();
+    forEachTaskStatus((taskId, taskDirectory, status) => {
+      if ((status.state === "exited" && status.stale !== true) ||
+          (!pidAlive(status.supervisorPid) && !pidAlive(status.pid))) return;
+      try { if (cwdOf(status.cwd) !== cwd) return; } catch { return; }
+      const id = taskAssociation(cwd, taskDirectory, status);
+      if (id === null) return;
+      const started = Number.isSafeInteger(status.startedAt) ? status.startedAt : 0;
+      const list = bySession.get(id) ?? [];
+      list.push({
+        id: taskId,
+        createdAt: started,
+        updatedAt: taskUpdatedAt(status),
+        busy: status.busy === true,
+        attachable: liveTask(status),
+      });
+      bySession.set(id, list);
+    });
+    return bySession;
+  };
+  const view = (entry, tasks) => {
+    const { path: _file, ...result } = entry;
+    if (tasks?.length === 1 && tasks[0].attachable) {
+      result.taskId = tasks[0].id;
+      result.busy = tasks[0].busy;
+    }
+    result.version = key(JSON.stringify(result));
+    return result;
+  };
+  const runningSummary = (cwd, id, tasks) => {
+    if (tasks?.length !== 1 || !tasks[0].attachable) return null;
+    return withMetadata(cwd, {
+      id, name: "Pi session", preview: "",
+      createdAt: tasks[0].createdAt, updatedAt: tasks[0].updatedAt,
+    });
+  };
+  const list = (cwd) => {
+    const owners = liveTasks(cwd);
+    const files = nativePaths(cwd).map((file) => summary(cwd, file)).filter(Boolean);
+    const counts = new Map();
+    for (const file of files) counts.set(file.id, (counts.get(file.id) ?? 0) + 1);
+    const filtered = files.filter((file) => counts.get(file.id) === 1);
+    for (const [id, tasks] of owners) {
+      if (counts.has(id)) continue;
+      const running = runningSummary(cwd, id, tasks);
+      if (running) filtered.push(running);
+    }
+    return filtered
+      .sort((a, b) => Number(owners.has(b.id)) - Number(owners.has(a.id)) ||
+        b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+      .slice(0, 200).map((file) => view(file, owners.get(file.id)));
+  };
+  const resolve = (cwd, id) => {
+    const matches = nativePaths(cwd)
+      .filter((file) => summary(cwd, file, false)?.id === id);
+    if (matches.length > 1) failSession("sessionConflict");
+    const entry = matches.length === 1 ? summary(cwd, matches[0]) : null;
+    return entry;
+  };
+  const read = (cwd, entry) => {
+    const transcript = withNativeFile(entry.path, (fd, stat) => {
+      if (stat.size > maxTranscript) failSession("sessionTooLarge");
+      const bytes = readBytes(fd, stat.size);
+      const header = readHeader(bytes, cwd);
+      if (header?.id !== entry.id) failSession("sessionNotFound");
+      // The active Pi can append concurrently. Exclude an incomplete final
+      // record from this snapshot, including incomplete multi-byte characters.
+      const end = bytes.lastIndexOf(0x0a);
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end + 1));
+    });
+    if (transcript === null) failSession("sessionNotFound");
+    return transcript;
+  };
+  const mutate = (cwd, id, operation, name, expected) => {
+    // Session writer claims and metadata claims are independent so renaming
+    // can proceed while Pi writes. Trash additionally excludes all Pi writers.
+    const deadline = Date.now() + 2000;
+    let lock;
+    while (!lock) {
+      try { lock = claimWriter(cwd, id, null, "metadata-locks"); }
+      catch (error) {
+        if (error.message !== "sessionConflict") throw error;
+        if (Date.now() >= deadline) failSession("sessionMetadataConflict");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 + Math.floor(Math.random() * 20));
+      }
+    }
+    let writer;
+    try {
+      const entry = resolve(cwd, id);
+      if (!entry) failSession("sessionNotFound");
+      if (entry.metadataVersion !== expected) failSession("sessionMetadataConflict");
+      const tasks = liveTasks(cwd).get(id);
+      if (operation === "trash") {
+        if (tasks?.length) failSession("sessionConflict");
+        writer = claimWriter(cwd, id, null);
+      }
+      const current = readMetadata(cwd, id);
+      const updatedAt = Date.now();
+      const next = {
+        name: operation === "rename" ? name : current.name,
+        deletedAt: operation === "trash" ? updatedAt : operation === "restore" ? null : current.deletedAt,
+        updatedAt,
+        revision: randomUUID(),
+      };
+      ensureProjectRoot(cwd);
+      publish(metadata(cwd, id, "state"), next);
+      const updated = summary(cwd, entry.path);
+      if (!updated || updated.id !== id) failSession("sessionNotFound");
+      return view(updated, tasks);
+    } finally {
+      writer?.release();
+      lock.release();
+    }
+  };
+  const isTrashed = (cwd, id) => readMetadata(cwd, id).deletedAt !== null;
+  return { failSession, cwdOf, idPattern, serverId, remember, projects, list, resolve,
+    liveTasks, nativeSession, resolveResume, taskAssociation, view, read, mutate, writerClaims, claimWriter, runningSummary, isTrashed };
+}
+
+function runRemoteSessionsMode() {
+  const store = remoteSessionStore();
+  const knownErrors = new Set([
+    "invalidSessionRequest", "workspaceUnavailable", "serverIdentityChanged",
+    "sessionNotFound", "sessionConflict", "sessionTooLarge", "sessionStorageUnavailable", "sessionScanLimit", "sessionMetadataConflict",
+  ]);
+  let reply;
+  try {
+    const raw = process.env.PI_DESKTOP_LAUNCHER_PAYLOAD ?? "";
+    const sync = process.env.PI_DESKTOP_SESSIONS_SYNC === "1";
+    if (Buffer.byteLength(raw) > (sync ? 48 : 20) * 1024) store.failSession("invalidSessionRequest");
+    let request;
+    try { request = JSON.parse(raw); } catch { store.failSession("invalidSessionRequest"); }
+    const operation = request?.operation;
+    const operations = ["projects", "list", "read", "activate", "rename", "trash", "restore"];
+    if (sync !== (operation === "sync")) store.failSession("invalidSessionRequest");
+    const needsWorkspace = operation !== "projects";
+    const needsId = needsWorkspace && operation !== "list" && !sync;
+    const mutation = ["rename", "trash", "restore"].includes(operation);
+    const validVersion = (version) => typeof version === "string" && /^[a-f0-9]{64}$/.test(version);
+    const known = new Map();
+    if (sync) {
+      if (!Array.isArray(request.known) || request.known.length > 200) store.failSession("invalidSessionRequest");
+      for (const item of request.known) {
+        if (!item || typeof item !== "object" || Object.keys(item).length !== 2 ||
+            typeof item.id !== "string" || !store.idPattern.test(item.id) ||
+            !validVersion(item.version) || known.has(item.id)) {
+          store.failSession("invalidSessionRequest");
+        }
+        known.set(item.id, item.version);
+      }
+    }
+    if (mutation && !validVersion(request.expectedMetadataVersion)) store.failSession("invalidSessionRequest");
+    const allowed = ["protocolVersion", "operation", "expectedServerId"];
+    if (needsWorkspace) allowed.push("cwd");
+    if (needsId) allowed.push("sessionId");
+    if (sync) allowed.push("known");
+    if (mutation) allowed.push("expectedMetadataVersion");
+    if (operation === "rename") allowed.push("name");
+    const name = typeof request?.name === "string" ? request.name.trim() : "";
+    if (request?.protocolVersion !== 1 || (!sync && !operations.includes(operation)) ||
+        Object.keys(request).some((key) => !allowed.includes(key)) ||
+        (needsId && (typeof request.sessionId !== "string" || !store.idPattern.test(request.sessionId))) ||
+        (operation === "rename" && (!name || Buffer.byteLength(name) > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(name)))) {
+      store.failSession("invalidSessionRequest");
+    }
+    const serverId = store.serverId(request.expectedServerId, needsId || sync);
+    reply = { ok: true, serverId };
+    if (operation === "projects") {
+      reply.projects = store.projects();
+    } else {
+      const cwd = store.cwdOf(request.cwd);
+      reply.cwd = cwd;
+      const legacy = ({ version, metadataVersion, ...row }) => row;
+      if (sync) {
+        reply.changes = [];
+        for (const row of store.list(cwd)) {
+          if (known.get(row.id) !== row.version) reply.changes.push(row);
+          known.delete(row.id);
+        }
+        reply.removedIds = [...known.keys()];
+      } else if (operation === "list") {
+        reply.sessions = store.list(cwd).map(legacy);
+      } else if (mutation) {
+        reply.session = store.mutate(cwd, request.sessionId, operation, name, request.expectedMetadataVersion);
+      } else {
+        let entry = store.resolve(cwd, request.sessionId);
+        const tasks = store.liveTasks(cwd).get(request.sessionId);
+        if (operation === "activate") {
+          entry ??= store.runningSummary(cwd, request.sessionId, tasks);
+          if (!entry || entry.trashed) store.failSession("sessionNotFound");
+          if (tasks && (tasks.length !== 1 || !tasks[0].attachable)) store.failSession("sessionConflict");
+          if (store.writerClaims(cwd, entry.id).some(({ owner }) => owner.taskId !== tasks?.[0]?.id)) {
+            store.failSession("sessionConflict");
+          }
+          reply.resumePath = entry.path;
+        } else if (operation === "read") {
+          if (!entry) store.failSession("sessionNotFound");
+          reply.transcript = store.read(cwd, entry);
+        }
+        reply.session = legacy(store.view(entry, tasks));
+      }
+    }
+    if (Buffer.byteLength(JSON.stringify(reply)) > 8 * 1024 * 1024) store.failSession("sessionTooLarge");
+  } catch (error) {
+    reply = { ok: false, errorCode: knownErrors.has(error.message) ? error.message : "sessionStorageUnavailable" };
+  }
+  taskReply(reply);
+}
+
+function createRemoteSessionWriter(payload, taskId = null) {
+  const store = remoteSessionStore();
+  const cwd = store.cwdOf(payload.cwd);
+  let childPid;
+  let entry;
+  let claim;
+  const guarded = payload.expectedServerId !== undefined;
+  const remember = () => {
+    try { store.remember(cwd); } catch { /* project recents are best effort */ }
+  };
+  const reserve = (native) => {
+    if (entry?.id === native.id) {
+      if (native.path) entry = native;
+      return;
+    }
+    const next = store.claimWriter(cwd, native.id, taskId);
+    try {
+      if (store.isTrashed(cwd, native.id)) store.failSession("sessionNotFound");
+      const live = store.liveTasks(cwd).get(native.id);
+      if (live?.some((task) => task.id !== taskId)) store.failSession("sessionConflict");
+      if (childPid !== undefined) next.childStarted(childPid);
+    } catch (error) { next.release(); throw error; }
+    claim?.release();
+    entry = native;
+    claim = next;
+  };
+  const native = store.resolveResume(cwd, payload);
+  if (payload.resumePath) {
+    if (native) reserve(native);
+    else if (guarded) store.failSession("sessionNotFound");
+  }
+  return {
+    remember,
+    get entry() { return entry; },
+    childStarted(pid) {
+      childPid = pid;
+      claim?.childStarted(pid);
+    },
+    observe(event) {
+      const { id, path: candidate } = nativeSessionAnnouncement(event);
+      if (typeof candidate === "string") {
+        const native = store.nativeSession(cwd, candidate);
+        if (native && (id === undefined || id === native.id)) {
+          reserve(native);
+          return { sessionId: native.id, sessionPath: native.path };
+        }
+      }
+      if (id) {
+        reserve({ id, path: null });
+        return { sessionId: id, sessionPath: entry.path };
+      }
+      return null;
+    },
+    release() { claim?.release(); },
+  };
 }
 
 // Copy a settled transcript without starting Pi or loading its extensions.
@@ -3512,6 +4271,16 @@ function runLauncherMode() {
       });
     });
   } else {
+    let writer;
+    try {
+      checkRemoteServerIdentity(payload.expectedServerId, process.env.PI_DESKTOP_SESSION_GUARDED === "1");
+      checkNativeSessionPin(payload);
+      writer = createRemoteSessionWriter(payload);
+    } catch (error) {
+      const code = ["serverIdentityChanged", "invalidSessionRequest", "sessionNotFound", "sessionConflict", "sessionIdentityChanged", "workspaceUnavailable"].includes(error?.message)
+        ? error.message : "sessionStorageUnavailable";
+      fail(code);
+    }
     const args = ["--mode", "rpc"];
     if (typeof payload.resumePath === "string" && payload.resumePath.length > 0) {
       args.push("--session", payload.resumePath);
@@ -3524,7 +4293,7 @@ function runLauncherMode() {
 
     const child = spawn(payload.piExecutable, args, {
       cwd: payload.cwd,
-      stdio: "inherit",
+      stdio: ["inherit", "pipe", "inherit"],
       env: projectAgentEnvironment(payload.cwd),
     });
     let stopping = false;
@@ -3543,13 +4312,41 @@ function runLauncherMode() {
     process.on("SIGTERM", () => forward("SIGTERM"));
     process.on("SIGINT", () => forward("SIGINT"));
     process.on("SIGHUP", () => forward("SIGHUP"));
+    process.stdout.on("error", () => forward("SIGHUP"));
+    if (child.pid !== undefined) {
+      try { writer.childStarted(child.pid); } catch { forward("SIGTERM"); }
+      writer.remember();
+    }
+    let pending = Buffer.alloc(0);
+    let dropping = false;
+    child.stdout.on("data", (chunk) => {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const end = chunk.indexOf(0x0a, offset);
+        const piece = chunk.subarray(offset, end === -1 ? chunk.length : end);
+        offset = end === -1 ? chunk.length : end + 1;
+        if (pending.length + piece.length > MAX_EVENT_BYTES) dropping = true;
+        if (!dropping) pending = Buffer.concat([pending, piece]);
+        if (end === -1) return;
+        const line = pending;
+        const complete = !dropping;
+        pending = Buffer.alloc(0);
+        dropping = false;
+        if (!complete) continue;
+        let event;
+        try { event = JSON.parse(line.toString("utf8")); } catch { continue; }
+        try { writer.observe(event); } catch { forward("SIGTERM"); }
+      }
+    });
+    child.stdout.pipe(process.stdout, { end: false });
     child.once("error", (error) => {
       process.stderr.write(`cannot start pi: ${error.message}\n`);
       process.exit(127);
     });
     child.once("close", (code, signal) => {
+      writer.release();
       const signalExitCodes = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143, SIGKILL: 137 };
-      process.exit(code ?? signalExitCodes[signal] ?? 1);
+      process.exitCode = code ?? signalExitCodes[signal] ?? 1;
     });
   }
 }
@@ -3925,7 +4722,10 @@ function runTaskMode() {
   const os = require("node:os");
   const mode = process.env.PI_DESKTOP_LAUNCHER_MODE;
   const argument = process.env.PI_DESKTOP_LAUNCHER_PAYLOAD ?? "";
+  guardTaskServerIdentity(process.env.PI_DESKTOP_EXPECTED_SERVER_ID || undefined);
   const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const controllerId = process.env.PI_DESKTOP_TASK_CONTROLLER_ID || undefined;
+  if (controllerId && !TASK_CONTROLLER_ID.test(controllerId)) taskFail("taskControlInvalid");
   const tasksRoot = path.join(os.homedir(), ".pi-desktop", "tasks");
   const waitArray = new Int32Array(new SharedArrayBuffer(4));
   const sleep = (milliseconds) => Atomics.wait(waitArray, 0, 0, milliseconds);
@@ -4138,6 +4938,7 @@ function runTaskMode() {
         controlChar.test(payload.piExecutable) ||
         (payload.weixinQuestionnaire !== undefined && typeof payload.weixinQuestionnaire !== "boolean") ||
         (payload.resumePath !== null && payload.resumePath !== undefined && !validPath(payload.resumePath)) ||
+        (payload.expectedServerId !== undefined && typeof payload.expectedServerId !== "string") ||
         (payload.previousTaskId !== null && payload.previousTaskId !== undefined &&
           !TASK_ID_PATTERN.test(payload.previousTaskId))) {
       taskFail("taskPayloadInvalid");
@@ -4145,7 +4946,28 @@ function runTaskMode() {
     if (typeof payload.remoteTaskId !== "string" || !TASK_ID_PATTERN.test(payload.remoteTaskId)) {
       taskFail("taskIdInvalid");
     }
+    guardTaskServerIdentity(payload.expectedServerId, process.env.PI_DESKTOP_SESSION_GUARDED === "1");
+    try { checkNativeSessionPin(payload); }
+    catch { taskFail("invalidSessionRequest"); }
     return payload;
+  };
+
+  const guardTaskSession = (taskId, status, expected) => {
+    if (expected === undefined) return;
+    let current;
+    try {
+      const store = remoteSessionStore();
+      current = store.taskAssociation(store.cwdOf(status.cwd), taskDir(taskId), status);
+    } catch { /* an unreadable association cannot validate a pin */ }
+    if (current !== expected) taskFail("sessionIdentityChanged");
+  };
+
+  const guardStartingSession = (status, payload) => {
+    if ((status.expectedNativeSessionId !== undefined || payload.expectedNativeSessionId !== undefined) &&
+        (status.expectedNativeSessionId !== payload.expectedNativeSessionId ||
+          status.resumePath !== payload.resumePath || status.cwd !== payload.cwd)) {
+      taskFail("sessionIdentityChanged");
+    }
   };
 
   /**
@@ -4167,6 +4989,199 @@ function runTaskMode() {
     return next;
   };
 
+  // Use the existing writer lock so upgraded clients, legacy clients and
+  // takeover commands serialize with one another around FIFO writes and stop.
+  const lockTask = (taskId) => {
+    const directory = taskDir(taskId);
+    const lockPath = path.join(directory, "stdin.lock");
+    const ownerPath = path.join(lockPath, "owner.json");
+    for (const target of [path.dirname(tasksRoot), tasksRoot, directory, lockPath, ownerPath]) {
+      assertNotSymlink(target);
+    }
+    const readOwner = () => {
+      let fd;
+      try {
+        fd = fs.openSync(ownerPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | noFollow);
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.size > 512) return null;
+        return JSON.parse(fs.readFileSync(fd, "utf8"));
+      } catch {
+        return null;
+      } finally { if (fd !== undefined) fs.closeSync(fd); }
+    };
+    const ownerIsDead = () => {
+      const pid = readOwner()?.pid;
+      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+      try { process.kill(pid, 0); return false; }
+      catch (error) { return error?.code === "ESRCH"; }
+    };
+    const reclaimDeadOwner = () => {
+      if (!ownerIsDead()) return false;
+      // Other reclaimers must recheck the owner while this directory exists.
+      // Legacy senders also respect stdin.lock and never reclaim it themselves.
+      const reclaimPath = lockPath + ".reclaim";
+      const quarantine = lockPath + ".stale-" + crypto.randomUUID();
+      try { fs.mkdirSync(reclaimPath, { mode: 0o700 }); }
+      catch (error) {
+        if (error?.code === "EEXIST") return false;
+        taskFail("taskWriteFailed");
+      }
+      try {
+        if (!ownerIsDead()) return false;
+        fs.renameSync(lockPath, quarantine);
+        try { fs.unlinkSync(path.join(quarantine, "owner.json")); fs.rmdirSync(quarantine); }
+        catch { /* quarantine stays outside the active lock path */ }
+        return true;
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        return true;
+      } finally {
+        try { fs.rmdirSync(reclaimPath); } catch { /* best effort */ }
+      }
+    };
+    let owned = false;
+    const hangup = () => process.exit(129);
+    const interrupt = () => process.exit(130);
+    const terminate = () => process.exit(143);
+    const release = () => {
+      if (!owned) return;
+      try { fs.unlinkSync(ownerPath); } catch { /* already gone */ }
+      try { fs.rmdirSync(lockPath); } catch { /* already gone */ }
+      owned = false;
+      process.off("exit", release);
+      process.off("SIGHUP", hangup);
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", terminate);
+    };
+    process.once("exit", release);
+    process.once("SIGHUP", hangup);
+    process.once("SIGINT", interrupt);
+    process.once("SIGTERM", terminate);
+    const deadline = Date.now() + STDIN_LOCK_TIMEOUT_MS;
+    do {
+      try {
+        fs.mkdirSync(lockPath, { mode: 0o700 });
+        owned = true;
+        fs.writeFileSync(ownerPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + "\n",
+          { mode: 0o600, flag: "wx" });
+        return release;
+      } catch (error) {
+        if (owned || error?.code !== "EEXIST") taskFail("taskWriteFailed");
+        try { if (reclaimDeadOwner()) continue; } catch { taskFail("taskWriteFailed"); }
+      }
+      sleep(50);
+    } while (Date.now() < deadline);
+    taskFail("taskLockTimeout");
+  };
+
+  const controlPath = (taskId) => path.join(taskDir(taskId), "control.json");
+  // Caller holds the task lock. A missing file is legacy; an invalid file is
+  // indeterminate and must never turn a controlled task back into a legacy task.
+  const readControl = (taskId) => {
+    let fd;
+    try {
+      const target = controlPath(taskId);
+      assertNotSymlink(target);
+      fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | noFollow);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 512) taskFail("taskControlUnavailable");
+      const lease = JSON.parse(fs.readFileSync(fd, "utf8"));
+      if (!hasOnlyTaskKeys(lease, ["version", "controllerId", "expiresAt"]) || lease.version !== 1) {
+        taskFail("taskControlUnavailable");
+      }
+      const vacant = lease.controllerId === null && lease.expiresAt === 0;
+      const claimed = typeof lease.controllerId === "string" && TASK_CONTROLLER_ID.test(lease.controllerId) &&
+        Number.isSafeInteger(lease.expiresAt) && lease.expiresAt > 0;
+      if (!vacant && !claimed) taskFail("taskControlUnavailable");
+      return lease;
+    } catch (error) {
+      if (error?.code === "ENOENT") return null;
+      taskFail("taskControlUnavailable");
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  };
+  const writeControl = (taskId, controllerId, expiresAt) => {
+    const directory = taskDir(taskId);
+    const temporary = path.join(directory, ".control-" + crypto.randomUUID() + ".tmp");
+    try {
+      const fd = fs.openSync(temporary, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ version: 1, controllerId, expiresAt }) + "\n");
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      fs.renameSync(temporary, controlPath(taskId));
+      fsyncDirectory(directory);
+    } catch {
+      try { fs.unlinkSync(temporary); } catch { /* publication may already have completed */ }
+      taskFail("taskControlUnavailable");
+    }
+    return { controllerId, expiresAt };
+  };
+  const liveControl = (lease, now) =>
+    lease?.expiresAt > now && lease.expiresAt <= now + TASK_CONTROL_TTL_MS ? lease : null;
+  const requireControl = (taskId, status) => {
+    const lease = readControl(taskId);
+    if (!lease && status.controlRequired !== true) return false;
+    const current = liveControl(lease, Date.now());
+    if (!controllerId || current?.controllerId !== controllerId) taskFail("taskControlRequired");
+    return true;
+  };
+  const commandType = (bytes) => {
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      if (!text.endsWith("\n")) return null;
+      const line = text.replace(/\r?\n$/, "");
+      if (/[\r\n]/.test(line)) return null;
+      const command = JSON.parse(line);
+      return isObject(command) && typeof command.type === "string" ? command.type : null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (mode === "--control") {
+    let request;
+    if (Buffer.byteLength(argument) > 1024) taskFail("taskControlInvalid");
+    try { request = JSON.parse(argument); } catch { taskFail("taskControlInvalid"); }
+    if (!hasOnlyTaskKeys(request, ["protocolVersion", "expectedServerId", "remoteTaskId", "controllerId", "operation"]) ||
+        request.protocolVersion !== 1 || typeof request.controllerId !== "string" ||
+        !TASK_CONTROLLER_ID.test(request.controllerId) || typeof request.remoteTaskId !== "string" ||
+        !TASK_ID_PATTERN.test(request.remoteTaskId) || typeof request.expectedServerId !== "string" ||
+        !["inspect", "acquire", "renew", "takeover", "release"].includes(request.operation)) {
+      taskFail("taskControlInvalid");
+    }
+    guardTaskServerIdentity(request.expectedServerId, true);
+    const { remoteTaskId: taskId, controllerId: requester, operation } = request;
+    if (!readStatus(taskId)) taskFail("taskNotFound");
+    const release = lockTask(taskId);
+    const status = readStatus(taskId);
+    if (!status) taskFail("taskNotFound");
+    if (status.weixinQuestionnaire === true) taskFail("taskControlExternalOwner");
+    const now = Date.now();
+    const running = describe(taskId, status).state === "running";
+    let current = running ? liveControl(readControl(taskId), now) : null;
+    const ownerMatches = current?.controllerId === requester;
+    const canClaim = operation === "takeover" ||
+      (operation === "acquire" && (!current || ownerMatches)) ||
+      (operation === "renew" && ownerMatches);
+    if (running && canClaim) {
+      current = writeControl(taskId, requester, now + TASK_CONTROL_TTL_MS);
+    } else if (operation === "release" && ownerMatches) {
+      // Keep the row after release so old clients cannot write to this task.
+      writeControl(taskId, null, 0);
+      current = null;
+    }
+    release();
+    taskReply({
+      ok: true,
+      owned: current?.controllerId === requester,
+      occupied: current !== null,
+      expiresAt: current?.expiresAt ?? null,
+      remainingMs: current ? Math.max(0, current.expiresAt - now) : 0,
+    });
+  }
+
   if (mode === "--status") {
     if (argument.length === 0) {
       taskReply({ ok: true, tasks: loadTasks().slice(0, MAX_TASK_LIST) });
@@ -4181,6 +5196,9 @@ function runTaskMode() {
 
   if (mode === "--stop") {
     if (!TASK_ID_PATTERN.test(argument)) taskFail("taskIdInvalid");
+    if (!readStatus(argument)) taskFail("taskNotFound");
+    const release = lockTask(argument);
+    const finish = (reply) => { release(); taskReply(reply); };
     const status = readStatus(argument);
     if (!status) taskFail("taskNotFound");
     const reported = describe(argument, status);
@@ -4188,8 +5206,9 @@ function runTaskMode() {
     // signalling a pid that has since been recycled by the OS.
     if (reported.state === "exited") {
       if (reported.stale) repairTerminal(argument, status);
-      taskReply({ ok: true, task: reported, alreadyStopped: true });
+      finish({ ok: true, task: reported, alreadyStopped: true });
     }
+    requireControl(argument, status);
     // Informational marker for the supervisor's own journal record; the signal is
     // what actually initiates the stop, so a failure here is not fatal.
     try {
@@ -4202,7 +5221,7 @@ function runTaskMode() {
     while (Date.now() < deadline) {
       sleep(100);
       latest = readStatus(argument) ?? latest;
-      if (latest.state === "exited") taskReply({ ok: true, task: describe(argument, latest) });
+      if (latest.state === "exited") finish({ ok: true, task: describe(argument, latest) });
     }
     // Escalation, in pid order that cannot orphan pi: pi first, then its parent.
     for (const pid of [status.pid, status.supervisorPid]) {
@@ -4213,7 +5232,7 @@ function runTaskMode() {
     const final = latest.state === "exited"
       ? describe(argument, latest)
       : describe(argument, repairTerminal(argument, latest, { stopConfirmedAt: Date.now() }));
-    taskReply({ ok: true, task: final, escalated: true });
+    finish({ ok: true, task: final, escalated: true });
   }
 
   if (mode === "--send") {
@@ -4223,11 +5242,9 @@ function runTaskMode() {
     const reported = describe(argument, status);
     if (reported.state !== "running") taskFail("taskNotRunning", reported.state);
     const directory = taskDir(argument);
-    const lockPath = path.join(directory, "stdin.lock");
-    const ownerPath = path.join(lockPath, "owner.json");
     const fifo = path.join(directory, "stdin.pipe");
     const sendsPath = path.join(directory, "stdin.sends.json");
-    for (const target of [lockPath, ownerPath, fifo, sendsPath]) assertNotSymlink(target);
+    for (const target of [fifo, sendsPath]) assertNotSymlink(target);
 
     // Read stdin before taking the lock: the bytes arrive over ssh, and holding an
     // exclusive lock across a network read would stall every other writer.
@@ -4270,30 +5287,16 @@ function runTaskMode() {
     const wireBytes = idempotencyKey === null ? bytes : Buffer.from(`${JSON.stringify({
       type: "pi-desktop-send-v1", idempotencyKey, fingerprint, attemptId, payload: bytes.toString("base64"),
     })}\n`, "utf8");
-    // Exclusive writer, same mkdir lock provider-sync uses: two desktops attached to
-    // one task must not interleave halves of two JSONL lines into pi's stdin. Held
-    // for one send, not a whole session, so a second desktop can take over without
-    // waiting for the first to disconnect.
-    let owned = false;
-    const release = () => {
-      if (!owned) return;
-      try { fs.unlinkSync(ownerPath); } catch { /* already gone */ }
-      try { fs.rmdirSync(lockPath); } catch { /* already gone */ }
-      owned = false;
-    };
-    process.once("exit", release);
-    const deadline = Date.now() + STDIN_LOCK_TIMEOUT_MS;
-    while (!owned && Date.now() < deadline) {
-      try {
-        fs.mkdirSync(lockPath, { mode: 0o700 });
-        owned = true;
-        fs.writeFileSync(ownerPath, `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`, { mode: 0o600 });
-      } catch (error) {
-        if (error?.code !== "EEXIST") taskFail("taskWriteFailed", error?.message);
-        sleep(50);
-      }
+    const release = lockTask(argument);
+    const latest = readStatus(argument);
+    if (!latest) taskFail("taskNotFound");
+    const state = describe(argument, latest).state;
+    if (state !== "running") taskFail("taskNotRunning", state);
+    const command = commandType(bytes);
+    if (!TASK_READ_ONLY_COMMANDS.has(command) && requireControl(argument, latest) &&
+        (!command || command === "pi-desktop-send-v1")) {
+      taskFail("sendPayloadInvalid");
     }
-    if (!owned) taskFail("taskLockTimeout");
     const fail = (errorCode, detail) => { release(); taskFail(errorCode, detail); };
 
     // The supervisor owns the durable pending/sent transition. This short-lived
@@ -4316,10 +5319,27 @@ function runTaskMode() {
     let transferred = 0;
     if (shouldWrite) {
       try {
-        const fd = fs.openSync(fifo, fs.constants.O_WRONLY | noFollow);
+        // A supervisor can exit after the status check. A blocking open would
+        // then wedge every writer and controller behind this command.
+        const nonBlocking = fs.constants.O_NONBLOCK ?? 0;
+        const deadline = Date.now() + STDIN_LOCK_TIMEOUT_MS;
+        let fd;
+        for (;;) {
+          try { fd = fs.openSync(fifo, fs.constants.O_WRONLY | noFollow | nonBlocking); break; }
+          catch (error) {
+            if (error?.code !== "ENXIO" || Date.now() >= deadline || !pidAlive(latest.supervisorPid)) throw error;
+            sleep(20);
+          }
+        }
         try {
           while (transferred < wireBytes.length) {
-            const count = fs.writeSync(fd, wireBytes, transferred, wireBytes.length - transferred);
+            let count;
+            try { count = fs.writeSync(fd, wireBytes, transferred, wireBytes.length - transferred); }
+            catch (error) {
+              if (error?.code !== "EAGAIN" || Date.now() >= deadline) throw error;
+              sleep(20);
+              continue;
+            }
             if (count <= 0) throw new Error("FIFO write made no progress");
             transferred += count;
           }
@@ -4413,6 +5433,7 @@ function runTaskMode() {
     const controlChar = /[\u0000-\u001f\u007f]/;
     let payload;
     try { payload = JSON.parse(argument); } catch { taskFail("attachPayloadInvalid", "payload is not JSON"); }
+    guardTaskServerIdentity(payload?.expectedServerId, process.env.PI_DESKTOP_SESSION_GUARDED === "1");
     const cursorValid = payload?.after === null || payload?.after === undefined ||
       (Number.isSafeInteger(payload.after) && payload.after >= 0);
     if (!isObject(payload) || payload.protocolVersion !== 1 || !cursorValid ||
@@ -4421,10 +5442,14 @@ function runTaskMode() {
       taskFail("attachPayloadInvalid");
     }
     if (!TASK_ID_PATTERN.test(payload.remoteTaskId)) taskFail("taskIdInvalid");
+    let expectedNativeSessionId;
+    try { expectedNativeSessionId = checkNativeSessionPin(payload); }
+    catch { taskFail("invalidSessionRequest"); }
     const taskId = payload.remoteTaskId;
     const directory = taskDir(taskId);
     const opening = readStatus(taskId);
     if (!opening) taskFail("taskNotFound");
+    guardTaskSession(taskId, opening, expectedNativeSessionId);
     const follow = payload.follow !== false;
     const after = payload.after ?? 0;
 
@@ -4472,6 +5497,9 @@ function runTaskMode() {
     // cursor has been evicted, so the desktop cannot know what it missed. Consumes no
     // sequence space and mutates nothing, so a retry gets the same answer.
     let base = oldestBase();
+    const nativeBase = expectedNativeSessionId !== undefined && Number.isSafeInteger(opening.sessionBaseSequence)
+      ? opening.sessionBaseSequence : 0;
+    base = Math.max(base, nativeBase);
     const snapshotRequired = after > 0 && after + 1 < base;
     const described = describe(taskId, opening);
     emit({
@@ -4487,7 +5515,7 @@ function runTaskMode() {
       supervisorPid: described.supervisorPid,
     });
 
-    let position = locate(snapshotRequired ? base : after + 1)
+    let position = locate(Math.max(base, after + 1))
       ?? { name: segmentName(base), offset: 0, sequence: base };
     let emitted = position.sequence - 1;
     // The supervisor is the journal's only writer, so a reader needs no
@@ -4521,6 +5549,12 @@ function runTaskMode() {
             } catch {
               record = { ts: null, stream: "control", event: "unparseable" };
             }
+            if (expectedNativeSessionId !== undefined && record?.stream === "stdout") {
+              let event;
+              try { event = JSON.parse(record.data); } catch { /* Pi can write non-RPC output */ }
+              const { id } = nativeSessionAnnouncement(event);
+              if (id !== undefined && id !== expectedNativeSessionId) taskFail("sessionIdentityChanged");
+            }
             if (!emit({ type: "event", sequence: emitted, ...record })) return "closed";
           }
           position.offset += start;
@@ -4547,6 +5581,14 @@ function runTaskMode() {
     };
 
     for (;;) {
+      if (expectedNativeSessionId !== undefined) {
+        const current = readStatus(taskId);
+        if (current &&
+            ((current.sessionId != null && current.sessionId !== expectedNativeSessionId) ||
+              (nativeBase > 0 && current.sessionBaseSequence !== nativeBase))) {
+          taskFail("sessionIdentityChanged");
+        }
+      }
       const outcome = drain();
       if (outcome === "closed" || !alive) process.exit(0);
       if (outcome === "advanced") continue;
@@ -4598,19 +5640,33 @@ function runTaskMode() {
     for (const target of [rootDir, tasksRoot]) assertNotSymlink(target);
     const directory = taskDir(taskId);
     assertNotSymlink(directory);
-    const replyFromStatus = (current) => taskReply({
-      ok: true,
-      remoteTaskId: taskId,
-      pid: current.pid ?? null,
-      supervisorPid: current.supervisorPid ?? null,
-      startedAt: current.startedAt ?? null,
-      stdinReady: current.stdinReady ?? null,
-      state: current.state,
-      exitCode: current.exitCode ?? null,
-      alreadyExisted: true,
-    });
+    const replyFromStatus = (current) => {
+      guardTaskSession(taskId, current, payload.expectedNativeSessionId);
+      taskReply({
+        ok: true,
+        remoteTaskId: taskId,
+        pid: current.pid ?? null,
+        supervisorPid: current.supervisorPid ?? null,
+        startedAt: current.startedAt ?? null,
+        stdinReady: current.stdinReady ?? null,
+        state: current.state,
+        exitCode: current.exitCode ?? null,
+        alreadyExisted: true,
+      });
+    };
     const existing = readStatus(taskId);
     if (existing && existing.state !== "starting") replyFromStatus(existing);
+    if (existing) guardStartingSession(existing, payload);
+    if (payload.expectedNativeSessionId !== undefined) {
+      try {
+        const store = remoteSessionStore();
+        store.resolveResume(store.cwdOf(payload.cwd), payload);
+      } catch (error) {
+        const code = ["sessionIdentityChanged", "workspaceUnavailable"].includes(error?.message)
+          ? error.message : "sessionStorageUnavailable";
+        taskFail(code);
+      }
+    }
     let fifoReady = existing?.stdinReady === true;
 
     if (!existing) {
@@ -4652,8 +5708,12 @@ function runTaskMode() {
         cwd: payload.cwd,
         piExecutable: payload.piExecutable,
         resumePath: payload.resumePath ?? null,
+        ...(payload.expectedNativeSessionId === undefined ? {} : { expectedNativeSessionId: payload.expectedNativeSessionId }),
         ...(payload.weixinQuestionnaire === true ? { weixinQuestionnaire: true } : {}),
         stdinReady: fifoReady,
+        ...(process.env.PI_DESKTOP_SESSION_GUARDED === "1" && payload.weixinQuestionnaire !== true
+          ? { controlRequired: true }
+          : {}),
         journal: { liveSegment: segmentName(1), baseSequence: 1, liveBaseSequence: 1, nextSequence: 1, totalBytes: 0 },
       });
       try {
@@ -4665,6 +5725,7 @@ function runTaskMode() {
           const winner = readStatus(taskId);
           if (!winner) taskFail("taskStartIndeterminate", "task id is claimed without a status record");
           if (winner.state !== "starting") replyFromStatus(winner);
+          guardStartingSession(winner, payload);
           fifoReady = winner.stdinReady === true;
         } else {
           taskFail("taskWriteFailed", error?.message);
@@ -4682,16 +5743,19 @@ function runTaskMode() {
     });
     supervisor.unref();
     const deadline = Date.now() + SUPERVISOR_START_TIMEOUT_MS;
-    const started = (current) => taskReply({
-      ok: true,
-      remoteTaskId: taskId,
-      pid: current.pid,
-      supervisorPid: current.supervisorPid,
-      startedAt: current.startedAt,
-      stdinReady: fifoReady,
-      state: current.state,
-      exitCode: current.exitCode ?? null,
-    });
+    const started = (current) => {
+      guardTaskSession(taskId, current, payload.expectedNativeSessionId);
+      taskReply({
+        ok: true,
+        remoteTaskId: taskId,
+        pid: current.pid,
+        supervisorPid: current.supervisorPid,
+        startedAt: current.startedAt,
+        stdinReady: fifoReady,
+        state: current.state,
+        exitCode: current.exitCode ?? null,
+      });
+    };
     while (Date.now() < deadline) {
       sleep(100);
       const current = readStatus(taskId);
@@ -4718,6 +5782,7 @@ function runTaskMode() {
     const directory = taskDir(taskId);
     const initial = readStatus(taskId);
     if (!initial) taskFail("taskNotFound");
+    guardStartingSession(initial, payload);
     // Multiple idempotent start requests may race while status is still `starting`.
     // Exactly one supervisor owns the task; a dead owner's lock can be reclaimed.
     const supervisorLock = path.join(directory, "supervisor.lock");
@@ -4863,6 +5928,13 @@ function runTaskMode() {
       fs.writeFileSync(path.join(directory, "supervisor.pid"), `${process.pid}\n`, { mode: 0o600 });
     } catch { /* the pid also lives in status.json */ }
 
+    let writer;
+    try { writer = createRemoteSessionWriter(payload, taskId); }
+    catch (error) {
+      const code = ["sessionNotFound", "sessionConflict", "sessionIdentityChanged", "workspaceUnavailable"].includes(error?.message)
+        ? error.message : "sessionStorageUnavailable";
+      abort(code);
+    }
     const args = ["--mode", "rpc"];
     if (typeof payload.resumePath === "string" && payload.resumePath.length > 0) {
       args.push("--session", payload.resumePath);
@@ -4884,6 +5956,9 @@ function runTaskMode() {
     // as an async error. Checking it synchronously is what keeps --start-detached
     // from ever observing `running` for a pi that never existed.
     if (child.pid === undefined) abort("piStartFailed", `cannot execute ${payload.piExecutable}`);
+    try { writer.childStarted(child.pid); }
+    catch { child.kill("SIGTERM"); abort("sessionStorageUnavailable"); }
+    writer.remember();
     child.once("error", (error) => {
       if (closed) return;
       abort("piStartFailed", error?.message);
@@ -4892,7 +5967,11 @@ function runTaskMode() {
       fs.writeFileSync(path.join(directory, "pi.pid"), `${child.pid}\n`, { mode: 0o600 });
     } catch { /* the pid also lives in status.json */ }
     append({ ts: Date.now(), stream: "control", event: "started", pid: child.pid, supervisorPid: process.pid });
-    commit({ state: "running", pid: child.pid, supervisorPid: process.pid }, true);
+    commit({
+      state: "running", pid: child.pid, supervisorPid: process.pid,
+      sessionId: writer.entry?.id ?? null, sessionPath: writer.entry?.path ?? null,
+      sessionBaseSequence: 1,
+    }, true);
 
 
     let activityEpoch = 0;
@@ -4915,6 +5994,13 @@ function runTaskMode() {
     const observeActivity = (bytes) => {
       let event;
       try { event = JSON.parse(bytes.toString("utf8")); } catch { return; }
+      try {
+        const association = writer.observe(event);
+        if (association && (association.sessionId !== current.sessionId || association.sessionPath !== current.sessionPath)) {
+          const sessionChanged = current.sessionId != null && association.sessionId !== current.sessionId;
+          commit({ ...association, ...(sessionChanged ? { sessionBaseSequence: nextSequence } : {}) }, true);
+        }
+      } catch { requestStop("SIGTERM"); }
       if (event?.type === "response" && event.success === false && typeof event.id === "string") {
         if (!pendingTurns.delete(event.id)) return;
         activityEpoch += 1;
@@ -4941,6 +6027,14 @@ function runTaskMode() {
     child.stdout.on("data", (chunk) => outFramer.push(chunk));
     child.stderr.on("data", (chunk) => errFramer.push(chunk));
 
+    const journalInteractionResponse = (command) => {
+      if (command?.type !== "extension_ui_response" || typeof command.id !== "string" ||
+          command.id.length === 0 || Buffer.byteLength(command.id) > 1024) return;
+      if (typeof command.value !== "string" && typeof command.confirmed !== "boolean" &&
+          command.cancelled !== true) return;
+      emit("stdout", Buffer.from(JSON.stringify({ type: "desktop_extension_ui_answered", id: command.id })));
+    };
+
     // O_RDWR, not O_RDONLY: a read-only FIFO reports EOF every time its last
     // writer closes, which would end input forwarding after the first --send.
     try {
@@ -4954,7 +6048,11 @@ function runTaskMode() {
           envelope.type === "pi-desktop-send-v1";
         if (!keyed) {
           reserveTurn(line);
-          try { child.stdin.write(Buffer.concat([line, Buffer.from("\n")])); } catch { /* pi is gone */ }
+          try {
+            child.stdin.write(Buffer.concat([line, Buffer.from("\n")]), (error) => {
+              if (!error) journalInteractionResponse(envelope);
+            });
+          } catch { /* pi is gone */ }
           return;
         }
         if (!/^[A-Za-z0-9_.-]{1,128}$/.test(envelope.idempotencyKey) ||
@@ -4976,6 +6074,10 @@ function runTaskMode() {
         try { writeSendRecords(sendsPath, directory, records); } catch { return; }
         reserveTurn(payloadBytes);
         const finalizeSend = (error) => {
+          if (!error) {
+            try { journalInteractionResponse(JSON.parse(payloadBytes.toString("utf8"))); }
+            catch { /* only well-formed responses are observed */ }
+          }
           const current = readSendRecords(sendsPath).filter((record) => record.expiresAt > Date.now());
           const index = current.findIndex((record) => record.key === envelope.idempotencyKey &&
             record.fingerprint === envelope.fingerprint && record.attemptId === envelope.attemptId);
@@ -5040,6 +6142,7 @@ function runTaskMode() {
         exitSignal: signal ?? null,
         stopConfirmedAt: stopRequestedAt === null ? null : exitedAt,
       }, true);
+      writer.release();
       try { fs.closeSync(segmentFd); } catch { /* already closed */ }
       process.exit(0);
     });

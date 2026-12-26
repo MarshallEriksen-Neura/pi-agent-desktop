@@ -337,7 +337,7 @@ test("capabilities advertise independently gated read and mutation support", () 
     });
     assert.equal(result.status, 0, result.stderr);
     const reply = JSON.parse(result.stdout.trim());
-    assert.equal(reply.launcherRevision, 31);
+    assert.equal(reply.launcherRevision, 35);
     for (const capability of [
       "pi-packages-read-v1",
       "pi-packages-mutate-v1",
@@ -352,6 +352,10 @@ test("capabilities advertise independently gated read and mutation support", () 
       "pi-models-mutate-v1",
       "pi-models-credentials-v1",
       "pi-session-fork-v1",
+      "pi-task-control-v1",
+      "pi-remote-session-pin-v1",
+      "pi-remote-sessions-sync-v1",
+      "pi-remote-sessions-v1",
     ]) assert.ok(reply.capabilities.includes(capability), capability);
   });
 });

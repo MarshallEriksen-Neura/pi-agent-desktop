@@ -8,6 +8,8 @@ import { Input } from "@appica/ui-react/input";
 import { Textarea } from "@appica/ui-react/textarea";
 import { useExtUi, type QueuedExtRequest } from "@/lib/pi/ext-ui";
 import { getSessionTitle, useTaskContext } from "@/lib/pi/task-context";
+import { useRemoteTaskControl } from "@/lib/pi/remote-task-control";
+import { useSessions } from "@/lib/pi/sessions";
 import { useT } from "@/lib/i18n";
 import { Command } from "lucide-react";
 
@@ -19,7 +21,13 @@ import { Command } from "lucide-react";
 export function ExtensionSheet() {
   const queue = useExtUi((s) => s.queue);
   const respond = useExtUi((s) => s.respond);
-  const current = queue[0];
+  const controls = useRemoteTaskControl((s) => s.tasks);
+  const sessions = useSessions((state) => state.sessions);
+  const current = queue.find(({ taskId }) => {
+    if (controls[taskId]) return controls[taskId] === "owned";
+    const binding = sessions.find((session) => session.id === taskId)?.executionBinding;
+    return binding?.kind !== "ssh" || !binding.expectedServerId || !binding.remoteTaskId;
+  });
 
   return (
     <>

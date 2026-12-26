@@ -781,6 +781,7 @@ pub(super) async fn fork(
             launcher_protocol_version: profile.launcher_protocol_version,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         },
     })
 }

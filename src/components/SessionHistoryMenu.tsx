@@ -33,6 +33,7 @@ import { Check, History, PanelLeft, Trash2 } from "lucide-react";
 export function SessionHistoryMenu() {
   const sessions = useSessions((s) => s.sessions);
   const activeId = useSessions((s) => s.activeId);
+  const refreshRemoteHistory = useSessions((s) => s.refreshRemoteHistory);
   const t = useT();
 
   /* The store keeps this sorted on save, but a session that hasn't been saved
@@ -44,7 +45,7 @@ export function SessionHistoryMenu() {
   );
 
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={(open) => { if (open) void refreshRemoteHistory(); }}>
       <DropdownMenuTrigger
         render={
           <motion.button
@@ -190,7 +191,7 @@ function HistoryRow({ s, active }: { s: ChatSessionMeta; active: boolean }) {
     ? "var(--danger)"
     : waiting
       ? "var(--warning)"
-      : streaming || running
+      : streaming || running || s.remoteBusy
         ? "var(--accent)"
         : null;
 

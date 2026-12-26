@@ -10,6 +10,8 @@ export type ExecutionBinding =
       hostAlias: string;
       remoteCwd: string;
       launcherProtocolVersion: number;
+      /** Bind runtime operations to the remote account discovered by the catalog. */
+      expectedServerId?: string;
       /**
        * Which remote task this binding drives. Present exactly when the profile is
        * `detached`.

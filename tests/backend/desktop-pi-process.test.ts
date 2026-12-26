@@ -7,6 +7,8 @@ import {
 } from "../../src/lib/backend/desktop/pi-process";
 import type { ExecutionBinding } from "../../src/lib/backend/ports/execution-target";
 import { PiClient } from "../../src/lib/pi/client";
+import { takeRemoteTaskControl, useRemoteTaskControl } from "../../src/lib/pi/remote-task-control";
+import type { RemoteTaskControlRequest } from "../../src/lib/backend/ports/remote-profiles";
 
 interface InvokeCall {
   command: string;
@@ -444,4 +446,124 @@ test("a refused attach ends the channel without claiming pi exited", async () =>
   // `code: null` on purpose: the launcher refused to attach, which says nothing about
   // whether pi ran or what it returned.
   assert.deepEqual(harness.exits, [{ code: null }]);
+});
+
+test("detached transport passes control only for writes and relinquishes it on denial", async () => {
+  const backend = new FakeDesktopBackend();
+  backend.startResult = Promise.resolve({ generation: 1, targetId: "ssh:work" });
+  const binding: ExecutionBinding = {
+    ...REMOTE_BINDING,
+    remoteTaskId: "t-000000000001",
+    expectedServerId: "bedc86ef-4b3f-45e5-abd1-d847e67a9bf2",
+  };
+  let owned = false;
+  let rejectSend = false;
+  const requests: RemoteTaskControlRequest[] = [];
+  const process = new DesktopPiProcessPort("controlled", binding, {
+    ...backend.dependencies,
+    requestControl: async (request) => {
+      requests.push(request);
+      if (request.operation === "takeover") owned = true;
+      if (request.operation === "release") owned = false;
+      return { ok: true, owned, occupied: true, expiresAt: Date.now() + 45_000, remainingMs: 45_000 };
+    },
+    invoke: async <T>(command: string, args?: Record<string, unknown>) => {
+      if (command === "pi_send" && rejectSend) {
+        owned = false;
+        throw new Error("taskControlRequired");
+      }
+      return backend.dependencies.invoke<T>(command, args);
+    },
+  });
+  const lines: unknown[] = [];
+  process.onLine((line) => lines.push(JSON.parse(line)));
+  const starting = process.start();
+  await backend.waitForCall("pi_start");
+  backend.emit("pi://line", {
+    taskId: "controlled", generation: 1, targetId: "ssh:work",
+    line: JSON.stringify({
+      type: "attached", remoteTaskId: binding.remoteTaskId, state: "running", baseSequence: 1, nextSequence: 1,
+    }),
+  });
+  await starting;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    await process.send({ type: "get_state", id: "req-1" } as Parameters<typeof process.send>[0]);
+    assert.equal(backend.calls.at(-1)?.args?.controllerId, undefined);
+    const outgoing = JSON.parse(String(backend.calls.at(-1)?.args?.line));
+    assert.match(outgoing.id, /^desk-.+:req-1$/);
+    const push = (sequence: number, id: string) => backend.emit("pi://line", {
+      taskId: "controlled", generation: 1, targetId: "ssh:work",
+      line: JSON.stringify({
+        type: "event", stream: "stdout", sequence, ts: 0,
+        data: JSON.stringify({ type: "response", command: "get_state", success: true, id }),
+      }),
+    });
+    push(1, "req-1");
+    push(2, "desk-other:req-1");
+    push(3, outgoing.id);
+    assert.deepEqual(lines, [{ type: "response", command: "get_state", success: true, id: "req-1" }]);
+    await assert.rejects(process.send({ type: "prompt", message: "blocked" }), /taskControlRequired/);
+    assert.equal(backend.calls.filter((call) => call.command === "pi_send").length, 1);
+
+    await takeRemoteTaskControl("controlled", true);
+    await process.send({ type: "prompt", message: "permitted", id: "p1" });
+    assert.equal(backend.calls.at(-1)?.args?.controllerId, requests[0].controllerId);
+    assert.ok(backend.calls.at(-1)?.args?.idempotencyKey);
+    rejectSend = true;
+    await assert.rejects(process.send({ type: "abort" }), /taskControlRequired/);
+    assert.equal(useRemoteTaskControl.getState().tasks.controlled, "occupied");
+    // A transport exit doesn't stop the task or abandon its identity.
+    backend.emit("pi://exit", { taskId: "controlled", generation: 1, targetId: "ssh:work", code: null });
+    assert.equal(process.appliedSequence, 3);
+    assert.equal(process.remoteJournalTaskId, binding.remoteTaskId);
+    backend.startResult = Promise.resolve({ generation: 2, targetId: "ssh:work" });
+    const reconnecting = process.start({ attachAfter: process.appliedSequence ?? undefined });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    backend.emit("pi://line", {
+      taskId: "controlled", generation: 2, targetId: "ssh:work",
+      line: JSON.stringify({
+        type: "attached", remoteTaskId: binding.remoteTaskId, state: "running",
+        after: 3, baseSequence: 1, nextSequence: 4, snapshotRequired: false,
+      }),
+    });
+    await reconnecting;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const acquires = requests.filter((item) => item.operation === "acquire");
+    assert.equal(acquires.length, 2);
+    assert.equal(acquires[1].controllerId, acquires[0].controllerId);
+    assert.equal(backend.calls.filter((call) => call.command === "pi_start").at(-1)?.args?.attachAfter, 3);
+    assert.equal(requests.some((item) => item.operation === "release"), false);
+  } finally {
+    await process.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  assert.equal(requests.at(-1)?.operation, "release");
+});
+
+test("a guarded attach waits for the launcher and refuses an incorrect or missing task", async () => {
+  for (const frame of [
+    { ok: false, errorCode: "taskNotFound" },
+    { type: "attached", remoteTaskId: "t-222222222222", state: "running", baseSequence: 1, nextSequence: 1 },
+  ]) {
+    const backend = new FakeDesktopBackend();
+    backend.startResult = Promise.resolve({ generation: 1, targetId: "ssh:work" });
+    const process = new DesktopPiProcessPort("guarded", {
+      ...REMOTE_BINDING,
+      remoteTaskId: "t-000000000001",
+      expectedServerId: "bedc86ef-4b3f-45e5-abd1-d847e67a9bf2",
+    }, backend.dependencies);
+    let connected = false;
+    const start = process.start().then(() => { connected = true; });
+    const rejected = assert.rejects(start, /taskNotFound|remoteTaskChannelClosed/);
+    await backend.waitForCall("pi_start");
+    assert.equal(connected, false);
+    await assert.rejects(process.send({ type: "get_state" }), /Pi is not running/);
+    backend.emit("pi://line", {
+      taskId: "guarded", generation: 1, targetId: "ssh:work", line: JSON.stringify(frame),
+    });
+    await rejected;
+    assert.deepEqual(backend.calls.map((call) => call.command), ["pi_start", "pi_stop"]);
+    assert.equal(backend.listenerCount(), 0);
+  }
 });

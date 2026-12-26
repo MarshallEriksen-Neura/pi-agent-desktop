@@ -5,6 +5,7 @@ import { getChatStore, clearChatStore, clearChatStores, type ChatMessage } from 
 import { getPiStore, clearPiStore, clearPiStores } from "./store";
 import { getPiClient, disposeAllPiClients, disposePiClient } from "./client";
 import { prepareRemoteBinding } from "./remote-task-binding";
+import { mergeRemoteHistory, fetchRemoteHistory, remoteHistoryUnsupported, requestRemoteSessions } from "./remote-session-history";
 import {
   nativeSnapshotFromJsonl,
   sessionEntriesToChatMessages,
@@ -15,6 +16,7 @@ import { useExtUi } from "./ext-ui";
 import { t } from "../i18n";
 import type { GenerateTitleInput, SessionRepositoryPort, SessionScope } from "../backend/ports";
 import type { ExecutionBinding } from "../backend/ports/execution-target";
+import type { RemoteSessionSummary } from "../backend/ports/remote-profiles";
 import type { WeixinSessionFork } from "../backend/ports/weixin";
 import { getBackendKind, getPort } from "../backend/composition/container";
 import {
@@ -58,6 +60,9 @@ export interface ChatSessionMeta {
   /** Stable Pi authority identity; null until Pi materializes a new session. */
   authoritySessionId?: string | null;
   source?: "cache" | "native";
+  remoteServerId?: string;
+  remoteBusy?: boolean;
+  remoteMetadataVersion?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -78,12 +83,18 @@ export interface TrashedSessionMeta {
   deletedAt: number;
   trashFile?: string | null;
   trashDirectory?: string | null;
+  remoteServerId?: string;
+  remoteMetadataVersion?: string;
 }
 
 interface SessionsStore {
   sessions: ChatSessionMeta[];
   trashedSessions: TrashedSessionMeta[];
   trashLoaded: boolean;
+  remoteServerId: string | null;
+  remoteHistoryUnavailable: boolean;
+  refreshRemoteHistory: (silent?: boolean) => Promise<void>;
+  remoteRecords?: RemoteSessionSummary[];
   activeId: string | null;
   initialized: boolean;
   /** Project root the current list is scoped to. */
@@ -99,10 +110,10 @@ interface SessionsStore {
   newSession: () => Promise<void>;
   openWeixinFork: (fork: WeixinSessionFork, name: string, activateWorkspace: () => void) => Promise<void>;
   switchSession: (id: string) => Promise<void>;
-  renameSession: (id: string, name: string) => Promise<void>;
+  renameSession: (id: string, name: string, expected?: ChatSessionMeta) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   loadTrash: () => Promise<void>;
-  restoreTrashedSession: (tombstoneId: number) => Promise<void>;
+  restoreTrashedSession: (tombstoneId: number, expected?: TrashedSessionMeta) => Promise<void>;
   purgeTrashedSession: (tombstoneId: number) => Promise<void>;
   emptyTrash: () => Promise<void>;
 }
@@ -149,6 +160,7 @@ function sameExecutionBinding(
   if (current.kind === "local") return true;
   return (
     right.kind === "ssh" &&
+    current.expectedServerId === right.expectedServerId &&
     (current.remoteTaskId ?? null) === (right.remoteTaskId ?? null) &&
     (current.remoteTaskPending ?? false) === (right.remoteTaskPending ?? false)
   );
@@ -395,6 +407,7 @@ const SYNC_DELAYS_MS = [2_000, 5_000, 10_000];
 async function persistExecutionBinding(taskId: string, binding: ExecutionBinding): Promise<void> {
   let updated: ChatSessionMeta | undefined;
   useSessions.setState((state) => ({
+    ...(state.activeId === taskId ? { executionBinding: binding } : {}),
     sessions: state.sessions.map((session) => {
       if (session.id !== taskId || sameExecutionBinding(session.executionBinding, binding)) {
         return session;
@@ -421,9 +434,13 @@ async function persistExecutionBinding(taskId: string, binding: ExecutionBinding
  * knows which sequences actually reached the chat pipeline. `undefined` means no attach
  * has run yet, so replay starts from the oldest retained record.
  */
-function appliedSequenceFor(taskId: string): number | undefined {
-  const port = getPiClient(taskId).process;
-  const applied = (port as { appliedSequence?: number | null } | undefined)?.appliedSequence;
+function appliedSequenceFor(taskId: string, expectedRemoteTaskId?: string): number | undefined {
+  const port = getPiClient(taskId).process as {
+    appliedSequence?: number | null;
+    remoteJournalTaskId?: string | null;
+  };
+  if (expectedRemoteTaskId && port.remoteJournalTaskId !== expectedRemoteTaskId) return undefined;
+  const applied = port.appliedSequence;
   return typeof applied === "number" && applied > 0 ? applied : undefined;
 }
 
@@ -446,7 +463,7 @@ async function flushSave(taskId?: string) {
     ...current,
     name: current.name || deriveName(messages),
     preview: derivePreview(messages),
-    updatedAt: Date.now(),
+    updatedAt: current.remoteMetadataVersion ? current.updatedAt : Date.now(),
   };
   useSessions.setState((s) => ({
     sessions: s.sessions
@@ -454,8 +471,8 @@ async function flushSave(taskId?: string) {
       .sort((a, b) => b.updatedAt - a.updatedAt),
   }));
   try {
-    await backendSave(meta, messages);
-    dirtyTasks.delete(id);
+    await backendSave(meta, messages, { preserveUpdatedAt: !!current.remoteMetadataVersion });
+    if (getChatStore(id).getState().messages === messages) dirtyTasks.delete(id);
   } catch {
     // persistence failure must never break the conversation flow
   }
@@ -575,7 +592,16 @@ async function syncSessionPath(taskId: string): Promise<void> {
         useSessions.setState((s) => ({
           sessions: s.sessions.map((x) =>
             x.id === taskId
-              ? { ...x, sessionPath: path, authoritySessionId, source: "native" }
+              ? {
+                  ...x,
+                  sessionPath: path,
+                  authoritySessionId,
+                  source: "native",
+                  remoteMetadataVersion: x.authoritySessionId === authoritySessionId ? x.remoteMetadataVersion : undefined,
+                  remoteServerId: x.executionBinding?.kind === "ssh" && authoritySessionId
+                    ? useSessions.getState().remoteServerId ?? undefined
+                    : undefined,
+                }
               : x
           ),
         }));
@@ -587,6 +613,7 @@ async function syncSessionPath(taskId: string): Promise<void> {
             preserveUpdatedAt: true,
           });
         }
+        if (meta?.remoteServerId) void useSessions.getState().refreshRemoteHistory(true);
         return; // success
       }
       // Nothing yet — pi may still be booting. Retry.
@@ -699,6 +726,161 @@ async function hydrateNativeFile(meta: ChatSessionMeta, epoch: number): Promise<
   }
 }
 
+function showRemoteHistoryError(error: unknown): void {
+  const code = errorText(error);
+  const detail = code === "remoteSessionsTargetChanged" ? t("session.remoteHostChanged")
+    : code === "sessionConflict" || code === "remoteSessionProcessUnknown" ? t("session.remoteProcessConflict")
+    : code === "sessionNotFound" || code === "remoteSessionTaskEnded" || code === "sessionIdentityChanged" ? t("session.remoteContextUnavailable")
+    : code;
+  useExtUi.getState().pushToast(t("session.remoteHistoryError", { error: detail }), "warning", 7000);
+}
+
+function remoteSessionRequest(
+  session: ChatSessionMeta | TrashedSessionMeta,
+  operation: "activate" | "read" | "trash" | "rename" | "restore",
+  name?: string,
+) {
+  const binding = session.executionBinding;
+  if (binding?.kind !== "ssh" || !session.remoteServerId || !session.authoritySessionId) return;
+  const scope = {
+    cwd: binding.remoteCwd,
+    sessionId: session.authoritySessionId,
+    expectedServerId: session.remoteServerId,
+  };
+  if (operation === "activate" || operation === "read") {
+    return requestRemoteSessions(binding, { ...scope, operation });
+  }
+  const expectedMetadataVersion = session.remoteMetadataVersion;
+  if (!expectedMetadataVersion) throw new Error(t("session.remoteHistoryUpgrade"));
+  return requestRemoteSessions(binding, operation === "rename"
+    ? { ...scope, operation, name: name ?? "", expectedMetadataVersion }
+    : { ...scope, operation, expectedMetadataVersion });
+}
+
+async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
+  const store = useSessions.getState();
+  const previousId = store.activeId;
+  const epoch = ++hydrationEpoch;
+  await flushSave();
+  if (epoch !== hydrationEpoch) return;
+  if (previousId !== meta.id) releaseIdleTask(previousId);
+  if (!useSessions.getState().sessions.some((session) => session.id === meta.id)) return;
+  const binding = meta.executionBinding;
+  if (binding?.kind !== "ssh") return;
+  useSessions.setState({ activeId: meta.id, executionBinding: binding });
+  setActiveTaskId(meta.id);
+  const current = () => epoch === hydrationEpoch && useSessions.getState().activeId === meta.id;
+  let cacheError: Error | null = null;
+  if (getChatStore(meta.id).getState().messages.length === 0) {
+    cacheError = await repaint(meta.id);
+    if (!current()) return;
+  }
+
+  async function loadArchivedTranscript(): Promise<void> {
+    // Fetch an on-disk snapshot before connecting. At runtime Pi still supplies
+    // the authoritative active branch, including formats this client cannot parse.
+    try {
+      const snapshot = await remoteSessionRequest(meta, "read");
+      if (!current()) return;
+      if (snapshot?.serverId === meta.remoteServerId && snapshot?.session?.id === meta.authoritySessionId && snapshot?.transcript) {
+        const messages = sessionEntriesToChatMessages(nativeSnapshotFromJsonl(snapshot.transcript));
+        if (messages.length > 0) {
+          restoringTasks.add(meta.id);
+          try {
+            getChatStore(meta.id).getState().load(messages);
+            restorePlan(meta.id, messages);
+          } finally {
+            restoringTasks.delete(meta.id);
+          }
+        }
+      }
+    } catch {
+      // A large, actively appended, or older transcript can still load via RPC.
+    }
+  }
+
+  try {
+    const activation = await remoteSessionRequest(meta, "activate")?.catch(async (error) => {
+      // A launcher-managed writer can block resuming while the file remains readable.
+      if (errorText(error) === "sessionConflict" && current() &&
+          !getChatStore(meta.id).getState().streaming) {
+        await loadArchivedTranscript();
+      }
+      throw error;
+    });
+    if (!current()) return;
+    if (activation?.serverId !== meta.remoteServerId ||
+        activation?.session?.id !== meta.authoritySessionId ||
+        activation?.session?.trashed) {
+      throw new Error(t("session.remoteHostChanged"));
+    }
+    const activationSession = activation?.session;
+    const taskId = activationSession?.taskId;
+    const resumePath = activation?.resumePath;
+    if (!activationSession || (!taskId && !resumePath)) throw new Error(t("session.remoteContextUnavailable"));
+
+    const resumeCursor = taskId ? appliedSequenceFor(meta.id, taskId) : undefined;
+    // Reusing the journal cursor is only safe with the matching in-memory
+    // projection. A durable transcript snapshot does not contain partial output.
+    if (resumeCursor === undefined) {
+      await loadArchivedTranscript();
+      if (!current()) return;
+    }
+
+    const executionBinding: ExecutionBinding = {
+      ...binding,
+      remoteTaskId: taskId ?? null,
+      remoteTaskPending: false,
+    };
+    const updated = { ...meta, sessionPath: resumePath ?? "", executionBinding };
+    useSessions.setState((state) => ({
+      executionBinding,
+      sessions: state.sessions.map((session) => session.id === meta.id ? updated : session),
+    }));
+    await backendSave(updated, getChatStore(meta.id).getState().messages, { preserveUpdatedAt: true });
+    if (!current()) return;
+    await ensureTaskStarted(meta.id, {
+      cwd: binding.remoteCwd,
+      resumePath,
+      executionBinding,
+      // Without a known path a vanished task cannot safely recreate its context.
+      requireExistingRemoteTask: !!taskId && !resumePath,
+      expectedNativeSessionId: activationSession.id,
+    });
+    if (!current()) return;
+    if (!liveTasks.has(meta.id)) {
+      const lastError = getPiStore(meta.id).getState().lastError;
+      if (lastError) showRemoteHistoryError(lastError);
+      return;
+    }
+    if (activationSession.busy || getChatStore(meta.id).getState().streaming) {
+      // During replay/streaming, replacing the chat would clear the active
+      // assistant bubble and the composer state. Refresh after the turn settles.
+      const chat = getChatStore(meta.id);
+      let refreshed = false;
+      const refresh = () => {
+        if (refreshed) return;
+        refreshed = true;
+        unsubscribe();
+        if (current()) void hydrateNativeTranscript(updated, epoch, cacheError);
+      };
+      const unsubscribe = chat.subscribe((next, previous) => {
+        if (!previous.streaming || next.streaming) return;
+        refresh();
+      });
+      void getPiClient(meta.id).request<{ isStreaming?: boolean }>({ type: "get_state" }).then((response) => {
+        if (response.success && response.data?.isStreaming === false && !chat.getState().streaming) {
+          refresh();
+        }
+      }).catch(() => undefined);
+      return;
+    }
+    if (!getChatStore(meta.id).getState().streaming) await hydrateNativeTranscript(updated, epoch, cacheError);
+  } catch (error) {
+    if (current()) showRemoteHistoryError(error);
+  }
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -719,7 +901,9 @@ async function hydrateNativeTranscript(
       throw new Error(response.error || "Pi returned no session entries");
     }
     const messages = sessionEntriesToChatMessages(response.data);
-    const cachedMessages = getChatStore(meta.id).getState().messages;
+    const chatState = getChatStore(meta.id).getState();
+    if (meta.executionBinding?.kind === "ssh" && (chatState.streaming || chatState.waiting)) return;
+    const cachedMessages = chatState.messages;
     if (messages.length === 0 && cachedMessages.length > 0) {
       // A remote empty branch is not authoritative enough to erase a cached transcript.
       console.warn(
@@ -788,7 +972,13 @@ function hookAutosave(taskId: string) {
  */
 async function ensureTaskStarted(
   taskId: string,
-  opts: { cwd?: string; resumePath?: string; executionBinding?: ExecutionBinding }
+  opts: {
+    cwd?: string;
+    resumePath?: string;
+    executionBinding?: ExecutionBinding;
+    requireExistingRemoteTask?: boolean;
+    expectedNativeSessionId?: string;
+  }
 ): Promise<void> {
   const chat = getChatStore(taskId);
   if (!chat.getState().initialized) chat.getState().init();
@@ -805,13 +995,17 @@ async function ensureTaskStarted(
       undefined,
       undefined,
       opts.resumePath,
+      opts.requireExistingRemoteTask,
+      opts.expectedNativeSessionId,
     );
     const completed = prepared.binding;
     binding = completed;
     // A replaced task is a different journal, so a cursor from the old one would resume
     // at a sequence that means something else entirely. Start from the beginning of the
     // new one instead.
-    attachAfter = prepared.taskReplaced ? undefined : appliedSequenceFor(taskId);
+    attachAfter = prepared.taskReplaced || completed.kind !== "ssh" || !completed.remoteTaskId
+      ? undefined
+      : appliedSequenceFor(taskId, completed.remoteTaskId);
   }
 
   const pi = getPiStore(taskId, binding);
@@ -821,6 +1015,7 @@ async function ensureTaskStarted(
       resumePath: opts.resumePath,
       executionBinding: binding,
       attachAfter,
+      expectedNativeSessionId: opts.expectedNativeSessionId,
     });
   }
 
@@ -864,9 +1059,31 @@ function releaseIdleTask(taskId: string | null | undefined): void {
   sessionPathWarningFor.delete(taskId);
 }
 
+function disposeSessionTask(id: string): void {
+  // The deleted conversation's process is no longer needed.
+  disposePiClient(id);
+  clearChatStore(id);
+  clearPiStore(id);
+  liveTasks.delete(id);
+  autosaved.delete(id);
+  restoringTasks.delete(id);
+  dirtyTasks.delete(id);
+  syncListenerHooked.delete(id);
+  sessionPathSynced.delete(id);
+  sessionPathSyncing.delete(id);
+  sessionPathWarningFor.delete(id);
+  const timer = saveTimers.get(id);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(id);
+  }
+}
+
 /** Tear down every task process and store (switching projects). */
 function resetTaskRegistry(): void {
   hydrationEpoch += 1;
+  invalidateRemoteRefresh();
+  ++catalogScope;
   disposeAllPiClients();
   liveTasks.clear();
   autosaved.clear();
@@ -899,22 +1116,197 @@ async function startFresh(projectRoot: string): Promise<void> {
   });
 }
 
+// A catalog belongs to one server account and workspace. A delayed sync must
+// never overwrite a newer mutation or a different target's history.
+let catalogScope = 0;
+let catalogEpoch = 0;
+let pendingRefresh: Promise<void> | undefined;
+let nextRemoteTombstoneId = -1;
+
+function remoteTrashRows(
+  records: RemoteSessionSummary[],
+  state: SessionsStore,
+  binding: ExecutionBinding,
+  serverId: string,
+): TrashedSessionMeta[] {
+  const existing = new Map(state.trashedSessions.map((row) => [row.sessionId, row]));
+  return records.filter((row) => row.trashed).map((row) => {
+    const prior = existing.get(row.id);
+    return {
+      ...row,
+      tombstoneId: prior?.remoteServerId === serverId ? prior.tombstoneId : nextRemoteTombstoneId--,
+      sessionId: row.id,
+      authoritySessionId: row.id,
+      sessionPath: "",
+      projectRoot: state.projectRoot,
+      executionBinding: binding,
+      targetKey: executionTargetKey(binding),
+      deletedAt: row.deletedAt ?? row.updatedAt,
+      remoteServerId: serverId,
+      remoteMetadataVersion: row.metadataVersion,
+    };
+  });
+}
+
+function applyRemoteCatalog(
+  records: RemoteSessionSummary[],
+  serverId: string,
+  cached: ChatSessionMeta[],
+): void {
+  const state = useSessions.getState();
+  if (state.executionBinding.kind !== "ssh") return;
+  const binding = { ...state.executionBinding, expectedServerId: serverId };
+  const previous = new Map(cached.map((row) => [row.id, row]));
+  const sessions = mergeRemoteHistory(cached, records, serverId, state.projectRoot, binding)
+    .map((row) => {
+      const old = previous.get(row.id);
+      if (!old || !liveTasks.has(row.id)) return row;
+      return { ...row, executionBinding: old.executionBinding, sessionPath: old.sessionPath };
+    });
+  // A newly started process can exist before Pi writes its first JSONL record.
+  // A bounded server list also must not evict a locally active conversation.
+  const visible = new Set(sessions.map((row) => row.id));
+  const trashed = new Set(records.filter((row) => row.trashed).map((row) => row.id));
+  for (const old of cached) {
+    if (visible.has(old.id) || (!liveTasks.has(old.id) && old.id !== state.activeId)) continue;
+    if (old.authoritySessionId && trashed.has(old.authoritySessionId)) continue;
+    if (old.remoteServerId && old.remoteServerId !== serverId) continue;
+    sessions.push(old);
+  }
+  const active = sessions.find((row) => row.id === state.activeId);
+  for (const old of cached) {
+    if (old.id !== state.activeId && liveTasks.has(old.id) && old.authoritySessionId && trashed.has(old.authoritySessionId)) {
+      disposeSessionTask(old.id);
+    }
+  }
+  useSessions.setState({
+    sessions,
+    remoteRecords: records,
+    remoteServerId: serverId,
+    remoteHistoryUnavailable: false,
+    executionBinding: active?.executionBinding ?? binding,
+    trashedSessions: remoteTrashRows(records, state, binding, serverId),
+    trashLoaded: true,
+    activeId: active?.id ?? null,
+  });
+      if (!active && state.activeId) {
+    ++hydrationEpoch;
+    disposeSessionTask(state.activeId);
+    setActiveTaskId(null);
+  }
+  sessions.forEach((row) => setSessionTitle(row.id, row.name));
+}
+
+function invalidateRemoteRefresh(): void {
+  ++catalogEpoch;
+  pendingRefresh = undefined;
+}
+
+async function refreshRemoteCatalog(silent: boolean): Promise<void> {
+  const state = useSessions.getState();
+  const binding = state.executionBinding;
+  if (binding.kind !== "ssh" || !state.remoteServerId) return;
+  const epoch = catalogEpoch;
+  try {
+    const snapshot = await fetchRemoteHistory(binding, state.remoteServerId, state.remoteRecords);
+    const current = useSessions.getState();
+    if (epoch !== catalogEpoch || current.projectRoot !== state.projectRoot ||
+        !sameExecutionScope(current.executionBinding, binding) || current.remoteServerId !== state.remoteServerId) return;
+    if (!snapshot || snapshot.serverId !== state.remoteServerId) throw new Error("remoteSessionsTargetChanged");
+    const previous = state.remoteRecords;
+    if (snapshot.incremental && previous &&
+        snapshot.records.length === previous.length &&
+        snapshot.records.every((row, index) => row === previous[index])) return;
+    applyRemoteCatalog(snapshot.records, snapshot.serverId, current.sessions);
+  } catch (error) {
+    if (epoch !== catalogEpoch) return;
+    if (!silent) showRemoteHistoryError(error);
+    throw error;
+  }
+}
+
+async function mutateRemoteHistory(
+  target: ChatSessionMeta | TrashedSessionMeta,
+  operation: "rename" | "trash" | "restore",
+  name?: string,
+): Promise<void> {
+  const generation = catalogScope;
+  const stillCurrent = () => {
+    const current = useSessions.getState();
+    return generation === catalogScope && current.projectRoot === target.projectRoot &&
+      current.remoteServerId === target.remoteServerId &&
+      sameExecutionScope(target.executionBinding, current.executionBinding);
+  };
+  if (!stillCurrent()) throw new Error("remoteSessionsTargetChanged");
+  try {
+    const reply = await remoteSessionRequest(target, operation, name);
+    if (!stillCurrent()) throw new Error("remoteSessionsTargetChanged");
+    if (!reply || reply.serverId !== target.remoteServerId || !reply.session ||
+        reply.session.id !== target.authoritySessionId || !reply.session.metadataVersion) {
+      throw new Error("remoteSessionsInvalidReply");
+    }
+    invalidateRemoteRefresh();
+    const state = useSessions.getState();
+    const updated = reply.session;
+    const original = state.remoteRecords?.find((row) => row.id === updated.id);
+    if (!original || (original.metadataVersion !== target.remoteMetadataVersion &&
+        original.metadataVersion !== updated.metadataVersion)) {
+      // Another refresh or write won the race with this acknowledgement.
+      throw new Error("sessionMetadataConflict");
+    }
+    const records = (state.remoteRecords ?? []).map((row) => row.id === updated.id ? updated : row);
+    if (operation === "trash") {
+      // The existing delete path owns the active task teardown and selection.
+      useSessions.setState({
+        remoteRecords: records,
+        trashedSessions: remoteTrashRows(records, state, state.executionBinding, reply.serverId),
+      });
+    } else {
+      applyRemoteCatalog(records, reply.serverId, state.sessions);
+    }
+    if (operation !== "trash") void state.refreshRemoteHistory(true);
+  } catch (error) {
+    if (!stillCurrent()) throw new Error("remoteSessionsTargetChanged");
+    invalidateRemoteRefresh();
+    await useSessions.getState().refreshRemoteHistory(true);
+    if (errorText(error) === "sessionMetadataConflict") throw new Error(t("session.remoteMetadataConflict"));
+    throw error;
+  }
+}
+
 /* ── store ── */
 
 export const useSessions = create<SessionsStore>((set, get) => ({
   sessions: [],
   trashedSessions: [],
   trashLoaded: false,
+  remoteServerId: null,
+  remoteHistoryUnavailable: false,
+  remoteRecords: undefined,
   activeId: null,
   initialized: false,
   projectRoot: "",
   executionBinding: LOCAL_EXECUTION_BINDING,
   setExecutionBinding: (executionBinding) => set({ executionBinding }),
+  refreshRemoteHistory: async (silent = false) => {
+    if (!pendingRefresh) {
+      const refresh = refreshRemoteCatalog(silent);
+      pendingRefresh = refresh;
+      void refresh.finally(() => {
+        if (pendingRefresh === refresh) pendingRefresh = undefined;
+      }).catch(() => undefined);
+    }
+    await pendingRefresh.catch(() => undefined);
+  },
   switchExecutionTarget: async (executionBinding, localProjectRoot) => {
     const scope = executionScopeKey(executionBinding, localProjectRoot);
     const active = get().sessions.find((session) => session.id === get().activeId);
-    if (get().initialized && get().projectRoot === scope && sameExecutionScope(active?.executionBinding, executionBinding)) {
-      set({ executionBinding });
+    if (get().initialized && get().projectRoot === scope && sameExecutionScope(active?.executionBinding, executionBinding)
+        && (executionBinding.kind !== "ssh" || !executionBinding.expectedServerId ||
+          executionBinding.expectedServerId === get().remoteServerId)
+        && !get().remoteHistoryUnavailable &&
+        (executionBinding.kind === "local" || getPiStore(active?.id ?? "").getState().status !== "disconnected")) {
+      set({ executionBinding: active?.executionBinding ?? executionBinding });
       // Still announce: this early return also covers the first switch onto a
       // target whose scope already matches, and the workspace may not have been
       // pointed at it yet. `retarget` is a no-op when nothing changed.
@@ -944,6 +1336,9 @@ export const useSessions = create<SessionsStore>((set, get) => ({
       sessions: [],
       trashedSessions: [],
       trashLoaded: false,
+      remoteServerId: null,
+      remoteHistoryUnavailable: false,
+      remoteRecords: undefined,
       activeId: null,
       executionBinding,
     });
@@ -953,10 +1348,51 @@ export const useSessions = create<SessionsStore>((set, get) => ({
     // nothing marking it as stale.
     announceExecutionTarget(executionBinding);
 
-    const sessions = await backendList(scope, executionBinding);
-    set({ sessions });
+    const epoch = catalogEpoch;
+    const cached = await backendList(scope, executionBinding);
+    if (epoch !== catalogEpoch) return;
+    let sessions = cached;
+    let remoteServerId: string | null = null;
+    if (executionBinding.kind === "ssh") {
+      try {
+        const snapshot = await fetchRemoteHistory(executionBinding, executionBinding.expectedServerId, undefined);
+        if (epoch !== catalogEpoch) return;
+        if (snapshot) {
+          remoteServerId = snapshot.serverId;
+          applyRemoteCatalog(snapshot.records, remoteServerId, cached);
+          sessions = get().sessions;
+        }
+      } catch (error) {
+        if (epoch !== catalogEpoch) return;
+        if (!remoteHistoryUnsupported(error)) {
+          // Keep the selected target available, including its local history. A
+          // failed remote query is neither an empty workspace nor permission to start.
+          set({
+            sessions: cached.filter((session) => sameExecutionScope(session.executionBinding, executionBinding)),
+            remoteHistoryUnavailable: true,
+          });
+          showRemoteHistoryError(error);
+          return;
+        }
+        showRemoteHistoryError(t("session.remoteHistoryUpgrade"));
+        if (executionBinding.expectedServerId) {
+          set({ sessions: cached.filter((row) => row.executionBinding?.kind === "ssh" &&
+            row.executionBinding.expectedServerId === executionBinding.expectedServerId), remoteHistoryUnavailable: true });
+          return;
+        }
+      }
+    }
+    if (!remoteServerId) set({ sessions });
     sessions.forEach((session) => setSessionTitle(session.id, session.name));
-    const compatible = sessions.find((session) => sameExecutionScope(session.executionBinding, executionBinding));
+    const discovered = new Set(get().remoteRecords?.filter((row) => !row.trashed).map((row) => row.id));
+    const compatible = sessions.find((session) => session.remoteServerId === remoteServerId && session.remoteBusy)
+      ?? sessions.find((session) => remoteServerId
+        ? session.remoteServerId === remoteServerId && discovered.has(session.authoritySessionId ?? "")
+        : sameExecutionScope(session.executionBinding, executionBinding));
+    if (compatible?.remoteServerId) {
+      await get().switchSession(compatible.id);
+      return;
+    }
     if (compatible) {
       set({ activeId: compatible.id });
       setActiveTaskId(compatible.id);
@@ -972,7 +1408,11 @@ export const useSessions = create<SessionsStore>((set, get) => ({
       return;
     }
 
-    if (sessions.length > 0 && executionBinding.kind === "ssh") {
+    if (remoteServerId && sessions.length > 0) {
+      await get().switchSession(sessions[0].id);
+      return;
+    }
+    if (!remoteServerId && sessions.length > 0 && executionBinding.kind === "ssh") {
       useExtUi.getState().pushToast(t("session.remoteProfileChanged"), "warning", 8000);
     }
     await startFresh(scope);
@@ -1058,7 +1498,8 @@ export const useSessions = create<SessionsStore>((set, get) => ({
     const { activeId, sessions, projectRoot } = get();
     const active = sessions.find((s) => s.id === activeId);
     // reuse an untouched session instead of stacking empty ones
-    if (active && getChatStore(active.id).getState().messages.length === 0) return;
+    if (active && getChatStore(active.id).getState().messages.length === 0 &&
+        !active.remoteServerId && getPiStore(active.id).getState().status !== "disconnected") return;
     await flushSave();
     releaseIdleTask(activeId);
     await startFresh(projectRoot);
@@ -1099,6 +1540,32 @@ export const useSessions = create<SessionsStore>((set, get) => ({
   },
 
   switchSession: async (id) => {
+    const candidate = get().sessions.find((session) => session.id === id);
+    if (!candidate) return;
+    if (candidate.remoteServerId &&
+        !get().remoteRecords?.some((record) => record.id === candidate.authoritySessionId && record.trashed) &&
+        (!liveTasks.has(id) || getPiStore(id).getState().status === "disconnected")) {
+      liveTasks.delete(id);
+      await openRemoteHistory(candidate);
+      return;
+    }
+    if (candidate.executionBinding?.kind === "ssh" &&
+        (get().remoteServerId || get().remoteHistoryUnavailable) && !liveTasks.has(id)) {
+      await flushSave();
+      if (get().activeId !== id) releaseIdleTask(get().activeId);
+      const binding = get().executionBinding;
+      set({
+        activeId: id,
+        executionBinding: binding.kind === "ssh"
+          ? { ...binding, remoteTaskId: null, remoteTaskPending: false }
+          : binding,
+      });
+      setActiveTaskId(id);
+      ++hydrationEpoch;
+      await repaint(id);
+      showRemoteHistoryError(t("session.remoteHistoryCachedOnly"));
+      return;
+    }
     const needsRecovery = id === get().activeId && getChatStore(id).getState().messages.length === 0;
     if (id === get().activeId && !needsRecovery) return;
     const previousId = get().activeId;
@@ -1136,11 +1603,23 @@ export const useSessions = create<SessionsStore>((set, get) => ({
     }
   },
 
-  renameSession: async (id, name) => {
+  renameSession: async (id, name, expected) => {
     const trimmed = name.trim();
     if (!trimmed) return;
     const target = get().sessions.find((session) => session.id === id);
     if (!target) return;
+    if (expected?.remoteServerId && !target.remoteServerId) return;
+    if (target.remoteServerId) {
+      const original = expected ?? target;
+      if (original.id !== id || original.remoteServerId !== target.remoteServerId ||
+          original.authoritySessionId !== target.authoritySessionId) return;
+      try {
+        await mutateRemoteHistory(original, "rename", trimmed);
+      } catch (error) {
+        showRemoteHistoryError(error);
+      }
+      return;
+    }
     setSessionTitle(id, trimmed);
     set((s) => ({
       sessions: s.sessions.map((x) => (x.id === id ? { ...x, name: trimmed } : x)),
@@ -1150,7 +1629,7 @@ export const useSessions = create<SessionsStore>((set, get) => ({
     } catch {
       // keep the optimistic rename — it will persist with the next save
     }
-    if (id === get().activeId && sessionDependencies().desktopFeatures) {
+    if (id === get().activeId && sessionDependencies().desktopFeatures && !target.remoteServerId) {
       // Keep Pi's own session picker in sync with the desktop-side history.
       void syncPiSessionName(id, trimmed);
     }
@@ -1160,8 +1639,14 @@ export const useSessions = create<SessionsStore>((set, get) => ({
     const target = get().sessions.find((x) => x.id === id);
     if (!target) return;
     try {
-      await backendDelete(target);
-    } catch {
+      if (target.remoteServerId) {
+        await mutateRemoteHistory(target, "trash");
+        if (get().projectRoot !== target.projectRoot || get().remoteServerId !== target.remoteServerId) return;
+      } else {
+        await backendDelete(target);
+      }
+    } catch (error) {
+      if (target.remoteServerId) showRemoteHistoryError(error);
       return; // deletion failed — keep the row rather than lying about it
     }
     const wasActive = get().activeId === id;
@@ -1169,37 +1654,24 @@ export const useSessions = create<SessionsStore>((set, get) => ({
       sessions: s.sessions.filter((x) => x.id !== id),
       ...(wasActive ? { activeId: null } : {}),
     }));
-    if (get().trashLoaded) {
+    if (get().trashLoaded && !target.remoteServerId) {
       try {
-        const trashedSessions = await backendListTrash(get().projectRoot, get().executionBinding);
-        set({ trashedSessions });
+        await get().loadTrash();
       } catch {
         // The conversation is already safely recycled; a stale trash badge can
         // refresh the next time the recycle bin opens.
       }
     }
 
-    // The deleted conversation's process is no longer needed.
-    disposePiClient(id);
-    clearChatStore(id);
-    clearPiStore(id);
-    liveTasks.delete(id);
-    autosaved.delete(id);
-    restoringTasks.delete(id);
-    dirtyTasks.delete(id);
-    syncListenerHooked.delete(id);
-    sessionPathSynced.delete(id);
-    sessionPathSyncing.delete(id);
-    sessionPathWarningFor.delete(id);
-    const timer = saveTimers.get(id);
-    if (timer) {
-      clearTimeout(timer);
-      saveTimers.delete(id);
-    }
-
+    disposeSessionTask(id);
+    if (target.remoteServerId) void get().refreshRemoteHistory(true);
     if (!wasActive) return;
 
     const next = get().sessions[0];
+    if (next?.remoteServerId || (next && get().remoteServerId)) {
+      await get().switchSession(next.id);
+      return;
+    }
     if (next) {
       const meta = get().sessions.find((session) => session.id === next.id);
       const executionBinding = meta?.executionBinding ?? LOCAL_EXECUTION_BINDING;
@@ -1228,13 +1700,27 @@ export const useSessions = create<SessionsStore>((set, get) => ({
   },
 
   loadTrash: async () => {
-    const { projectRoot, executionBinding } = get();
+    const { projectRoot, executionBinding, remoteServerId } = get();
+    if (executionBinding.kind === "ssh" && remoteServerId) {
+      await get().refreshRemoteHistory();
+      return;
+    }
     const trashedSessions = await backendListTrash(projectRoot, executionBinding);
     set({ trashedSessions, trashLoaded: true });
   },
 
-  restoreTrashedSession: async (tombstoneId) => {
-    const { projectRoot, executionBinding } = get();
+  restoreTrashedSession: async (tombstoneId, expected) => {
+    const { projectRoot, executionBinding, remoteServerId } = get();
+    const target = get().trashedSessions.find((session) => session.tombstoneId === tombstoneId);
+    if (remoteServerId || expected?.remoteServerId || tombstoneId < 0) {
+      if (!target?.remoteServerId || target.remoteServerId !== remoteServerId ||
+          (expected && (expected.sessionId !== target.sessionId ||
+            expected.remoteMetadataVersion !== target.remoteMetadataVersion))) {
+        throw new Error(t("session.remoteMetadataConflict"));
+      }
+      await mutateRemoteHistory(target, "restore");
+      return;
+    }
     await backendRestoreTrash(projectRoot, executionBinding, tombstoneId);
     const [sessions, trashedSessions] = await Promise.all([
       backendList(projectRoot, executionBinding),
@@ -1246,6 +1732,7 @@ export const useSessions = create<SessionsStore>((set, get) => ({
 
   purgeTrashedSession: async (tombstoneId) => {
     const { projectRoot, executionBinding } = get();
+    if (get().remoteServerId || tombstoneId < 0) return;
     await backendPurgeTrash(projectRoot, executionBinding, tombstoneId);
     set((state) => ({
       trashedSessions: state.trashedSessions.filter(
@@ -1257,6 +1744,7 @@ export const useSessions = create<SessionsStore>((set, get) => ({
 
   emptyTrash: async () => {
     const { projectRoot, executionBinding, trashedSessions } = get();
+    if (get().remoteServerId || trashedSessions.some((row) => row.remoteServerId)) return;
     for (const session of [...trashedSessions]) {
       await backendPurgeTrash(projectRoot, executionBinding, session.tombstoneId);
     }

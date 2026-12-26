@@ -95,7 +95,7 @@ export class PiClient {
   private subs = new Map<string, Set<EventCb>>();
   private anySubs = new Set<EventCb>();
   private stderrSubs = new Set<(line: string) => void>();
-  private exitSubs = new Set<(code: number | null) => void>();
+  private exitSubs = new Set<(code: number | null, exit: PiProcessExit) => void>();
   private started = false;
   private readonly unlisten: Array<() => void> = [];
 
@@ -115,7 +115,7 @@ export class PiClient {
         this.started = false;
         const code = exitCode(exit);
         this.rejectPending("exit", undefined, code);
-        this.exitSubs.forEach((listener) => listener(code));
+        this.exitSubs.forEach((listener) => listener(code, exit));
       })
     );
   }
@@ -288,7 +288,7 @@ export class PiClient {
     return () => this.stderrSubs.delete(cb);
   }
 
-  onExit(cb: (code: number | null) => void): () => void {
+  onExit(cb: (code: number | null, exit: PiProcessExit) => void): () => void {
     this.exitSubs.add(cb);
     return () => this.exitSubs.delete(cb);
   }

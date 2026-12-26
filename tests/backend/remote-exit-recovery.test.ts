@@ -65,8 +65,8 @@ class ExitProcess implements PiProcessPort {
     };
   }
 
-  emitExit(code: number | null): void {
-    this.exit?.({ code });
+  emitExit(code: number | null, detachReason?: PiProcessExit["detachReason"]): void {
+    this.exit?.({ code, detachReason });
   }
 }
 
@@ -98,9 +98,14 @@ function captureReconnectTimer(): { pending: (() => void)[]; restore: () => void
   };
 }
 
-async function runExitScenario(binding: ExecutionBinding): Promise<{
+async function runExitScenario(
+  binding: ExecutionBinding,
+  exit: PiProcessExit = { code: 1 },
+): Promise<{
   scheduledReconnects: number;
   errorDetail: string | undefined;
+  assistantText: string | undefined;
+  streaming: boolean;
 }> {
   const process = new ExitProcess();
   configurePiClientForTests(process);
@@ -123,11 +128,14 @@ async function runExitScenario(binding: ExecutionBinding): Promise<{
   chat.getState().init();
 
   // The guard only runs mid-run: a non-streaming exit is a normal shutdown.
-  chat.setState({ streaming: true });
+  chat.setState({ streaming: true, messages: [{
+    id: "partial", role: "assistant", text: "partially streamed",
+    thinking: "", tools: [], streaming: true,
+  }] });
 
   const timers = captureReconnectTimer();
   try {
-    process.emitExit(1);
+    process.emitExit(exit.code, exit.detachReason);
     // Drain the microtask queue the handler's own `set` calls schedule. The
     // captured callbacks are deliberately never invoked: whether a reconnect is
     // *scheduled* is the decision D2 changed, and actually running one here
@@ -138,6 +146,8 @@ async function runExitScenario(binding: ExecutionBinding): Promise<{
     return {
       scheduledReconnects: timers.pending.length,
       errorDetail: last?.errorDetail,
+      assistantText: last?.text,
+      streaming: chat.getState().streaming,
     };
   } finally {
     timers.restore();
@@ -178,4 +188,23 @@ test("a local exit still schedules crash recovery", async () => {
   );
   // That the reconnect then resumes this task's own `sessionPath` is covered by
   // session-pin.test.ts, which owns the restart/resume contract.
+});
+
+test("a detached channel loss preserves the in-progress transcript without scheduling a restart", async () => {
+  const result = await runExitScenario({ ...REMOTE_BINDING, remoteTaskId: "t-000000000001" }, { code: null });
+  assert.equal(result.scheduledReconnects, 0);
+  assert.equal(result.assistantText, "partially streamed");
+  assert.equal(result.streaming, true);
+  assert.equal(result.errorDetail, undefined);
+});
+
+test("a confirmed successful detached task exit ends streaming without adding an error bubble", async () => {
+  const result = await runExitScenario(
+    { ...REMOTE_BINDING, remoteTaskId: "t-000000000001" },
+    { code: 0, detachReason: "taskExited" },
+  );
+  assert.equal(result.scheduledReconnects, 0);
+  assert.equal(result.assistantText, "partially streamed");
+  assert.equal(result.streaming, false);
+  assert.equal(result.errorDetail, undefined);
 });

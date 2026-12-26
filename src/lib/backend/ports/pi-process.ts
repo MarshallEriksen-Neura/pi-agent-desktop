@@ -7,6 +7,8 @@ export const DEFAULT_TASK_ID = "default";
 export interface PiProcessStartOptions {
   cwd?: string;
   resumePath?: string;
+  /** Startup guard for a catalog-resolved Pi session on an SSH host. */
+  expectedNativeSessionId?: string;
   taskId?: string;
   /** Execution target is immutable for the lifetime of the process port. */
   executionBinding?: ExecutionBinding;

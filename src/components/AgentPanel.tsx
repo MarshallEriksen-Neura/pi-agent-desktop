@@ -44,6 +44,7 @@ import { SessionHistoryMenu } from "./SessionHistoryMenu";
 import { ExecutionTargetPicker } from "./ExecutionTargetPicker";
 import { GitBranchLabel } from "./GitBranchLabel";
 import { RemoteTaskBadge } from "./RemoteTaskBadge";
+import { useRemoteTaskControl } from "@/lib/pi/remote-task-control";
 import { IconButton, SectionLabel } from "./primitives";
 import {
   Square,
@@ -92,6 +93,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
     return false;
   });
   const piStatus = usePi((s) => s.status);
+  const taskId = useTaskContext((s) => s.activeTaskId);
+  const control = useRemoteTaskControl((s) => s.tasks[taskId]);
+  const detached = useSessions((s) => s.executionBinding.kind === "ssh" && !!s.executionBinding.remoteTaskId);
+  const remoteReadOnly = (control !== undefined && control !== "owned")
+    || (detached && (piStatus === "disconnected" || piStatus === "connecting"));
   const piCommands = usePi((s) => s.commands);
   const [draft, setDraft] = useState("");
   const [longTextDraft, setLongTextDraft] = useState<string | null>(null);
@@ -275,6 +281,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
      them locally when `streaming` flipped false is what used to double-send. */
 
   const submit = (alt = false) => {
+    if (remoteReadOnly) return;
     const text = composeLongTextPrompt(longTextDraft, draft);
     const images = attachments;
     if (!text && images.length === 0) return;
@@ -342,7 +349,6 @@ function LocalAgentPanel({ width }: { width?: number }) {
      it is on, which is the most specific true answer to "what is it doing"; the
      label truncates from the right, so a long step gives way rather than pushing
      the controls off the edge. */
-  const taskId = useTaskContext((s) => s.activeTaskId);
   const plan = usePlanProgress(taskId);
   const statusText = useMemo(() => {
     const base = busy
@@ -665,6 +671,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
           streaming={streaming}
           retrying={retrying}
           busy={busy}
+          readOnly={remoteReadOnly}
           onSubmit={submit}
           onAbort={abort}
           onKeyDown={onComposerKeyDown}
@@ -728,12 +735,20 @@ function BackgroundTaskPill({ session }: { session: ChatSessionMeta }) {
   const t = useT();
   const streaming = getChatStore(session.id)((st) => st.streaming);
   const waiting = getChatStore(session.id)((st) => st.waiting);
-  const piRunning = getPiStore(session.id)((st) => st.status === "running");
+  const piStatus = getPiStore(session.id)((st) => st.status);
+  const piRunning = piStatus === "running";
+  const sshBinding = session.executionBinding;
+  const reconnecting = sshBinding?.kind === "ssh" && !!sshBinding.remoteTaskId &&
+    (piStatus === "disconnected" || piStatus === "connecting");
   const lastTool = getChatStore(session.id)((st) => lastActiveTool(st.messages));
+  const control = useRemoteTaskControl((s) => s.tasks[session.id]);
+  const canAbort = !reconnecting && (control === undefined || control === "owned");
 
   if (!streaming && !piRunning && !waiting) return null;
   const name = session.name.trim() || t("session.untitled");
-  const label = waiting
+  const label = reconnecting
+    ? t("remoteAgent.control.reconnect")
+    : waiting
     ? t("agent.backgroundWaiting")
     : lastTool
       ? lastTool
@@ -780,7 +795,7 @@ function BackgroundTaskPill({ session }: { session: ChatSessionMeta }) {
         <b style={{ color: "var(--text-primary)", fontWeight: 600 }}>{name}</b>
         <span style={{ opacity: 0.7 }}>{` · ${label}`}</span>
       </span>
-      <motion.button
+      {canAbort && <motion.button
         whileTap={{ scale: 0.9 }}
         title={t("agent.stop")}
         aria-label={t("agent.stop")}
@@ -801,7 +816,7 @@ function BackgroundTaskPill({ session }: { session: ChatSessionMeta }) {
         }}
       >
         <Square size={11} fill="currentColor" />
-      </motion.button>
+      </motion.button>}
     </div>
   );
 }

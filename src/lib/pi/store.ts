@@ -39,10 +39,12 @@ interface PiStore {
   /** Error from the latest get_available_models request only. */
   modelsError: string | null;
   lastError: string | null;
+  detachReason?: "taskExited" | "caughtUp" | "taskGone";
 
   connect: (opts?: {
     cwd?: string;
     resumePath?: string;
+    expectedNativeSessionId?: string;
     executionBinding?: ExecutionBinding;
     /** Detached remote only: resume the journal after this sequence. */
     attachAfter?: number;
@@ -143,6 +145,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
   const client = getPiClient(taskId, executionBinding);
   let sessionHooked = false;
   let activityHooked = false;
+  let remoteTaskConnected = false;
   let modelChangeSeq = 0;
   let thinkingChangeSeq = 0;
   let controlChangeSeq = 0;
@@ -273,7 +276,9 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
 
       connect: async (opts) => {
         if (get().status !== "disconnected") return;
-        set({ status: "connecting", modelsError: null, lastError: null });
+        const binding = opts?.executionBinding ?? executionBinding;
+        remoteTaskConnected = binding?.kind === "ssh" && !!binding.remoteTaskId;
+        set({ status: "connecting", modelsError: null, lastError: null, detachReason: undefined });
         try {
           // Subscribe BEFORE start(): pi announces itself with a `session` event as
           // soon as its RPC loop is up, which is the only reliable "ready for
@@ -283,18 +288,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
             client.on("session", () => void get().refresh());
           }
 
-          await client.start({
-            cwd: opts?.cwd,
-            resumePath: opts?.resumePath,
-            executionBinding: opts?.executionBinding,
-            attachAfter: opts?.attachAfter,
-          });
-          // A new process boots at settings.json's default, so the remembered
-          // level has to be re-applied to this one.
-          appliedRemembered = false;
-
-          // The client survives process restarts, so these hooks must be installed
-          // once or every project/session switch would multiply status updates.
+          // Detached attach can replay synchronously during start.
           if (!activityHooked) {
             activityHooked = true;
             client.on("agent_start", () => set({ status: "running" }));
@@ -302,9 +296,28 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
             client.on("agent_end", () => {
               if (get().status === "running") set({ status: "ready" });
             });
+            client.onExit((_code, exit) => {
+              if (remoteTaskConnected) set({ status: "disconnected", detachReason: exit.detachReason });
+            });
           }
 
-          set({ status: "ready", mock: isMockBackend() });
+          await client.start({
+            cwd: opts?.cwd,
+            resumePath: opts?.resumePath,
+            expectedNativeSessionId: opts?.expectedNativeSessionId,
+            executionBinding: opts?.executionBinding,
+            attachAfter: opts?.attachAfter,
+          });
+          // A new process boots at settings.json's default, so the remembered
+          // level has to be re-applied to this one.
+          appliedRemembered = false;
+
+          if (get().status !== "disconnected") {
+            set((state) => ({
+              status: state.status === "connecting" ? "ready" : state.status,
+              mock: isMockBackend(),
+            }));
+          }
           await get().refresh();
           scheduleRetry(0); // catch up if pi was still booting
         } catch (e) {
@@ -410,7 +423,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
             if (!appliedRemembered) {
               appliedRemembered = true;
               const remembered = readRememberedThinking();
-              if (remembered && remembered !== piLevel) {
+              if (!remoteTaskConnected && remembered && remembered !== piLevel) {
                 const expectedModel = stateModel
                   ? { provider: stateModel.provider, id: stateModel.id }
                   : undefined;

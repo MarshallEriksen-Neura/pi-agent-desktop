@@ -11,6 +11,9 @@ import type { RemoteTaskHandle, RemoteTaskReport } from "../ports/remote-profile
 import { desktopInvoke } from "./invoke";
 
 export const desktopRemotePiProfilePort: RemotePiProfilePort = {
+  taskControl: (request) => desktopInvoke("remote_task_control", { ...request }),
+  remoteSessions: (profileId, profileRevision, request) =>
+    desktopInvoke("remote_sessions", { profileId, profileRevision, request }),
   list: () => desktopInvoke<RemotePiProfile[]>("remote_profiles_list"),
   save: (profile: RemotePiProfileInput) =>
     desktopInvoke<RemotePiProfile>("remote_profile_save", { profile }),
@@ -32,15 +35,17 @@ export const desktopRemotePiProfilePort: RemotePiProfilePort = {
     desktopInvoke<RemoteTaskHandle>("remote_task_ensure", {
       profileId: request.profileId,
       profileRevision: request.profileRevision,
+      expectedServerId: request.expectedServerId,
       remoteTaskId: request.remoteTaskId,
       previousTaskId: request.previousTaskId ?? null,
       remoteCwd: request.remoteCwd,
       resumePath: request.resumePath ?? null,
+      ...(request.expectedNativeSessionId ? { expectedNativeSessionId: request.expectedNativeSessionId } : {}),
     }),
-  taskStatus: (profileId: string, remoteTaskId: string) =>
-    desktopInvoke<RemoteTaskReport>("remote_task_status", { profileId, remoteTaskId }),
-  stopTask: (profileId: string, remoteTaskId: string) =>
-    desktopInvoke<RemoteTaskReport>("remote_task_stop", { profileId, remoteTaskId }),
+  taskStatus: (profileId, remoteTaskId, expectedServerId, profileRevision) =>
+    desktopInvoke<RemoteTaskReport>("remote_task_status", { profileId, remoteTaskId, expectedServerId, profileRevision }),
+  stopTask: (profileId, remoteTaskId, expectedServerId, profileRevision, controllerId) =>
+    desktopInvoke<RemoteTaskReport>("remote_task_stop", { profileId, remoteTaskId, expectedServerId, profileRevision, controllerId }),
   reapTasks: (profileId: string) =>
     desktopInvoke<unknown>("remote_task_reap", { profileId }),
   sshConfigHosts: () => desktopInvoke<string[]>("ssh_config_hosts"),

@@ -296,13 +296,14 @@ export const useExtUi = create<ExtUiStore>((set, get) => ({
       }
 
       if (MODAL_METHODS.has(req.method)) {
+        if (get().queue.some((queued) => queued.taskId === taskId && queued.id === req.id)) return;
         set((s) => ({ queue: [...s.queue, { ...req, taskId }] }));
         // pi only arms a timeout when the extension passed one; when it does, it
         // resolves its own side on expiry without telling us, so drop the sheet
         // rather than leave a prompt whose answer goes nowhere.
         if (req.timeout && req.timeout > 0) {
           setTimeout(() => {
-            set((s) => ({ queue: s.queue.filter((q) => q.id !== req.id) }));
+            set((s) => ({ queue: s.queue.filter((q) => q.taskId !== taskId || q.id !== req.id) }));
           }, req.timeout);
         }
         return;
@@ -316,6 +317,13 @@ export const useExtUi = create<ExtUiStore>((set, get) => ({
       }).then((error) => {
         if (error) get().pushToast(error, "error", 6000);
       });
+    });
+
+    onAnyTaskEvent("desktop_extension_ui_answered", (taskId, event) => {
+      if (event.type !== "desktop_extension_ui_answered") return;
+      if (get().queue.some((queued) => queued.taskId === taskId && queued.id === event.id)) {
+        set((s) => ({ queue: s.queue.filter((q) => q.taskId !== taskId || q.id !== event.id) }));
+      }
     });
 
     /* A disposed client can never answer, and its surfaces belong to a task
@@ -348,7 +356,7 @@ export const useExtUi = create<ExtUiStore>((set, get) => ({
 
   respond: (req, payload, opts) => {
     const drop = () =>
-      set((s) => ({ queue: s.queue.filter((q) => q.id !== req.id) }));
+      set((s) => ({ queue: s.queue.filter((q) => q.taskId !== req.taskId || q.id !== req.id) }));
     if (opts?.closing) drop();
     void sendExtensionResponse(req.taskId, {
       type: "extension_ui_response",

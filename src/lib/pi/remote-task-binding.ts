@@ -43,7 +43,9 @@ export async function prepareRemoteBinding(
   persistBinding: PersistBinding,
   profilesPort: RemotePiProfilePort = getPort("remoteProfiles"),
   mintTaskId: MintTaskId = defaultMintTaskId,
-  resumePath?: string
+  resumePath?: string,
+  requireExistingTask = false,
+  expectedNativeSessionId?: string,
 ): Promise<PreparedRemoteBinding> {
   // Attached remote and local both start Pi directly; there is no task to address.
   if (binding.kind !== "ssh") return { binding, taskReplaced: false };
@@ -63,8 +65,9 @@ export async function prepareRemoteBinding(
   ) {
     throw new Error("Remote execution profile changed");
   }
-  if (profile.lifecycle !== "detached") {
-    // A profile changed back to attached must not carry detached-only state.
+  const catalogTask = !!binding.expectedServerId && !!binding.remoteTaskId && !binding.remoteTaskPending;
+  if (profile.lifecycle !== "detached" && !catalogTask) {
+    // Legacy or pending detached bindings cannot be started on this profile.
     if (!binding.remoteTaskId && !binding.remoteTaskPending) {
       return { binding, taskReplaced: false };
     }
@@ -81,13 +84,23 @@ export async function prepareRemoteBinding(
   if (!pending && taskId) {
     // Never replace an id on a transport error: the remote Pi may still be alive.
     // Only an authoritative terminal/missing status permits a new journal.
-    const status = await profilesPort.taskStatus(binding.profileId, taskId);
+    const status = binding.expectedServerId
+      ? await profilesPort.taskStatus(binding.profileId, taskId, binding.expectedServerId, binding.profileRevision)
+      : await profilesPort.taskStatus(binding.profileId, taskId);
+    if (status.stale && status.piAlive) throw new Error("remoteSessionProcessUnknown");
     if (status.exists && status.state !== "exited") {
       return {
         binding: binding.remoteTaskPending ? { ...binding, remoteTaskPending: false } : binding,
         taskReplaced: false,
         baseSequence: status.baseSequence ?? undefined,
       };
+    }
+    if (requireExistingTask) throw new Error("remoteSessionTaskEnded");
+    if (profile.lifecycle !== "detached") {
+      if (!resumePath?.trim()) throw new Error("remoteSessionTaskEnded");
+      const completed = withoutTaskState(binding);
+      await persistBinding(completed);
+      return { binding: completed, taskReplaced: true };
     }
     previousTaskId = taskId;
     taskReplaced = true;
@@ -114,10 +127,12 @@ export async function prepareRemoteBinding(
   let handle = await profilesPort.ensureTask({
     profileId: binding.profileId,
     profileRevision: binding.profileRevision,
+    ...(binding.expectedServerId ? { expectedServerId: binding.expectedServerId } : {}),
     remoteTaskId: taskId,
     previousTaskId,
     remoteCwd: binding.remoteCwd,
     ...(resumePath ? { resumePath } : {}),
+    ...(expectedNativeSessionId ? { expectedNativeSessionId } : {}),
   });
   if (handle.remoteTaskId !== taskId) {
     throw new Error(
@@ -141,10 +156,12 @@ export async function prepareRemoteBinding(
     handle = await profilesPort.ensureTask({
       profileId: binding.profileId,
       profileRevision: binding.profileRevision,
+      ...(binding.expectedServerId ? { expectedServerId: binding.expectedServerId } : {}),
       remoteTaskId: taskId,
       previousTaskId,
       remoteCwd: binding.remoteCwd,
       ...(resumePath ? { resumePath } : {}),
+      ...(expectedNativeSessionId ? { expectedNativeSessionId } : {}),
     });
     if (handle.remoteTaskId !== taskId) {
       throw new Error(

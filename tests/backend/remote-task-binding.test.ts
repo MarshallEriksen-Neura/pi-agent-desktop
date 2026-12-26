@@ -302,3 +302,51 @@ test("a deleted profile is left alone rather than silently redirected", async ()
   assert.deepEqual(saved.bindings, []);
   assert.deepEqual(requests, []);
 });
+
+test("a remotely discovered task without a resume file is never replaced after it exits", async () => {
+  const { port, requests } = fakePort([profile()], () => handle());
+  const saved = persistedBindings();
+  await assert.rejects(
+    prepareRemoteBinding(ssh("remote-build", "t-0000000a0001"), saved.persist, port, undefined, undefined, true),
+    /remoteSessionTaskEnded/,
+  );
+  assert.deepEqual(requests, []);
+  assert.deepEqual(saved.bindings, []);
+});
+
+test("remote catalog task starts are bound to the discovered account", async () => {
+  const { port, requests } = fakePort([profile()], () => handle());
+  const saved = persistedBindings();
+  const binding = ssh("remote-build");
+  assert.equal(binding.kind, "ssh");
+  if (binding.kind !== "ssh") return;
+  await prepareRemoteBinding(
+    { ...binding, expectedServerId: "remote-account-id" },
+    saved.persist,
+    port,
+    () => handle().remoteTaskId,
+    "/srv/session.jsonl",
+    false,
+    "original-native-id",
+  );
+  assert.equal(requests[0].expectedServerId, "remote-account-id");
+  assert.equal(requests[0].expectedNativeSessionId, "original-native-id");
+});
+
+test("an attached profile can join a catalog task and can only resume a finished task from its native file", async () => {
+  const taskId = "t-0000000a0001";
+  const first = fakePort([profile({ lifecycle: "attached" })], () => handle(), () => status());
+  const binding = ssh("remote-build", taskId);
+  if (binding.kind !== "ssh") throw new Error("expected SSH binding");
+  const guarded = { ...binding, expectedServerId: "bedc86ef-4b3f-45e5-abd1-d847e67a9bf2" };
+  const active = await prepareRemoteBinding(guarded, persistedBindings().persist, first.port);
+  assert.equal(taskIdOf(active.binding), taskId);
+  assert.deepEqual(first.requests, []);
+
+  const finished = fakePort([profile({ lifecycle: "attached" })], () => handle());
+  await assert.rejects(prepareRemoteBinding(guarded, persistedBindings().persist, finished.port), /remoteSessionTaskEnded/);
+  const resumed = await prepareRemoteBinding(guarded, persistedBindings().persist, finished.port, undefined, "/srv/session.jsonl");
+  assert.equal(taskIdOf(resumed.binding), null);
+  assert.equal(resumed.taskReplaced, true);
+  assert.deepEqual(finished.requests, []);
+});

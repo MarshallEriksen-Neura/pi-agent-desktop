@@ -144,6 +144,9 @@ pub enum ExecutionBinding {
         /// idempotently during crash recovery.
         #[serde(default, skip_serializing_if = "is_false")]
         remote_task_pending: bool,
+        /// Identity of the SSH account that supplied the catalog entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_server_id: Option<String>,
     },
 }
 
@@ -288,7 +291,7 @@ struct CapabilitiesReply {
 
 /// This build's embedded launcher revision. Must equal `launcherRevision` in
 /// `remote-launcher/pi-desktop-launcher`; a test pins the two together.
-const LAUNCHER_REVISION: u32 = 31;
+const LAUNCHER_REVISION: u32 = 35;
 /// The task-state version this build's launcher reads and writes.
 const LAUNCHER_STATUS_VERSION: u32 = 1;
 
@@ -315,6 +318,10 @@ struct LauncherPayload<'a> {
     remote_task_id: Option<&'a str>,
     #[serde(skip_serializing_if = "is_false")]
     weixin_questionnaire: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_server_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_native_session_id: Option<&'a str>,
 }
 
 /// `--attach`'s payload is its own shape: it addresses a task rather than describing
@@ -326,6 +333,10 @@ struct AttachPayload<'a> {
     remote_task_id: &'a str,
     after: Option<u64>,
     follow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_server_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_native_session_id: Option<&'a str>,
 }
 
 /// One workspace request. `encoding` applies to `read` and `write`; `to` to `rename`;
@@ -706,7 +717,8 @@ pub fn validate_binding(
         remote_cwd,
         launcher_protocol_version,
         remote_task_id,
-        remote_task_pending: _,
+        remote_task_pending,
+        expected_server_id,
     } = binding
     else {
         return Ok(());
@@ -735,15 +747,24 @@ pub fn validate_binding(
     //
     // It still has to be a well-formed absolute path, because it becomes pi's cwd.
     validate_remote_path(remote_cwd, "remote workspace")?;
-    // The task id is present exactly when the profile is detached. A detached
-    // binding without one has nothing to attach to; an attached binding with one
-    // would name a task no attached run can reach.
+    validate_expected_server_id(expected_server_id.as_deref())?;
+    // A detached profile always addresses a supervised task. An attached profile may
+    // only reattach an existing task when the server identity is pinned and the
+    // write-ahead marker is complete. It may never mint a task through this binding.
     match (profile.lifecycle.as_str(), remote_task_id.as_deref()) {
         (LIFECYCLE_DETACHED, Some(task_id)) => validate_remote_task_id(task_id),
         (LIFECYCLE_DETACHED, None) => {
             Err("a detached remote binding must carry a remote task id".into())
         }
-        (_, Some(_)) => Err("an attached remote binding cannot carry a remote task id".into()),
+        (LIFECYCLE_ATTACHED, Some(task_id))
+            if expected_server_id
+                .as_deref()
+                .is_some_and(valid_task_controller_id)
+                && !*remote_task_pending =>
+        {
+            validate_remote_task_id(task_id)
+        }
+        (_, Some(_)) => Err("an attached remote binding requires a guarded existing task".into()),
         (_, None) => Ok(()),
     }
 }
@@ -753,7 +774,22 @@ pub fn ssh_launch_spec(
     binding: &ExecutionBinding,
     resume_path: Option<&str>,
 ) -> Result<LaunchSpec, String> {
-    ssh_launch_spec_with_questionnaire(profile, binding, resume_path, false)
+    ssh_launch_spec_for_native_session(profile, binding, resume_path, None)
+}
+
+pub(crate) fn ssh_launch_spec_for_native_session(
+    profile: &RemotePiProfile,
+    binding: &ExecutionBinding,
+    resume_path: Option<&str>,
+    expected_native_session_id: Option<&str>,
+) -> Result<LaunchSpec, String> {
+    ssh_launch_spec_with_questionnaire(
+        profile,
+        binding,
+        resume_path,
+        false,
+        expected_native_session_id,
+    )
 }
 
 pub(crate) fn ssh_weixin_launch_spec(
@@ -761,7 +797,7 @@ pub(crate) fn ssh_weixin_launch_spec(
     binding: &ExecutionBinding,
     resume_path: Option<&str>,
 ) -> Result<LaunchSpec, String> {
-    ssh_launch_spec_with_questionnaire(profile, binding, resume_path, true)
+    ssh_launch_spec_with_questionnaire(profile, binding, resume_path, true, None)
 }
 
 fn ssh_launch_spec_with_questionnaire(
@@ -769,10 +805,12 @@ fn ssh_launch_spec_with_questionnaire(
     binding: &ExecutionBinding,
     resume_path: Option<&str>,
     weixin_questionnaire: bool,
+    expected_native_session_id: Option<&str>,
 ) -> Result<LaunchSpec, String> {
     let ExecutionBinding::Ssh {
         remote_cwd,
         launcher_protocol_version,
+        expected_server_id,
         ..
     } = binding
     else {
@@ -782,21 +820,37 @@ fn ssh_launch_spec_with_questionnaire(
     // Fail closed rather than silently doing the attached thing: `--run` holds the
     // channel open for pi's stdio, which is the one shape a detached task must not
     // have. Attaching to a detached task is V2.2 and gets its own path.
-    if profile.lifecycle == LIFECYCLE_DETACHED {
-        return Err("a detached remote profile cannot be launched with --run".into());
+    if profile.lifecycle == LIFECYCLE_DETACHED
+        || matches!(
+            binding,
+            ExecutionBinding::Ssh {
+                remote_task_id: Some(_),
+                ..
+            }
+        )
+    {
+        return Err("a remote task binding cannot be launched with --run".into());
     }
-    let encoded = encode_launcher_payload(
-        Some(remote_cwd),
-        profile.pi_executable.as_deref().unwrap_or("pi"),
-        *launcher_protocol_version,
+    let encoded = encode_launcher_payload(LauncherPayload {
+        protocol_version: *launcher_protocol_version,
+        cwd: Some(remote_cwd),
+        pi_executable: profile.pi_executable.as_deref().unwrap_or("pi"),
         resume_path,
-        None,
+        remote_task_id: None,
         weixin_questionnaire,
-    )?;
+        expected_server_id: expected_server_id.as_deref(),
+        expected_native_session_id,
+    })?;
     Ok(ssh_spec_for(
         &profile.ssh_host,
         &profile.launcher_path,
-        "--run",
+        if expected_native_session_id.is_some() {
+            "--run-native-session"
+        } else if expected_server_id.is_some() {
+            "--run-session"
+        } else {
+            "--run"
+        },
         &encoded,
         ConnectionReuse::Dedicated,
     ))
@@ -854,7 +908,7 @@ pub fn ssh_start_detached_spec(
     binding: &ExecutionBinding,
     resume_path: Option<&str>,
 ) -> Result<LaunchSpec, String> {
-    ssh_start_detached_spec_with_questionnaire(profile, binding, resume_path, false)
+    ssh_start_detached_spec_with_questionnaire(profile, binding, resume_path, false, None)
 }
 
 fn ssh_start_detached_spec_with_questionnaire(
@@ -862,11 +916,13 @@ fn ssh_start_detached_spec_with_questionnaire(
     binding: &ExecutionBinding,
     resume_path: Option<&str>,
     weixin_questionnaire: bool,
+    expected_native_session_id: Option<&str>,
 ) -> Result<LaunchSpec, String> {
     let ExecutionBinding::Ssh {
         remote_cwd,
         launcher_protocol_version,
         remote_task_id,
+        expected_server_id,
         ..
     } = binding
     else {
@@ -879,18 +935,26 @@ fn ssh_start_detached_spec_with_questionnaire(
     let task_id = remote_task_id
         .as_deref()
         .ok_or("a detached remote binding must carry a remote task id")?;
-    let encoded = encode_launcher_payload(
-        Some(remote_cwd),
-        profile.pi_executable.as_deref().unwrap_or("pi"),
-        *launcher_protocol_version,
+    let encoded = encode_launcher_payload(LauncherPayload {
+        protocol_version: *launcher_protocol_version,
+        cwd: Some(remote_cwd),
+        pi_executable: profile.pi_executable.as_deref().unwrap_or("pi"),
         resume_path,
-        Some(task_id),
+        remote_task_id: Some(task_id),
         weixin_questionnaire,
-    )?;
+        expected_server_id: expected_server_id.as_deref(),
+        expected_native_session_id,
+    })?;
     Ok(ssh_spec_for(
         &profile.ssh_host,
         &profile.launcher_path,
-        "--start-detached",
+        if expected_native_session_id.is_some() {
+            "--start-detached-native-session"
+        } else if expected_server_id.is_some() {
+            "--start-detached-session"
+        } else {
+            "--start-detached"
+        },
         &encoded,
         ConnectionReuse::Dedicated,
     ))
@@ -907,7 +971,37 @@ pub fn ssh_task_spec(
     mode: RemoteTaskMode,
     task_id: Option<&str>,
 ) -> Result<LaunchSpec, String> {
+    ssh_task_spec_on_server(profile, mode, task_id, None)
+}
+
+fn ssh_task_spec_on_server(
+    profile: &RemotePiProfile,
+    mode: RemoteTaskMode,
+    task_id: Option<&str>,
+    expected_server_id: Option<&str>,
+) -> Result<LaunchSpec, String> {
+    ssh_task_spec_with_controller(profile, mode, task_id, expected_server_id, None)
+}
+
+fn ssh_task_spec_with_controller(
+    profile: &RemotePiProfile,
+    mode: RemoteTaskMode,
+    task_id: Option<&str>,
+    expected_server_id: Option<&str>,
+    controller_id: Option<&str>,
+) -> Result<LaunchSpec, String> {
     validate_profile(profile)?;
+    validate_expected_server_id(expected_server_id)?;
+    if controller_id.is_some_and(|id| {
+        !valid_task_controller_id(id)
+            || !expected_server_id.is_some_and(valid_task_controller_id)
+            || !matches!(mode, RemoteTaskMode::Send | RemoteTaskMode::Stop)
+    }) {
+        return Err("remoteTaskControlInvalidRequest".into());
+    }
+    if task_id.is_none() && expected_server_id.is_some() {
+        return Err("guarded remote task operation requires a task id".into());
+    }
     let mut spec = LaunchSpec::new("ssh");
     for &argument in ssh_options() {
         spec = spec.arg(argument);
@@ -926,7 +1020,14 @@ pub fn ssh_task_spec(
         }
         (_, Some(task_id)) => {
             validate_remote_task_id(task_id)?;
-            Ok(spec.arg(shell_quote(task_id)))
+            let mut spec = spec.arg(shell_quote(task_id));
+            if let Some(server_id) = expected_server_id {
+                spec = spec.arg(shell_quote(server_id));
+            }
+            if let Some(controller_id) = controller_id {
+                spec = spec.arg(shell_quote(controller_id));
+            }
+            Ok(spec)
         }
         (_, None) => Ok(spec),
     }
@@ -970,32 +1071,53 @@ pub fn ssh_attach_spec(
     after: Option<u64>,
     follow: bool,
 ) -> Result<LaunchSpec, String> {
-    let ExecutionBinding::Ssh { remote_task_id, .. } = binding else {
+    ssh_attach_spec_for_native_session(profile, binding, after, follow, None)
+}
+
+pub(crate) fn ssh_attach_spec_for_native_session(
+    profile: &RemotePiProfile,
+    binding: &ExecutionBinding,
+    after: Option<u64>,
+    follow: bool,
+    expected_native_session_id: Option<&str>,
+) -> Result<LaunchSpec, String> {
+    let ExecutionBinding::Ssh {
+        remote_task_id,
+        expected_server_id,
+        ..
+    } = binding
+    else {
         return Err("attach requested for a local execution binding".into());
     };
     validate_binding(profile, binding)?;
-    if profile.lifecycle != LIFECYCLE_DETACHED {
-        return Err("only a detached remote profile has a task to attach to".into());
-    }
     let task_id = remote_task_id
         .as_deref()
-        .ok_or("a detached remote binding must carry a remote task id")?;
-    validate_remote_task_id(task_id)?;
+        .ok_or("a remote attach requires an existing task id")?;
     if after.is_some_and(|cursor| cursor > MAX_SAFE_JS_INTEGER) {
         return Err("remote attach cursor is out of range".into());
     }
+    let expected_server_id = expected_server_id.as_deref();
+    validate_native_session_pin(expected_server_id, expected_native_session_id)?;
     let payload = AttachPayload {
         protocol_version: LAUNCHER_PROTOCOL_VERSION,
         remote_task_id: task_id,
         after,
         follow,
+        expected_server_id,
+        expected_native_session_id,
     };
     let encoded = STANDARD
         .encode(serde_json::to_vec(&payload).map_err(|e| format!("encode attach payload: {e}"))?);
     Ok(ssh_spec_for(
         &profile.ssh_host,
         &profile.launcher_path,
-        "--attach",
+        if expected_native_session_id.is_some() {
+            "--attach-native-session"
+        } else if expected_server_id.is_some() {
+            "--attach-session"
+        } else {
+            "--attach"
+        },
         &encoded,
         ConnectionReuse::Dedicated,
     ))
@@ -1003,16 +1125,9 @@ pub fn ssh_attach_spec(
 
 /// `remote_cwd` is `None` only for a preflight with no workspace chosen yet — every
 /// run payload has one, because pi has to start somewhere.
-fn encode_launcher_payload(
-    remote_cwd: Option<&str>,
-    pi_executable: &str,
-    protocol_version: u32,
-    resume_path: Option<&str>,
-    remote_task_id: Option<&str>,
-    weixin_questionnaire: bool,
-) -> Result<String, String> {
-    let resume_path = resume_path.filter(|path| !path.is_empty());
-    if let Some(path) = resume_path {
+fn encode_launcher_payload(mut payload: LauncherPayload<'_>) -> Result<String, String> {
+    payload.resume_path = payload.resume_path.filter(|path| !path.is_empty());
+    if let Some(path) = payload.resume_path {
         if path.trim() != path
             || !path.starts_with('/')
             || path.len() > MAX_REMOTE_PATH_BYTES
@@ -1021,17 +1136,17 @@ fn encode_launcher_payload(
             return Err("remote session path is invalid".into());
         }
     }
-    if let Some(task_id) = remote_task_id {
+    if let Some(task_id) = payload.remote_task_id {
         validate_remote_task_id(task_id)?;
     }
-    let payload = LauncherPayload {
-        protocol_version,
-        cwd: remote_cwd,
-        pi_executable,
-        resume_path,
-        remote_task_id,
-        weixin_questionnaire,
-    };
+    validate_expected_server_id(payload.expected_server_id)?;
+    validate_native_session_pin(
+        payload.expected_server_id,
+        payload.expected_native_session_id,
+    )?;
+    if payload.expected_native_session_id.is_some() && payload.resume_path.is_none() {
+        return Err("remoteNativeSessionPathRequired".into());
+    }
     Ok(STANDARD
         .encode(serde_json::to_vec(&payload).map_err(|e| format!("encode launcher payload: {e}"))?))
 }
@@ -1999,11 +2114,19 @@ pub struct RemoteTaskReport {
 pub async fn remote_task_status(
     profile_id: String,
     remote_task_id: String,
+    expected_server_id: Option<String>,
+    profile_revision: Option<u64>,
 ) -> Result<RemoteTaskReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let profile = load_profile(&profile_id)?;
+        validate_task_profile_revision(&profile, profile_revision)?;
         validate_remote_task_id(&remote_task_id)?;
-        let spec = ssh_task_spec(&profile, RemoteTaskMode::Status, Some(&remote_task_id))?;
+        let spec = ssh_task_spec_on_server(
+            &profile,
+            RemoteTaskMode::Status,
+            Some(&remote_task_id),
+            expected_server_id.as_deref(),
+        )?;
         let reply = one_line_reply(&spec, WORKSPACE_TIMEOUT, &profile.launcher_path)?;
         if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
             // A spent id is a normal answer, not a failure — the conversation simply has
@@ -2037,6 +2160,159 @@ pub async fn remote_task_status(
     .map_err(|error| format!("remote task status failed: {error}"))?
 }
 
+const TASK_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+const TASK_CONTROL_REPLY_MAX_BYTES: usize = 1024;
+const TASK_CONTROL_TTL_MS: u64 = 45_000;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteTaskControlOperation {
+    Inspect,
+    Acquire,
+    Renew,
+    Takeover,
+    Release,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteTaskControlRequest<'a> {
+    protocol_version: u32,
+    expected_server_id: &'a str,
+    remote_task_id: &'a str,
+    controller_id: &'a str,
+    operation: RemoteTaskControlOperation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteTaskControlReport {
+    ok: bool,
+    owned: bool,
+    occupied: bool,
+    expires_at: Option<u64>,
+    remaining_ms: u64,
+}
+
+fn valid_task_controller_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes[14] == b'4'
+        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+fn task_control_spec(
+    profile: &RemotePiProfile,
+    request: &RemoteTaskControlRequest<'_>,
+) -> Result<LaunchSpec, String> {
+    validate_profile(profile)?;
+    if validate_remote_task_id(request.remote_task_id).is_err()
+        || !valid_task_controller_id(request.controller_id)
+        || !valid_task_controller_id(request.expected_server_id)
+    {
+        return Err("remoteTaskControlInvalidRequest".into());
+    }
+    let bytes = serde_json::to_vec(request).map_err(|_| "remoteTaskControlInvalidRequest")?;
+    Ok(ssh_spec_for(
+        &profile.ssh_host,
+        &profile.launcher_path,
+        "--control",
+        &STANDARD.encode(bytes),
+        ConnectionReuse::Shared,
+    ))
+}
+
+fn parse_task_control_reply(stdout: &[u8]) -> Result<RemoteTaskControlReport, String> {
+    const INVALID: &str = "remoteTaskControlInvalidReply";
+
+    let line = std::str::from_utf8(stdout)
+        .map_err(|_| INVALID)?
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .filter(|line| line.len() <= TASK_CONTROL_REPLY_MAX_BYTES)
+        .ok_or(INVALID)?;
+    let reply: serde_json::Value = serde_json::from_str(line).map_err(|_| INVALID)?;
+    if reply["ok"] == false {
+        let code = reply["errorCode"].as_str().filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+        return Err(code.unwrap_or(INVALID).to_owned());
+    }
+
+    let report = RemoteTaskControlReport::deserialize(&reply).map_err(|_| INVALID)?;
+    if !report.ok
+        || (report.owned && !report.occupied)
+        || (report.occupied != report.expires_at.is_some())
+        || (report.occupied != (report.remaining_ms > 0))
+        || report.remaining_ms > TASK_CONTROL_TTL_MS
+        || report
+            .expires_at
+            .is_some_and(|time| time == 0 || time > MAX_SAFE_JS_INTEGER)
+    {
+        return Err(INVALID.into());
+    }
+    Ok(report)
+}
+
+/// Read or change the controller of a detached task on the server that owns it.
+#[tauri::command]
+pub async fn remote_task_control(
+    profile_id: String,
+    profile_revision: u64,
+    remote_task_id: String,
+    expected_server_id: String,
+    controller_id: String,
+    operation: RemoteTaskControlOperation,
+) -> Result<RemoteTaskControlReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = load_profile(&profile_id).map_err(|_| "remoteTaskControlTargetChanged")?;
+        validate_task_profile_revision(&profile, Some(profile_revision))
+            .map_err(|_| "remoteTaskControlTargetChanged")?;
+        let spec = task_control_spec(
+            &profile,
+            &RemoteTaskControlRequest {
+                protocol_version: LAUNCHER_PROTOCOL_VERSION,
+                expected_server_id: &expected_server_id,
+                remote_task_id: &remote_task_id,
+                controller_id: &controller_id,
+                operation,
+            },
+        )?;
+        ensure_control_master(&profile.ssh_host);
+        let output = run_bounded_command(
+            &spec,
+            TASK_CONTROL_TIMEOUT,
+            None,
+            PREFLIGHT_OUTPUT_MAX_BYTES,
+        )
+        .map_err(|_| "remoteTaskControlTransport")?;
+        if output.timed_out {
+            return Err("remoteTaskControlTransport".into());
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let (_, code, _) =
+                classify_transport_failure(output.status.code(), &stderr, &profile.launcher_path);
+            return Err(if code == "launcher_mode_unsupported" {
+                "remoteTaskControlUnsupported"
+            } else {
+                "remoteTaskControlTransport"
+            }
+            .into());
+        }
+        parse_task_control_reply(&output.stdout)
+    })
+    .await
+    .map_err(|_| "remoteTaskControlTransport".to_owned())?
+}
+
 /// Stop the remote task itself — not the channel to it.
 ///
 /// Deliberately separate from `pi_stop`, which on a detached target only closes the local
@@ -2047,10 +2323,22 @@ pub async fn remote_task_status(
 pub async fn remote_task_stop(
     profile_id: String,
     remote_task_id: String,
+    expected_server_id: Option<String>,
+    profile_revision: Option<u64>,
+    controller_id: Option<String>,
 ) -> Result<RemoteTaskReport, String> {
+    if controller_id.is_some() && profile_revision.is_none() {
+        return Err("remoteTaskControlInvalidRequest".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let profile = load_profile(&profile_id)?;
-        stop_task_on_profile(&profile, &remote_task_id)
+        validate_task_profile_revision(&profile, profile_revision)?;
+        stop_task_on_server(
+            &profile,
+            &remote_task_id,
+            expected_server_id.as_deref(),
+            controller_id.as_deref(),
+        )
     })
     .await
     .map_err(|error| format!("remote task stop failed: {error}"))?
@@ -2060,8 +2348,29 @@ pub(crate) fn stop_task_on_profile(
     profile: &RemotePiProfile,
     remote_task_id: &str,
 ) -> Result<RemoteTaskReport, String> {
+    stop_task_on_server(profile, remote_task_id, None, None)
+}
+
+fn stop_task_on_server(
+    profile: &RemotePiProfile,
+    remote_task_id: &str,
+    expected_server_id: Option<&str>,
+    controller_id: Option<&str>,
+) -> Result<RemoteTaskReport, String> {
     validate_remote_task_id(remote_task_id)?;
-    let spec = ssh_task_spec(profile, RemoteTaskMode::Stop, Some(remote_task_id))?;
+    if profile.lifecycle == LIFECYCLE_ATTACHED
+        && expected_server_id.is_some()
+        && controller_id.is_none()
+    {
+        return Err("taskControlRequired".into());
+    }
+    let spec = ssh_task_spec_with_controller(
+        profile,
+        RemoteTaskMode::Stop,
+        Some(remote_task_id),
+        expected_server_id,
+        controller_id,
+    )?;
     let reply = one_line_reply(&spec, STOP_TIMEOUT, &profile.launcher_path)?;
     if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
         return Ok(task_report(remote_task_id, &reply));
@@ -2148,12 +2457,23 @@ fn task_report(remote_task_id: &str, reply: &serde_json::Value) -> RemoteTaskRep
 /// pi exactly once" — is satisfied either way.
 pub fn send_to_remote_task(
     profile_id: &str,
+    profile_revision: u64,
     remote_task_id: &str,
+    expected_server_id: Option<&str>,
+    controller_id: Option<&str>,
     line: &str,
     idempotency_key: Option<&str>,
 ) -> Result<bool, String> {
     let profile = load_profile(profile_id)?;
-    send_to_task_on_profile(&profile, remote_task_id, line, idempotency_key)
+    validate_task_profile_revision(&profile, Some(profile_revision))?;
+    send_to_task_on_server(
+        &profile,
+        remote_task_id,
+        expected_server_id,
+        controller_id,
+        line,
+        idempotency_key,
+    )
 }
 
 pub(crate) fn send_to_task_on_profile(
@@ -2162,11 +2482,69 @@ pub(crate) fn send_to_task_on_profile(
     line: &str,
     idempotency_key: Option<&str>,
 ) -> Result<bool, String> {
-    if profile.lifecycle != LIFECYCLE_DETACHED {
-        return Err("remote send requires a detached remote profile".into());
+    send_to_task_on_server(profile, remote_task_id, None, None, line, idempotency_key)
+}
+
+fn validate_task_send_transport(
+    profile: &RemotePiProfile,
+    expected_server_id: Option<&str>,
+    controller_id: Option<&str>,
+    line: &str,
+) -> Result<(), String> {
+    if profile.lifecycle == LIFECYCLE_DETACHED {
+        return Ok(());
     }
+    if profile.lifecycle != LIFECYCLE_ATTACHED
+        || !expected_server_id.is_some_and(valid_task_controller_id)
+    {
+        return Err("remote send requires a detached profile or guarded existing task".into());
+    }
+    if controller_id.is_some() {
+        return Ok(());
+    }
+    // A guarded viewer can read Pi state even before taking control. Keep this
+    // allowlist aligned with the launcher's, which checks the forwarded bytes.
+    if !line.contains(['\r', '\n'])
+        && serde_json::from_str::<serde_json::Value>(line).is_ok_and(|command| {
+            matches!(
+                command["type"].as_str(),
+                Some(
+                    "get_state"
+                        | "get_messages"
+                        | "get_last_assistant_text"
+                        | "get_available_models"
+                        | "get_available_thinking_levels"
+                        | "get_session_stats"
+                        | "get_fork_messages"
+                        | "get_entries"
+                        | "get_tree"
+                        | "get_commands"
+                )
+            )
+        })
+    {
+        return Ok(());
+    }
+    Err("taskControlRequired".into())
+}
+
+fn send_to_task_on_server(
+    profile: &RemotePiProfile,
+    remote_task_id: &str,
+    expected_server_id: Option<&str>,
+    controller_id: Option<&str>,
+    line: &str,
+    idempotency_key: Option<&str>,
+) -> Result<bool, String> {
+    validate_task_send_transport(profile, expected_server_id, controller_id, line)?;
     validate_remote_task_id(remote_task_id)?;
-    let spec = ssh_task_spec(profile, RemoteTaskMode::Send, Some(remote_task_id))?;
+    let spec = ssh_task_spec_with_controller(
+        profile,
+        RemoteTaskMode::Send,
+        Some(remote_task_id),
+        expected_server_id,
+        controller_id,
+    )?;
     // pi reads newline-delimited JSON, and the launcher forwards stdin verbatim, so the
     // terminator has to be here rather than assumed downstream.
     let body = match idempotency_key {
@@ -2240,7 +2618,20 @@ pub(crate) fn read_remote_task(
     profile: &RemotePiProfile,
     task_id: &str,
 ) -> Result<Option<RemoteTaskStatus>, String> {
-    let spec = ssh_task_spec(profile, RemoteTaskMode::Status, Some(task_id))?;
+    read_remote_task_on_server(profile, task_id, None)
+}
+
+fn read_remote_task_on_server(
+    profile: &RemotePiProfile,
+    task_id: &str,
+    expected_server_id: Option<&str>,
+) -> Result<Option<RemoteTaskStatus>, String> {
+    let spec = ssh_task_spec_on_server(
+        profile,
+        RemoteTaskMode::Status,
+        Some(task_id),
+        expected_server_id,
+    )?;
     let reply = one_line_reply(&spec, WORKSPACE_TIMEOUT, &profile.launcher_path)?;
     if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         return match reply.get("errorCode").and_then(serde_json::Value::as_str) {
@@ -2306,6 +2697,409 @@ fn one_line_reply(
         .find(|line| !line.trim().is_empty())
         .ok_or("remote task command returned no reply")?;
     serde_json::from_str(line.trim()).map_err(|error| format!("invalid task reply: {error}"))
+}
+
+const REMOTE_SESSIONS_REPLY_MAX_BYTES: usize = 8 * 1024 * 1024;
+const REMOTE_SESSIONS_WIRE_MAX_BYTES: usize = REMOTE_SESSIONS_REPLY_MAX_BYTES + 64 * 1024;
+const REMOTE_SESSIONS_TRANSCRIPT_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum RemoteSessionOperation {
+    Projects,
+    List,
+    Read,
+    Activate,
+    Rename,
+    Trash,
+    Restore,
+    Sync,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoteKnownSession {
+    id: String,
+    version: String,
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteSessionsRequest {
+    #[serde(default = "remote_sessions_protocol_version")]
+    protocol_version: u32,
+    operation: RemoteSessionOperation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_server_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known: Option<Vec<RemoteKnownSession>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_metadata_version: Option<String>,
+}
+
+fn remote_sessions_protocol_version() -> u32 {
+    LAUNCHER_PROTOCOL_VERSION
+}
+
+fn valid_history_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn validate_expected_server_id(expected: Option<&str>) -> Result<(), String> {
+    if expected.is_some_and(|id| !valid_history_id(id)) {
+        return Err("remoteSessionsInvalidRequest".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_native_session_pin(
+    expected_server_id: Option<&str>,
+    expected_native_session_id: Option<&str>,
+) -> Result<(), String> {
+    if expected_native_session_id.is_some_and(|id| {
+        !valid_history_id(id) || !expected_server_id.is_some_and(valid_task_controller_id)
+    }) {
+        return Err("remoteNativeSessionPinInvalid".into());
+    }
+    Ok(())
+}
+
+impl RemoteSessionsRequest {
+    fn validate(&self) -> Result<(), String> {
+        use RemoteSessionOperation::*;
+        let paths_valid = match (
+            self.operation,
+            self.cwd.as_deref(),
+            self.session_id.as_deref(),
+        ) {
+            (Projects, None, None) => true,
+            (List | Sync, Some(cwd), None) => validate_remote_path(cwd, "remote workspace").is_ok(),
+            (Read | Activate | Rename | Trash | Restore, Some(cwd), Some(id)) => {
+                validate_remote_path(cwd, "remote workspace").is_ok() && valid_history_id(id)
+            }
+            _ => false,
+        };
+        let name_valid = match (self.operation, self.name.as_deref()) {
+            (Rename, Some(name)) => {
+                !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+            }
+            (Rename, None) | (_, Some(_)) => false,
+            (_, None) => true,
+        };
+        let server_id_valid = match self.expected_server_id.as_deref() {
+            Some(id) => valid_history_id(id),
+            None => matches!(self.operation, Projects | List),
+        };
+        let known_valid = match self.operation {
+            Sync => self.known.as_ref().is_some_and(|known| {
+                let mut ids = HashSet::with_capacity(known.len().min(200));
+                known.len() <= 200
+                    && known.iter().all(|item| {
+                        valid_history_id(&item.id)
+                            && valid_digest(&item.version)
+                            && ids.insert(item.id.as_str())
+                    })
+            }),
+            _ => self.known.is_none(),
+        };
+        let metadata_valid = match self.operation {
+            Rename | Trash | Restore => self
+                .expected_metadata_version
+                .as_deref()
+                .is_some_and(valid_digest),
+            _ => self.expected_metadata_version.is_none(),
+        };
+        if self.protocol_version != LAUNCHER_PROTOCOL_VERSION
+            || !paths_valid
+            || !name_valid
+            || !server_id_valid
+            || !known_valid
+            || !metadata_valid
+        {
+            return Err("remoteSessionsInvalidRequest".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteSessionSummary {
+    id: String,
+    task_id: Option<String>,
+    name: String,
+    preview: String,
+    created_at: u64,
+    updated_at: u64,
+    #[serde(default)]
+    deleted_at: Option<u64>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    metadata_version: Option<String>,
+    busy: Option<bool>,
+    trashed: Option<bool>,
+}
+
+impl RemoteSessionSummary {
+    fn is_versioned(&self) -> bool {
+        self.is_valid() && self.version.is_some() && self.metadata_version.is_some()
+    }
+
+    fn is_valid(&self) -> bool {
+        valid_history_id(&self.id)
+            && self.name.len() <= 4096
+            && self.preview.len() <= 16 * 1024
+            && self.created_at <= MAX_SAFE_JS_INTEGER
+            && self.updated_at <= MAX_SAFE_JS_INTEGER
+            && self
+                .deleted_at
+                .map_or(true, |time| time <= MAX_SAFE_JS_INTEGER)
+            && self.version.as_deref().map_or(true, valid_digest)
+            && self.metadata_version.as_deref().map_or(true, valid_digest)
+            && !(self.busy == Some(true) && self.task_id.is_none())
+            && !(self.trashed == Some(true) && self.task_id.is_some())
+            && self
+                .task_id
+                .as_deref()
+                .map_or(true, |id| validate_remote_task_id(id).is_ok())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteProjectSummary {
+    cwd: String,
+    updated_at: u64,
+    busy_task_count: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteSessionsSuccess<'a> {
+    server_id: &'a str,
+    cwd: Option<&'a str>,
+    projects: Option<Vec<RemoteProjectSummary>>,
+    sessions: Option<Vec<RemoteSessionSummary>>,
+    session: Option<RemoteSessionSummary>,
+    resume_path: Option<&'a str>,
+    transcript: Option<&'a str>,
+    changes: Option<Vec<RemoteSessionSummary>>,
+    removed_ids: Option<Vec<String>>,
+}
+
+fn valid_session_delta(request: &RemoteSessionsRequest, data: &RemoteSessionsSuccess<'_>) -> bool {
+    let (Some(known), Some(changes), Some(removed)) =
+        (&request.known, &data.changes, &data.removed_ids)
+    else {
+        return false;
+    };
+    if changes.len() > 200 || removed.len() > known.len() {
+        return false;
+    }
+    let mut remaining = known
+        .iter()
+        .map(|item| (item.id.as_str(), item.version.as_str()))
+        .collect::<std::collections::HashMap<_, _>>();
+    if !removed
+        .iter()
+        .all(|id| remaining.remove(id.as_str()).is_some())
+    {
+        return false;
+    }
+    let mut changed = HashSet::new();
+    for row in changes {
+        if !row.is_versioned()
+            || !changed.insert(row.id.as_str())
+            || removed.contains(&row.id)
+            || remaining.get(row.id.as_str()).copied() == row.version.as_deref()
+        {
+            return false;
+        }
+        remaining.remove(row.id.as_str());
+    }
+    remaining.len() + changed.len() <= 200
+}
+
+fn parse_remote_sessions_reply(
+    stdout: &[u8],
+    request: &RemoteSessionsRequest,
+) -> Result<serde_json::Value, String> {
+    use RemoteSessionOperation::*;
+    const INVALID: &str = "remoteSessionsInvalidReply";
+
+    if stdout.len() > REMOTE_SESSIONS_WIRE_MAX_BYTES {
+        return Err(INVALID.into());
+    }
+    let stdout = std::str::from_utf8(stdout).map_err(|_| INVALID)?;
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or(INVALID)?;
+    if line.len() > REMOTE_SESSIONS_REPLY_MAX_BYTES {
+        return Err(INVALID.into());
+    }
+    let reply: serde_json::Value = serde_json::from_str(line).map_err(|_| INVALID)?;
+    match reply["ok"].as_bool() {
+        Some(false) => {
+            let code = reply["errorCode"].as_str().filter(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+            return Err(match code {
+                Some("serverIdentityChanged") => "remoteSessionsTargetChanged",
+                Some(code) => code,
+                None => INVALID,
+            }
+            .to_owned());
+        }
+        Some(true) => {}
+        None => return Err(INVALID.into()),
+    }
+
+    let data = RemoteSessionsSuccess::deserialize(&reply).map_err(|_| INVALID)?;
+    if request
+        .expected_server_id
+        .as_deref()
+        .is_some_and(|expected| expected != data.server_id)
+    {
+        return Err("remoteSessionsTargetChanged".into());
+    }
+    let returned_session = data.session.as_ref().is_some_and(|session| {
+        session.is_valid() && request.session_id.as_deref() == Some(session.id.as_str())
+    });
+    let fields_valid = match request.operation {
+        Projects => data.projects.as_ref().is_some_and(|projects| {
+            projects.len() <= 100
+                && projects.iter().all(|project| {
+                    project.updated_at <= MAX_SAFE_JS_INTEGER
+                        && project
+                            .busy_task_count
+                            .map_or(true, |count| (1..=1024).contains(&count))
+                        && validate_remote_path(&project.cwd, "remote workspace").is_ok()
+                })
+        }),
+        List => data.sessions.as_ref().is_some_and(|sessions| {
+            sessions.len() <= 200 && sessions.iter().all(RemoteSessionSummary::is_valid)
+        }),
+        Sync => {
+            reply.as_object().is_some_and(|fields| fields.len() == 5)
+                && valid_session_delta(request, &data)
+        }
+        Read => {
+            returned_session
+                && data
+                    .transcript
+                    .is_some_and(|text| text.len() <= REMOTE_SESSIONS_TRANSCRIPT_MAX_BYTES)
+        }
+        Activate => {
+            returned_session
+                && match data.resume_path {
+                    Some(path) => {
+                        path.ends_with(".jsonl")
+                            && validate_remote_path(path, "session transcript").is_ok()
+                    }
+                    None => data
+                        .session
+                        .is_some_and(|session| session.task_id.is_some()),
+                }
+        }
+        Rename | Trash | Restore => {
+            returned_session
+                && data.session.as_ref().is_some_and(|session| {
+                    session.is_versioned()
+                        && session.metadata_version != request.expected_metadata_version
+                })
+        }
+    };
+    if !valid_history_id(data.server_id)
+        || (!matches!(request.operation, Projects)
+            && !data
+                .cwd
+                .is_some_and(|cwd| validate_remote_path(cwd, "remote workspace").is_ok()))
+        || !fields_valid
+    {
+        return Err(INVALID.into());
+    }
+    Ok(reply)
+}
+
+fn remote_sessions_transport_error(code: Option<i32>, stderr: &str, launcher_path: &str) -> String {
+    let (_, reason, _) = classify_transport_failure(code, stderr, launcher_path);
+    if reason == "launcher_mode_unsupported" {
+        "remoteSessionsUnsupported".into()
+    } else {
+        "remoteSessionsTransport".into()
+    }
+}
+
+/// Read or update the session catalog on the machine addressed by a saved SSH profile.
+#[tauri::command]
+pub async fn remote_sessions(
+    profile_id: String,
+    profile_revision: u64,
+    request: RemoteSessionsRequest,
+) -> Result<serde_json::Value, String> {
+    request.validate()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = load_profile(&profile_id).map_err(|_| "remoteSessionsTargetChanged")?;
+        if profile_revision != profile.revision {
+            return Err("remoteSessionsTargetChanged".into());
+        }
+        let bytes = serde_json::to_vec(&request).map_err(|_| "remoteSessionsInvalidRequest")?;
+        let spec = ssh_spec_for(
+            &profile.ssh_host,
+            &profile.launcher_path,
+            if matches!(request.operation, RemoteSessionOperation::Sync) {
+                "--sessions-sync"
+            } else {
+                "--sessions"
+            },
+            &STANDARD.encode(bytes),
+            ConnectionReuse::Shared,
+        );
+        ensure_control_master(&profile.ssh_host);
+        let output = run_bounded_command(
+            &spec,
+            WORKSPACE_TIMEOUT,
+            None,
+            REMOTE_SESSIONS_WIRE_MAX_BYTES,
+        )
+        .map_err(|_| "remoteSessionsTransport")?;
+        if output.timed_out {
+            return Err("remoteSessionsTransport".into());
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(remote_sessions_transport_error(
+                output.status.code(),
+                &stderr,
+                &profile.launcher_path,
+            ));
+        }
+        parse_remote_sessions_reply(&output.stdout, &request)
+    })
+    .await
+    .map_err(|_| "remoteSessionsTransport".to_owned())?
 }
 
 /// Copy a completed Weixin transcript on the bound SSH host.
@@ -2398,57 +3192,43 @@ pub async fn remote_task_ensure(
     remote_cwd: String,
     resume_path: Option<String>,
     profile_revision: Option<u64>,
+    expected_server_id: Option<String>,
+    expected_native_session_id: Option<String>,
 ) -> Result<RemoteTaskHandle, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_remote_task(
-            &profile_id,
+        let profile = load_profile(&profile_id)?;
+        validate_task_profile_revision(&profile, profile_revision)?;
+        ensure_task_with_questionnaire(
+            &profile,
             &remote_task_id,
             previous_task_id.as_deref(),
             &remote_cwd,
             resume_path.as_deref(),
-            profile_revision,
+            false,
+            RemoteSessionStartupPin {
+                server_id: expected_server_id.as_deref(),
+                native_session_id: expected_native_session_id.as_deref(),
+            },
         )
     })
     .await
     .map_err(|error| format!("remote task setup failed: {error}"))?
 }
 
-fn ensure_remote_task(
-    profile_id: &str,
-    remote_task_id: &str,
-    previous_task_id: Option<&str>,
-    remote_cwd: &str,
-    resume_path: Option<&str>,
-    profile_revision: Option<u64>,
-) -> Result<RemoteTaskHandle, String> {
-    let profile = load_profile(profile_id)?;
-    if profile_revision.is_some_and(|revision| revision != profile.revision) {
-        return Err("remote profile revision changed".to_owned());
-    }
-    ensure_task_on_profile(
-        &profile,
-        remote_task_id,
-        previous_task_id,
-        remote_cwd,
-        resume_path,
-    )
+#[derive(Default)]
+struct RemoteSessionStartupPin<'a> {
+    server_id: Option<&'a str>,
+    native_session_id: Option<&'a str>,
 }
 
-fn ensure_task_on_profile(
+fn validate_task_profile_revision(
     profile: &RemotePiProfile,
-    remote_task_id: &str,
-    previous_task_id: Option<&str>,
-    remote_cwd: &str,
-    resume_path: Option<&str>,
-) -> Result<RemoteTaskHandle, String> {
-    ensure_task_with_questionnaire(
-        profile,
-        remote_task_id,
-        previous_task_id,
-        remote_cwd,
-        resume_path,
-        false,
-    )
+    profile_revision: Option<u64>,
+) -> Result<(), String> {
+    if profile_revision.is_some_and(|revision| revision != profile.revision) {
+        return Err("remote profile revision changed".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_weixin_task_on_profile(
@@ -2457,7 +3237,15 @@ pub(crate) fn ensure_weixin_task_on_profile(
     remote_cwd: &str,
     resume_path: Option<&str>,
 ) -> Result<RemoteTaskHandle, String> {
-    ensure_task_with_questionnaire(profile, remote_task_id, None, remote_cwd, resume_path, true)
+    ensure_task_with_questionnaire(
+        profile,
+        remote_task_id,
+        None,
+        remote_cwd,
+        resume_path,
+        true,
+        RemoteSessionStartupPin::default(),
+    )
 }
 
 fn ensure_task_with_questionnaire(
@@ -2467,7 +3255,10 @@ fn ensure_task_with_questionnaire(
     remote_cwd: &str,
     resume_path: Option<&str>,
     weixin_questionnaire: bool,
+    pin: RemoteSessionStartupPin<'_>,
 ) -> Result<RemoteTaskHandle, String> {
+    validate_native_session_pin(pin.server_id, pin.native_session_id)?;
+    let expected_server_id = pin.server_id;
     if profile.lifecycle != LIFECYCLE_DETACHED {
         return Err("remote task setup requires a detached remote profile".into());
     }
@@ -2481,18 +3272,24 @@ fn ensure_task_with_questionnaire(
         }
     }
 
-    if let Some(task) = read_remote_task(profile, task_id)? {
-        return Ok(RemoteTaskHandle {
-            remote_task_id: task_id.to_owned(),
-            state: task.state,
-            pid: task.pid,
-            supervisor_pid: task.supervisor_pid,
-            started_at: task.started_at,
-            previous_task_id: previous_task_id.map(str::to_owned),
-            started: false,
-            base_sequence: task.base_sequence,
-            next_sequence: task.next_sequence,
-        });
+    let existing_handle = |task: RemoteTaskStatus| RemoteTaskHandle {
+        remote_task_id: task_id.to_owned(),
+        state: task.state,
+        pid: task.pid,
+        supervisor_pid: task.supervisor_pid,
+        started_at: task.started_at,
+        previous_task_id: previous_task_id.map(str::to_owned),
+        started: false,
+        base_sequence: task.base_sequence,
+        next_sequence: task.next_sequence,
+    };
+    if let Some(task) = read_remote_task_on_server(profile, task_id, expected_server_id)? {
+        if pin.native_session_id.is_none() || task.state == "exited" {
+            return Ok(existing_handle(task));
+        }
+        // A pinned retry must also confirm that the existing task still runs
+        // the requested native session. The launcher's start mode can check
+        // this idempotently against the same write-ahead task id.
     }
 
     let binding = ExecutionBinding::Ssh {
@@ -2503,12 +3300,14 @@ fn ensure_task_with_questionnaire(
         launcher_protocol_version: profile.launcher_protocol_version,
         remote_task_id: Some(task_id.to_owned()),
         remote_task_pending: true,
+        expected_server_id: expected_server_id.map(str::to_owned),
     };
     let spec = ssh_start_detached_spec_with_questionnaire(
         profile,
         &binding,
         resume_path,
         weixin_questionnaire,
+        pin.native_session_id,
     )?;
     let reply = one_line_reply(&spec, WORKSPACE_TIMEOUT, &profile.launcher_path)?;
     if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
@@ -2518,19 +3317,9 @@ fn ensure_task_with_questionnaire(
             .unwrap_or("taskStartFailed");
         // A concurrent retry may win after the status probe. Recover by reading the
         // exact same id; never mint or redirect to another process here.
-        if code == "taskAlreadyRunning" {
-            if let Some(task) = read_remote_task(profile, task_id)? {
-                return Ok(RemoteTaskHandle {
-                    remote_task_id: task_id.to_owned(),
-                    state: task.state,
-                    pid: task.pid,
-                    supervisor_pid: task.supervisor_pid,
-                    started_at: task.started_at,
-                    previous_task_id: previous_task_id.map(str::to_owned),
-                    started: false,
-                    base_sequence: task.base_sequence,
-                    next_sequence: task.next_sequence,
-                });
+        if code == "taskAlreadyRunning" && pin.native_session_id.is_none() {
+            if let Some(task) = read_remote_task_on_server(profile, task_id, expected_server_id)? {
+                return Ok(existing_handle(task));
             }
         }
         let detail = reply
@@ -2542,6 +3331,18 @@ fn ensure_task_with_questionnaire(
             if detail.is_empty() { "" } else { ": " }
         ));
     }
+    if pin.native_session_id.is_some()
+        && reply
+            .get("remoteTaskId")
+            .and_then(serde_json::Value::as_str)
+            != Some(task_id)
+    {
+        return Err("remoteTaskStartInvalidReply".into());
+    }
+    let started = reply
+        .get("alreadyExisted")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true);
     let number = |key: &str| reply.get(key).and_then(serde_json::Value::as_i64);
     Ok(RemoteTaskHandle {
         remote_task_id: task_id.to_owned(),
@@ -2554,9 +3355,9 @@ fn ensure_task_with_questionnaire(
         supervisor_pid: number("supervisorPid"),
         started_at: number("startedAt"),
         previous_task_id: previous_task_id.map(str::to_owned),
-        started: true,
-        base_sequence: Some(1),
-        next_sequence: Some(1),
+        started,
+        base_sequence: started.then_some(1),
+        next_sequence: started.then_some(1),
     })
 }
 
@@ -3252,14 +4053,16 @@ fn check_readiness(
         checks: Vec::new(),
     };
 
-    let encoded = match encode_launcher_payload(
-        remote_cwd,
-        pi_executable,
+    let encoded = match encode_launcher_payload(LauncherPayload {
         protocol_version,
-        None,
-        None,
-        false,
-    ) {
+        cwd: remote_cwd,
+        pi_executable,
+        resume_path: None,
+        remote_task_id: None,
+        weixin_questionnaire: false,
+        expected_server_id: None,
+        expected_native_session_id: None,
+    }) {
         Ok(value) => value,
         Err(error) => {
             report.checks.push(RemoteReadinessCheck::failed(
@@ -4023,6 +4826,223 @@ mod tests {
     use super::{ssh_attach_spec, ssh_management_spec, ssh_workspace_spec, LaunchSpec, STANDARD};
     use base64::Engine as _;
 
+    #[test]
+    fn remote_sessions_request_is_scoped_and_versioned() {
+        let parse = |value| {
+            serde_json::from_value::<super::RemoteSessionsRequest>(value)
+                .ok()
+                .filter(|request| request.validate().is_ok())
+        };
+        let request = parse(serde_json::json!({
+            "operation": "rename",
+            "cwd": "/srv/work space",
+            "sessionId": "session_0123456789",
+            "name": "远程会话",
+            "expectedMetadataVersion": "a".repeat(64),
+            "expectedServerId": "remote-id"
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap()["protocolVersion"], 1);
+        for invalid in [
+            serde_json::json!({"operation": "projects", "cwd": "/outside"}),
+            serde_json::json!({"operation": "list", "cwd": "relative"}),
+            serde_json::json!({"operation": "activate", "cwd": "/project", "sessionId": "../other"}),
+            serde_json::json!({"operation": "restore", "cwd": "/project"}),
+            serde_json::json!({"operation": "read", "cwd": "/project", "sessionId": "a"}),
+            serde_json::json!({"operation": "list", "cwd": "/project", "expectedServerId": "../other"}),
+            serde_json::json!({"operation": "rename", "cwd": "/project", "sessionId": "a", "name": " "}),
+            serde_json::json!({"operation": "list", "cwd": "/project", "resumePath": "/path"}),
+            serde_json::json!({"protocolVersion": 2, "operation": "projects"}),
+        ] {
+            assert!(parse(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn remote_sessions_sync_rejects_invalid_requests_and_inconsistent_deltas() {
+        let version = "a".repeat(64);
+        let known = serde_json::json!({"id": "session-a", "version": version});
+        let mut request = serde_json::json!({
+            "operation": "sync", "cwd": "/project", "expectedServerId": "remote-id",
+            "known": [known],
+        });
+        let parse = |value: &serde_json::Value| {
+            serde_json::from_value::<super::RemoteSessionsRequest>(value.clone())
+                .unwrap()
+                .validate()
+        };
+        assert!(parse(&request).is_ok());
+        for invalid in [
+            serde_json::json!([known, known]),
+            serde_json::json!([{"id": "session-a", "version": "A".repeat(64)}]),
+            serde_json::json!([]),
+        ] {
+            request["known"] = invalid;
+            assert_eq!(
+                parse(&request).is_ok(),
+                request["known"].as_array().unwrap().is_empty()
+            );
+        }
+        request["known"] = serde_json::json!([known]);
+        let request = serde_json::from_value(request).unwrap();
+        let row = serde_json::json!({
+            "id": "session-b", "name": "title", "preview": "", "createdAt": 1, "updatedAt": 2,
+            "version": "b".repeat(64), "metadataVersion": "c".repeat(64),
+        });
+        let reply = serde_json::json!({
+            "ok": true, "serverId": "remote-id", "cwd": "/project",
+            "changes": [row], "removedIds": ["session-a"],
+        });
+        let parse = |value: &serde_json::Value| {
+            super::parse_remote_sessions_reply(value.to_string().as_bytes(), &request)
+        };
+        assert_eq!(parse(&reply).unwrap(), reply);
+        let mut invalid = reply.clone();
+        for removed in [
+            serde_json::json!(["unknown"]),
+            serde_json::json!(["session-a", "session-a"]),
+        ] {
+            invalid["removedIds"] = removed;
+            assert_eq!(parse(&invalid).unwrap_err(), "remoteSessionsInvalidReply");
+        }
+        invalid = reply.clone();
+        invalid["changes"][0]["id"] = "session-a".into();
+        assert_eq!(parse(&invalid).unwrap_err(), "remoteSessionsInvalidReply");
+        invalid["removedIds"] = serde_json::json!([]);
+        invalid["changes"][0]["version"] = version.into();
+        assert_eq!(parse(&invalid).unwrap_err(), "remoteSessionsInvalidReply");
+        invalid = reply.clone();
+        invalid["changes"][0]["metadataVersion"] = serde_json::Value::Null;
+        assert_eq!(parse(&invalid).unwrap_err(), "remoteSessionsInvalidReply");
+        invalid = reply.clone();
+        invalid["changes"] = serde_json::json!([row, row]);
+        assert_eq!(parse(&invalid).unwrap_err(), "remoteSessionsInvalidReply");
+        assert_eq!(
+            parse(&serde_json::json!({"ok": false, "errorCode": "sessionMetadataConflict"}))
+                .unwrap_err(),
+            "sessionMetadataConflict"
+        );
+    }
+
+    #[test]
+    fn remote_sessions_mutations_require_fresh_metadata_versions() {
+        for operation in ["rename", "trash", "restore"] {
+            let mut request = serde_json::json!({
+                "operation": operation, "cwd": "/project", "sessionId": "session-a",
+                "expectedServerId": "remote-id",
+            });
+            if operation == "rename" {
+                request["name"] = "new title".into();
+            }
+            let parse_request = |value: &serde_json::Value| {
+                serde_json::from_value::<super::RemoteSessionsRequest>(value.clone()).unwrap()
+            };
+            assert!(parse_request(&request).validate().is_err());
+            request["expectedMetadataVersion"] = "a".repeat(64).into();
+            let request = parse_request(&request);
+            assert!(request.validate().is_ok());
+            let mut reply = serde_json::json!({
+                "ok": true, "serverId": "remote-id", "cwd": "/project",
+                "session": {
+                    "id": "session-a", "name": "new title", "preview": "",
+                    "createdAt": 1, "updatedAt": 2, "version": "b".repeat(64),
+                    "metadataVersion": "a".repeat(64),
+                }
+            });
+            let parse = |value: &serde_json::Value| {
+                super::parse_remote_sessions_reply(value.to_string().as_bytes(), &request)
+            };
+            assert_eq!(parse(&reply).unwrap_err(), "remoteSessionsInvalidReply");
+            reply["session"]["metadataVersion"] = "c".repeat(64).into();
+            assert_eq!(parse(&reply).unwrap(), reply);
+        }
+    }
+
+    #[test]
+    fn remote_sessions_sync_legacy_launcher_is_unsupported() {
+        assert_eq!(
+            super::remote_sessions_transport_error(
+                Some(64),
+                "invalid launcher mode\n",
+                "/launcher"
+            ),
+            "remoteSessionsUnsupported"
+        );
+        assert_eq!(
+            super::remote_sessions_transport_error(
+                Some(64),
+                "missing launcher payload",
+                "/launcher"
+            ),
+            "remoteSessionsTransport"
+        );
+    }
+
+    #[test]
+    fn remote_sessions_project_reply_accepts_only_bounded_positive_busy_task_counts() {
+        let request = serde_json::from_value(serde_json::json!({"operation": "projects"})).unwrap();
+        let mut reply = serde_json::json!({
+            "ok": true,
+            "serverId": "remote-id",
+            "projects": [{"cwd": "/workspace", "updatedAt": 20}]
+        });
+        let parse = |reply: &serde_json::Value| {
+            super::parse_remote_sessions_reply(reply.to_string().as_bytes(), &request)
+        };
+        assert_eq!(parse(&reply).unwrap(), reply);
+        for count in [1, 1024] {
+            reply["projects"][0]["busyTaskCount"] = count.into();
+            assert_eq!(parse(&reply).unwrap(), reply);
+        }
+        for count in [0, 1025, -1] {
+            reply["projects"][0]["busyTaskCount"] = count.into();
+            assert_eq!(parse(&reply).unwrap_err(), "remoteSessionsInvalidReply");
+        }
+    }
+
+    #[test]
+    fn remote_sessions_reply_checks_session_identity_and_resume_path() {
+        let request: super::RemoteSessionsRequest = serde_json::from_value(serde_json::json!({
+            "operation": "activate", "cwd": "/workspace", "sessionId": "native-1",
+            "expectedServerId": "remote-id"
+        }))
+        .unwrap();
+        let mut reply = serde_json::json!({
+            "ok": true,
+            "serverId": "remote-id",
+            "cwd": "/workspace",
+            "resumePath": "/home/pi/native-1.jsonl",
+            "session": {
+                "id": "native-1", "name": "test", "preview": "",
+                "createdAt": 10, "updatedAt": 20, "taskId": "t-123456", "busy": true
+            }
+        });
+        let parse = |reply: &serde_json::Value| {
+            super::parse_remote_sessions_reply(
+                format!("SSH login banner\n{reply}\n").as_bytes(),
+                &request,
+            )
+        };
+        assert_eq!(parse(&reply).unwrap(), reply);
+
+        reply["serverId"] = "other-id".into();
+        assert_eq!(parse(&reply).unwrap_err(), "remoteSessionsTargetChanged");
+        reply["serverId"] = "remote-id".into();
+        reply["session"]["id"] = "native-2".into();
+        assert_eq!(parse(&reply).unwrap_err(), "remoteSessionsInvalidReply");
+        reply["session"]["id"] = "native-1".into();
+        reply["resumePath"] = "relative.jsonl".into();
+        assert_eq!(parse(&reply).unwrap_err(), "remoteSessionsInvalidReply");
+        reply.as_object_mut().unwrap().remove("resumePath");
+        assert_eq!(parse(&reply).unwrap(), reply);
+        reply["session"]["taskId"] = serde_json::Value::Null;
+        assert_eq!(parse(&reply).unwrap_err(), "remoteSessionsInvalidReply");
+        assert_eq!(
+            parse(&serde_json::json!({"ok": false, "errorCode": "sessionConflict"})).unwrap_err(),
+            "sessionConflict"
+        );
+    }
+
     fn profile() -> RemotePiProfile {
         RemotePiProfile {
             id: "p1".into(),
@@ -4148,6 +5168,7 @@ mod tests {
             launcher_protocol_version: profile.launcher_protocol_version,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         }
     }
 
@@ -4240,6 +5261,7 @@ exit 1
             launcher_protocol_version: profile.launcher_protocol_version,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         };
         assert!(validate_binding(&profile, &stale).is_err());
 
@@ -4251,6 +5273,7 @@ exit 1
             launcher_protocol_version: profile.launcher_protocol_version,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         };
         assert!(validate_binding(&profile, &moved).is_ok());
 
@@ -4262,6 +5285,7 @@ exit 1
             launcher_protocol_version: profile.launcher_protocol_version,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         };
         assert!(validate_binding(&profile, &relative).is_err());
     }
@@ -4395,6 +5419,7 @@ exit 1
             launcher_protocol_version: 1,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         };
         let spec = ssh_launch_spec(&profile, &binding, Some("/remote/session path")).unwrap();
         let args = spec
@@ -4422,6 +5447,7 @@ exit 1
             launcher_protocol_version: 1,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         };
 
         let args = argv(&ssh_terminal_spec(&profile, &binding).unwrap());
@@ -4551,7 +5577,276 @@ exit 1
             launcher_protocol_version: profile.launcher_protocol_version,
             remote_task_id: task_id.map(str::to_owned),
             remote_task_pending: false,
+            expected_server_id: None,
         }
+    }
+
+    #[test]
+    fn remote_sessions_guard_process_and_task_operations_with_server_identity() {
+        fn on_server(mut binding: ExecutionBinding) -> ExecutionBinding {
+            if let ExecutionBinding::Ssh {
+                expected_server_id, ..
+            } = &mut binding
+            {
+                *expected_server_id = Some("account-id".into());
+            }
+            binding
+        }
+
+        let attached = profile();
+        let launch = ssh_launch_spec(&attached, &on_server(binding(&attached)), None).unwrap();
+        let detached = detached_profile();
+        let detached_binding = on_server(detached_binding(&detached, Some("t-123456")));
+        let start =
+            ssh_start_detached_spec(&detached, &detached_binding, Some("/native.jsonl")).unwrap();
+        let attach = ssh_attach_spec(&detached, &detached_binding, Some(42), true).unwrap();
+        for (spec, mode) in [
+            (launch, "'--run-session'"),
+            (start, "'--start-detached-session'"),
+            (attach, "'--attach-session'"),
+        ] {
+            let args = argv(&spec);
+            assert_eq!(args[args.len() - 2], mode);
+            let bytes = STANDARD
+                .decode(args.last().unwrap().trim_matches('\''))
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["expectedServerId"], "account-id");
+        }
+        for mode in [
+            RemoteTaskMode::Status,
+            RemoteTaskMode::Stop,
+            RemoteTaskMode::Send,
+        ] {
+            let spec = super::ssh_task_spec_on_server(
+                &detached,
+                mode,
+                Some("t-123456"),
+                Some("account-id"),
+            )
+            .unwrap();
+            let args = argv(&spec);
+            assert_eq!(&args[args.len() - 2..], &["'t-123456'", "'account-id'"]);
+        }
+        assert!(super::ssh_task_spec_on_server(
+            &detached,
+            RemoteTaskMode::Send,
+            Some("t-123456"),
+            Some("../other"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn remote_sessions_native_pin_uses_required_launcher_modes() {
+        let server_id = "b473b1a6-3789-481b-989e-921b30a2698a";
+        let session_id = "native_session-2";
+        let pin = |mut binding: ExecutionBinding| {
+            if let ExecutionBinding::Ssh {
+                expected_server_id, ..
+            } = &mut binding
+            {
+                *expected_server_id = Some(server_id.into());
+            }
+            binding
+        };
+        let attached = profile();
+        let attached_binding = pin(binding(&attached));
+        let detached = detached_profile();
+        let guarded_task = pin(detached_binding(&detached, Some("t-123456")));
+        let path = Some("/remote/transcripts/native_session-2.jsonl");
+
+        let run = super::ssh_launch_spec_for_native_session(
+            &attached,
+            &attached_binding,
+            path,
+            Some(session_id),
+        )
+        .unwrap();
+        let start = super::ssh_start_detached_spec_with_questionnaire(
+            &detached,
+            &guarded_task,
+            path,
+            false,
+            Some(session_id),
+        )
+        .unwrap();
+        let attach = super::ssh_attach_spec_for_native_session(
+            &detached,
+            &guarded_task,
+            Some(42),
+            true,
+            Some(session_id),
+        )
+        .unwrap();
+        for (spec, mode) in [
+            (run, "'--run-native-session'"),
+            (start, "'--start-detached-native-session'"),
+            (attach, "'--attach-native-session'"),
+        ] {
+            let args = argv(&spec);
+            assert_eq!(args[args.len() - 2], mode);
+            let bytes = STANDARD
+                .decode(args.last().unwrap().trim_matches('\''))
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["expectedServerId"], server_id);
+            assert_eq!(payload["expectedNativeSessionId"], session_id);
+            if mode == "'--attach-native-session'" {
+                assert!(payload.get("resumePath").is_none());
+                assert_eq!(payload["remoteTaskId"], "t-123456");
+                assert_eq!(payload["after"], 42);
+            }
+        }
+
+        assert!(super::ssh_launch_spec_for_native_session(
+            &attached,
+            &binding(&attached),
+            path,
+            Some(session_id),
+        )
+        .is_err());
+        assert!(super::ssh_launch_spec_for_native_session(
+            &attached,
+            &attached_binding,
+            None,
+            Some(session_id),
+        )
+        .is_err());
+        assert!(super::ssh_start_detached_spec_with_questionnaire(
+            &detached,
+            &guarded_task,
+            None,
+            false,
+            Some(session_id),
+        )
+        .is_err());
+        assert!(super::ssh_attach_spec_for_native_session(
+            &detached,
+            &guarded_task,
+            None,
+            true,
+            Some("../other"),
+        )
+        .is_err());
+        assert!(super::validate_native_session_pin(None, Some(session_id)).is_err());
+        assert!(
+            super::validate_native_session_pin(Some(server_id), Some(&"a".repeat(129))).is_err()
+        );
+
+        let legacy = ssh_attach_spec(&detached, &guarded_task, None, true).unwrap();
+        let args = argv(&legacy);
+        assert_eq!(args[args.len() - 2], "'--attach-session'");
+        let json = STANDARD
+            .decode(args.last().unwrap().trim_matches('\''))
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(payload.get("expectedNativeSessionId").is_none());
+    }
+
+    #[test]
+    fn remote_task_control_wires_only_valid_controller_arguments() {
+        use super::{RemoteTaskControlOperation, RemoteTaskControlRequest};
+        let profile = detached_profile();
+        let server = "e1de9e1a-4055-4dc4-b48b-13f8d28a1e0f";
+        let controller = "3de35724-972e-47ac-8c95-caa6f6f0f834";
+        let task_id = "t-123456";
+        let request = RemoteTaskControlRequest {
+            protocol_version: super::LAUNCHER_PROTOCOL_VERSION,
+            expected_server_id: server,
+            remote_task_id: task_id,
+            controller_id: controller,
+            operation: RemoteTaskControlOperation::Renew,
+        };
+        let spec = super::task_control_spec(&profile, &request).unwrap();
+        let args = argv(&spec);
+        assert_eq!(args[args.len() - 2], "'--control'");
+        let bytes = STANDARD
+            .decode(args.last().unwrap().trim_matches('\''))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({
+                "protocolVersion": 1,
+                "expectedServerId": server,
+                "remoteTaskId": task_id,
+                "controllerId": controller,
+                "operation": "renew"
+            })
+        );
+        for mode in [RemoteTaskMode::Send, RemoteTaskMode::Stop] {
+            let spec = super::ssh_task_spec_with_controller(
+                &profile,
+                mode,
+                Some(task_id),
+                Some(server),
+                Some(controller),
+            )
+            .unwrap();
+            let args = argv(&spec);
+            assert_eq!(
+                &args[args.len() - 3..],
+                &[
+                    format!("'{task_id}'"),
+                    format!("'{server}'"),
+                    format!("'{controller}'"),
+                ]
+            );
+            assert!(super::ssh_task_spec_with_controller(
+                &profile,
+                mode,
+                Some(task_id),
+                None,
+                Some(controller),
+            )
+            .is_err());
+        }
+        assert!(super::ssh_task_spec_with_controller(
+            &profile,
+            RemoteTaskMode::Send,
+            Some(task_id),
+            Some(server),
+            Some("not-a-uuid"),
+        )
+        .is_err());
+        assert!(super::ssh_task_spec_with_controller(
+            &profile,
+            RemoteTaskMode::Status,
+            Some(task_id),
+            Some(server),
+            Some(controller),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn remote_task_control_replies_bound_lease_duration_and_do_not_echo_controller_ids() {
+        let parse = super::parse_task_control_reply;
+        let vacant = parse(
+            br#"{"ok":true,"owned":false,"occupied":false,"expiresAt":null,"remainingMs":0}"#,
+        )
+        .unwrap();
+        assert!(!vacant.owned);
+        let owner = parse(
+            br#"{"ok":true,"owned":true,"occupied":true,"expiresAt":260000,"remainingMs":45000}"#,
+        )
+        .unwrap();
+        assert!(owner.owned);
+        assert_eq!(owner.remaining_ms, 45000);
+        for reply in [
+            br#"{"ok":true,"owned":true,"occupied":false,"expiresAt":null,"remainingMs":0}"#.as_slice(),
+            br#"{"ok":true,"owned":false,"occupied":true,"expiresAt":null,"remainingMs":10}"#,
+            br#"{"ok":true,"owned":true,"occupied":true,"expiresAt":260000,"remainingMs":45001}"#,
+            br#"{"ok":true,"owned":true,"occupied":true,"expiresAt":260000,"remainingMs":45000,"controllerId":"secret"}"#,
+        ] {
+            assert!(parse(reply).is_err());
+        }
+        assert_eq!(
+            parse(br#"{"ok":false,"errorCode":"serverIdentityChanged"}"#)
+                .err()
+                .as_deref(),
+            Some("serverIdentityChanged")
+        );
     }
 
     /// The same pattern the launcher enforces. Both ends check it: the desktop so a
@@ -4573,12 +5868,8 @@ exit 1
         }
     }
 
-    /// The task id is present exactly when the profile is detached. A detached
-    /// binding with no id has nothing to attach to, and an attached binding with one
-    /// names a task no attached run can reach — both are programming errors, not
-    /// states to tolerate.
     #[test]
-    fn a_task_id_belongs_to_a_detached_binding_and_only_to_one() {
+    fn legacy_attached_bindings_cannot_carry_a_task_id() {
         let detached = detached_profile();
         assert!(
             validate_binding(&detached, &detached_binding(&detached, Some("task-0001"))).is_ok()
@@ -4593,9 +5884,63 @@ exit 1
         );
     }
 
-    /// Fail closed rather than silently doing the attached thing: `--run` holds the
-    /// channel open for pi's stdio, which is the one shape a detached task must not
-    /// have.
+    #[test]
+    fn attached_profile_can_reattach_guarded_existing_task_without_minting_one() {
+        let profile = profile();
+        let task_id = "task-0001";
+        let server_id = "e1de9e1a-4055-4dc4-b48b-13f8d28a1e0f";
+        let controller = "3de35724-972e-47ac-8c95-caa6f6f0f834";
+        let make_binding = |guard: &str, pending| {
+            let mut binding = detached_binding(&profile, Some(task_id));
+            if let ExecutionBinding::Ssh {
+                expected_server_id,
+                remote_task_pending,
+                ..
+            } = &mut binding
+            {
+                *expected_server_id = Some(guard.into());
+                *remote_task_pending = pending;
+            }
+            binding
+        };
+
+        let binding = make_binding(server_id, false);
+        let attach = ssh_attach_spec(&profile, &binding, None, true).unwrap();
+        let args = argv(&attach);
+        assert_eq!(args[args.len() - 2], "'--attach-session'");
+        assert!(ssh_launch_spec(&profile, &binding, None).is_err());
+        assert!(ssh_start_detached_spec(&profile, &binding, None).is_err());
+        assert!(ssh_attach_spec(&profile, &make_binding(server_id, true), None, true).is_err());
+        assert!(ssh_attach_spec(&profile, &make_binding("other", false), None, true).is_err());
+        assert!(
+            super::validate_task_profile_revision(&profile, Some(profile.revision + 1)).is_err()
+        );
+
+        assert!(super::task_control_spec(
+            &profile,
+            &super::RemoteTaskControlRequest {
+                protocol_version: super::LAUNCHER_PROTOCOL_VERSION,
+                expected_server_id: server_id,
+                remote_task_id: task_id,
+                controller_id: controller,
+                operation: super::RemoteTaskControlOperation::Inspect,
+            }
+        )
+        .is_ok());
+
+        let send = |identity, controller, line| {
+            super::validate_task_send_transport(&profile, identity, controller, line)
+        };
+        assert!(send(Some(server_id), None, r#"{"type":"get_state"}"#).is_ok());
+        assert!(send(Some(server_id), Some(controller), r#"{"type":"prompt"}"#).is_ok());
+        assert_eq!(
+            send(Some(server_id), None, r#"{"type":"prompt"}"#).unwrap_err(),
+            "taskControlRequired"
+        );
+        assert!(send(None, None, r#"{"type":"get_state"}"#).is_err());
+    }
+
+    /// `--run` holds a channel open for Pi's stdio. A supervised task uses attach.
     #[test]
     fn the_two_lifecycles_cannot_borrow_each_other_s_launch_path() {
         let detached = detached_profile();
@@ -4700,6 +6045,7 @@ exit 1
                 launcher_protocol_version: 1,
                 remote_task_id: None,
                 remote_task_pending: false,
+                expected_server_id: None,
             }
         );
 
@@ -4736,6 +6082,7 @@ exit 1
             launcher_protocol_version: 1,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         })
         .unwrap();
         assert!(serialized.contains("\"profileId\":\"p1\""), "{serialized}");
@@ -4752,6 +6099,7 @@ exit 1
                 launcher_protocol_version: 1,
                 remote_task_id: None,
                 remote_task_pending: false,
+                expected_server_id: None,
             }
         );
     }
@@ -5260,6 +6608,7 @@ exit 1
             launcher_protocol_version: 1,
             remote_task_id: None,
             remote_task_pending: false,
+            expected_server_id: None,
         };
         let specs = [
             ssh_launch_spec(&profile, &binding, None).unwrap(),

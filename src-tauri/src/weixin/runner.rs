@@ -256,6 +256,7 @@ fn ssh_target(profile: &RemotePiProfile, cwd: &str) -> Option<Target> {
         launcher_protocol_version: profile.launcher_protocol_version,
         remote_task_id: None,
         remote_task_pending: false,
+        expected_server_id: None,
     };
     remote_profiles::validate_binding(&attached(profile.clone()), &binding).ok()?;
     let name = cwd

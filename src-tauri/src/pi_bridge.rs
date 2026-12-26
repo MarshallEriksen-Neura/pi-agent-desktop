@@ -266,7 +266,9 @@ impl PiActivity {
 enum PiSendReservation {
     Detached {
         profile_id: String,
+        profile_revision: u64,
         remote_task_id: String,
+        expected_server_id: Option<String>,
         activity: Arc<PiActivity>,
         turn: Option<TurnReservation>,
     },
@@ -410,11 +412,22 @@ pub fn pi_start(
     resume_path: Option<String>,
     execution_binding: Option<ExecutionBinding>,
     attach_after: Option<u64>,
+    expected_native_session_id: Option<String>,
 ) -> Result<PiStartResult, String> {
     let task = task_key(task_id);
     let binding = execution_binding.unwrap_or(ExecutionBinding::Local {
         target_id: "local".into(),
     });
+    let expected_server_id = match &binding {
+        ExecutionBinding::Ssh {
+            expected_server_id, ..
+        } => expected_server_id.as_deref(),
+        ExecutionBinding::Local { .. } => None,
+    };
+    remote_profiles::validate_native_session_pin(
+        expected_server_id,
+        expected_native_session_id.as_deref(),
+    )?;
     let requested_target_id = match &binding {
         ExecutionBinding::Local { target_id } => {
             if target_id != "local" {
@@ -455,6 +468,11 @@ pub fn pi_start(
                 return Err(format!(
                     "task `{task}` is already running in a different workspace"
                 ));
+            }
+            if expected_native_session_id.is_some() {
+                // A reused local channel cannot revalidate the current native
+                // session on the server.
+                return Err("remoteNativeSessionAlreadyConnected".into());
             }
             return Ok(PiStartResult {
                 generation: snapshot.generation,
@@ -511,10 +529,28 @@ pub fn pi_start(
             // lines, exit means the channel ended. What differs is that the lines are
             // attach frames rather than raw pi JSONL, which the desktop unwraps, and
             // that the channel ending no longer means pi died.
-            let spec = if profile.lifecycle == "detached" {
-                remote_profiles::ssh_attach_spec(&profile, &binding, attach_after, true)?
+            let existing_task = matches!(
+                &binding,
+                ExecutionBinding::Ssh {
+                    remote_task_id: Some(_),
+                    ..
+                }
+            );
+            let spec = if profile.lifecycle == "detached" || existing_task {
+                remote_profiles::ssh_attach_spec_for_native_session(
+                    &profile,
+                    &binding,
+                    attach_after,
+                    true,
+                    expected_native_session_id.as_deref(),
+                )?
             } else {
-                remote_profiles::ssh_launch_spec(&profile, &binding, resume_path.as_deref())?
+                remote_profiles::ssh_launch_spec_for_native_session(
+                    &profile,
+                    &binding,
+                    resume_path.as_deref(),
+                    expected_native_session_id.as_deref(),
+                )?
             };
             (spec, requested_target_id.clone(), "ssh".to_owned())
         }
@@ -619,11 +655,15 @@ fn reserve_pi_send(
     match &managed.execution_binding {
         ExecutionBinding::Ssh {
             profile_id,
+            profile_revision,
             remote_task_id: Some(remote_task_id),
+            expected_server_id,
             ..
         } => Ok(PiSendReservation::Detached {
             profile_id: profile_id.clone(),
+            profile_revision: *profile_revision,
             remote_task_id: remote_task_id.clone(),
+            expected_server_id: expected_server_id.clone(),
             activity: managed.activity.clone(),
             turn,
         }),
@@ -651,6 +691,16 @@ fn settle_detached_send(
                 }
             }
             Ok(())
+        }
+        Err(error)
+            if error == "taskControlRequired" || error == "remoteTaskControlInvalidRequest" =>
+        {
+            // The launcher rejected this attempt before forwarding it to Pi.
+            // A retry can still refer to an earlier delivery-ambiguous attempt.
+            if let Some(turn) = turn.filter(|turn| !turn.reused) {
+                activity.restore_if_current(turn);
+            }
+            Err(error)
         }
         Err(error) => {
             // A failed SSH round trip is delivery-ambiguous: the FIFO write may have landed
@@ -695,6 +745,7 @@ pub async fn pi_send(
     expected_generation: u64,
     expected_target_id: String,
     idempotency_key: Option<String>,
+    controller_id: Option<String>,
 ) -> Result<(), String> {
     let task = task_key(task_id);
     let turn_request_id = command_turn_request_id(&line);
@@ -710,26 +761,39 @@ pub async fn pi_send(
         expected_generation,
         &expected_target_id,
     )?;
-    let (profile_id, remote_task_id, activity, turn) = match reservation {
-        PiSendReservation::Attached {
-            process,
-            activity,
-            turn,
-        } => {
-            send_attached(&process, &activity, turn, &line)?;
-            return Ok(());
-        }
-        PiSendReservation::Detached {
-            profile_id,
-            remote_task_id,
-            activity,
-            turn,
-        } => (profile_id, remote_task_id, activity, turn),
-    };
+    let (profile_id, profile_revision, remote_task_id, expected_server_id, activity, turn) =
+        match reservation {
+            PiSendReservation::Attached {
+                process,
+                activity,
+                turn,
+            } => {
+                send_attached(&process, &activity, turn, &line)?;
+                return Ok(());
+            }
+            PiSendReservation::Detached {
+                profile_id,
+                profile_revision,
+                remote_task_id,
+                expected_server_id,
+                activity,
+                turn,
+            } => (
+                profile_id,
+                profile_revision,
+                remote_task_id,
+                expected_server_id,
+                activity,
+                turn,
+            ),
+        };
     let send_result = tauri::async_runtime::spawn_blocking(move || {
         remote_profiles::send_to_remote_task(
             &profile_id,
+            profile_revision,
             &remote_task_id,
+            expected_server_id.as_deref(),
+            controller_id.as_deref(),
             &line,
             idempotency_key.as_deref(),
         )
@@ -1404,6 +1468,26 @@ mod tests {
             !activity.is_busy(),
             "a stale duplicate response must not resurrect busy after settlement"
         );
+    }
+
+    #[test]
+    fn remote_task_control_refusal_releases_only_the_new_turn_reservation() {
+        let activity = PiActivity::default();
+        let denied = activity.reserve_turn(Some("req-1"), Some("key-1")).unwrap();
+        let error =
+            settle_detached_send(&activity, Some(denied), Err("taskControlRequired".into()))
+                .unwrap_err();
+        assert_eq!(error, "taskControlRequired");
+        assert!(!activity.is_busy());
+
+        let first = activity.reserve_turn(Some("req-2"), Some("key-2")).unwrap();
+        assert!(settle_detached_send(&activity, Some(first), Err("timeout".into())).is_err());
+        let retry = activity.reserve_turn(Some("req-2"), Some("key-2")).unwrap();
+        assert!(
+            settle_detached_send(&activity, Some(retry), Err("taskControlRequired".into()))
+                .is_err()
+        );
+        assert!(activity.is_busy());
     }
 
     #[test]

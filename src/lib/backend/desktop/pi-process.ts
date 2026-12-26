@@ -8,7 +8,8 @@ import { DEFAULT_TASK_ID } from "../ports/pi-process";
 import type { ExecutionBinding } from "../ports/execution-target";
 import { desktopInvoke } from "./invoke";
 import type { PiCommand } from "../../pi/protocol";
-import { createAttachCursor } from "../../pi/remote-attach";
+import { createAttachCursor, parseAttachFrame } from "../../pi/remote-attach";
+import { controllerForCommand, watchRemoteTaskControl, type TaskControl } from "../../pi/remote-task-control";
 
 type Unlisten = () => void;
 type EventHandler = (event: { payload: unknown }) => void;
@@ -16,6 +17,7 @@ type EventHandler = (event: { payload: unknown }) => void;
 export interface DesktopPiProcessDependencies {
   listen(event: string, handler: EventHandler): Promise<Unlisten>;
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
+  requestControl?: Parameters<typeof watchRemoteTaskControl>[2];
 }
 
 const DEFAULT_DEPENDENCIES: DesktopPiProcessDependencies = {
@@ -101,6 +103,16 @@ export class DesktopPiProcessPort implements PiProcessPort {
   private readonly transcriptResetHandlers = new Set<() => void>();
   private readonly detachedSendKeys = new Map<string, string>();
   private detachedTaskIdentity: string | null = null;
+  private journalTaskId: string | null = null;
+  private control: TaskControl | undefined;
+  private rpcPrefix: string | undefined;
+  private controllerId: string | undefined;
+  private pendingAttach: {
+    taskId: string;
+    binding: ExecutionBinding;
+    accept(): void;
+    reject(error: Error): void;
+  } | undefined;
   /**
    * Non-null exactly when the child is `--attach`, i.e. a detached remote target.
    *
@@ -138,13 +150,18 @@ export class DesktopPiProcessPort implements PiProcessPort {
     const remoteTaskId = binding.kind === "ssh" ? binding.remoteTaskId ?? null : null;
     const detached = remoteTaskId !== null;
     const nextTargetId = targetIdForBinding(binding);
-    const nextDetachedTaskIdentity = detached ? `${nextTargetId}\0${remoteTaskId}` : null;
-    if (this.detachedTaskIdentity !== nextDetachedTaskIdentity) this.detachedSendKeys.clear();
+    const serverId = binding.kind === "ssh" ? binding.expectedServerId : undefined;
+    const nextDetachedTaskIdentity = detached ? JSON.stringify([nextTargetId, serverId, remoteTaskId]) : null;
+    if (this.detachedTaskIdentity !== nextDetachedTaskIdentity) {
+      this.detachedSendKeys.clear();
+      this.controllerId = undefined;
+    }
     this.detachedTaskIdentity = nextDetachedTaskIdentity;
     this.targetId = nextTargetId;
     this.generation = null;
     this.starting = true;
     this.pendingEvents = [];
+    let startedGeneration: number | undefined;
     try {
       await this.ensureListeners();
       if (startStopEpoch !== this.stopEpoch) {
@@ -154,11 +171,13 @@ export class DesktopPiProcessPort implements PiProcessPort {
       // before the first line can arrive. Seeded with the caller's cursor: it counts
       // forward from what has already been applied, not from zero.
       this.cursor = detached ? createAttachCursor(options.attachAfter ?? 0) : null;
+      this.journalTaskId = remoteTaskId;
       const started = await this.dependencies.invoke<PiStartResult>("pi_start", {
         taskId: this.taskId,
         cwd: options.cwd ?? null,
         binary: null,
         resumePath: options.resumePath ?? null,
+        ...(options.expectedNativeSessionId ? { expectedNativeSessionId: options.expectedNativeSessionId } : {}),
         executionBinding: binding,
         attachAfter: options.attachAfter ?? null,
       });
@@ -178,11 +197,29 @@ export class DesktopPiProcessPort implements PiProcessPort {
         throw new Error("Pi start was cancelled");
       }
       this.generation = started.generation;
+      startedGeneration = started.generation;
+      const guarded = binding.kind === "ssh" && !!binding.expectedServerId && !!remoteTaskId;
+      let attachReady: Promise<void> | undefined;
+      if (guarded && remoteTaskId) {
+        attachReady = this.expectAttach(remoteTaskId, binding);
+      } else {
+        this.rpcPrefix = undefined;
+      }
       this.starting = false;
       const pending = this.pendingEvents;
       this.pendingEvents = [];
       pending.forEach((event) => this.dispatchEvent(event));
+      if (attachReady) {
+        await attachReady;
+        if (this.generation === null) throw new Error("remoteTaskChannelClosed");
+      }
     } catch (error) {
+      const generation = startedGeneration;
+      this.generation = null;
+      this.releaseControl();
+      if (generation !== undefined && startStopEpoch === this.stopEpoch) {
+        await stopExpectedProcess(this.dependencies.invoke, this.taskId, generation, this.targetId).catch(() => undefined);
+      }
       this.starting = false;
       this.pendingEvents = [];
       this.cleanupListeners();
@@ -191,13 +228,18 @@ export class DesktopPiProcessPort implements PiProcessPort {
   }
 
   async send(command: PiCommand): Promise<void> {
-    if (this.generation === null) throw new Error("Pi is not running");
-    const line = JSON.stringify(command);
-    const requestId =
-      (command.type === "prompt" || command.type === "follow_up") &&
-      typeof (command as { id?: unknown }).id === "string"
-        ? (command as { id: string }).id
-        : null;
+    if (this.generation === null || this.pendingAttach) throw new Error("Pi is not running");
+    const control = this.control;
+    const controllerId = controllerForCommand(control, command.type);
+    const id = (command as { id?: string }).id;
+    // Several desktops receive responses from the same journal. An RPC id
+    // must be unique across attachments, including callers that supply an id.
+    // Extension response ids address a pending question on Pi and stay intact.
+    const wireCommand = this.rpcPrefix && id && command.type !== "extension_ui_response"
+      ? { ...command, id: this.rpcPrefix + id }
+      : command;
+    const line = JSON.stringify(wireCommand);
+    const requestId = command.type === "prompt" || command.type === "follow_up" ? (id || null) : null;
     let idempotencyKey: string | null = null;
     if (this.cursor !== null) {
       // A correlated turn retry keeps its request id. Retain the matching launcher key
@@ -208,17 +250,24 @@ export class DesktopPiProcessPort implements PiProcessPort {
         : nextIdempotencyKey();
       if (requestId) this.detachedSendKeys.set(requestId, idempotencyKey);
     }
-    await this.dependencies.invoke("pi_send", {
-      taskId: this.taskId,
-      line,
-      expectedGeneration: this.generation,
-      expectedTargetId: this.targetId,
-      idempotencyKey,
-    });
+    try {
+      await this.dependencies.invoke("pi_send", {
+        taskId: this.taskId,
+        line,
+        expectedGeneration: this.generation,
+        expectedTargetId: this.targetId,
+        idempotencyKey,
+        ...(controllerId ? { controllerId } : {}),
+      });
+    } catch (error) {
+      if (controllerId && String(error).includes("taskControlRequired")) control?.onDenied();
+      throw error;
+    }
   }
 
   async stop(): Promise<void> {
     this.stopEpoch += 1;
+    this.pendingAttach?.reject(new Error("Pi start was cancelled"));
     const startOperation = this.startOperation;
     const generation = this.generation;
     const targetId = this.targetId;
@@ -227,6 +276,8 @@ export class DesktopPiProcessPort implements PiProcessPort {
     this.pendingEvents = [];
     this.detachedSendKeys.clear();
     this.detachedTaskIdentity = null;
+    this.controllerId = undefined;
+    this.releaseControl();
     this.cleanupListeners();
     try {
       if (generation !== null) {
@@ -303,6 +354,37 @@ export class DesktopPiProcessPort implements PiProcessPort {
     }
   }
 
+  private expectAttach(taskId: string, binding: ExecutionBinding): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const settle = () => {
+        clearTimeout(timer);
+        this.pendingAttach = undefined;
+      };
+      const timer = setTimeout(() => {
+        this.pendingAttach?.reject(new Error("remoteTaskAttachTimeout"));
+      }, 15_000);
+      this.pendingAttach = {
+        taskId,
+        binding,
+        accept: () => { settle(); resolve(); },
+        reject: (error) => { settle(); reject(error); },
+      };
+    });
+  }
+
+  private addressedPiLine(line: string): string | null {
+    if (!this.rpcPrefix) return line;
+    try {
+      const event = JSON.parse(line);
+      if (!event || typeof event.id !== "string") return line;
+      if (event.type !== "response" && event.type !== "bash_execution_update") return line;
+      if (!event.id.startsWith(this.rpcPrefix)) return null;
+      return JSON.stringify({ ...event, id: event.id.slice(this.rpcPrefix.length) });
+    } catch {
+      return line;
+    }
+  }
+
   private dispatchEvent(event: PendingEvent): void {
     if (event.payload.generation !== this.generation) return;
     if (event.kind === "line") {
@@ -310,6 +392,25 @@ export class DesktopPiProcessPort implements PiProcessPort {
       // journal record rather than raw pi JSONL. This is the only place that knows the
       // difference: everything downstream receives pi lines either way.
       if (this.cursor !== null) {
+        const opening = this.pendingAttach;
+        if (opening) {
+          const frame = parseAttachFrame(event.payload.line);
+          if (!frame) return;
+          if ("ok" in frame) {
+            opening.reject(new Error(frame.errorCode));
+            this.finishExit({ code: null });
+            return;
+          }
+          if (frame.type !== "attached" || frame.remoteTaskId !== opening.taskId || frame.state !== "running") {
+            opening.reject(new Error("remoteTaskChannelClosed"));
+            this.finishExit({ code: null });
+            return;
+          }
+          this.controllerId ??= globalThis.crypto.randomUUID();
+          this.control = watchRemoteTaskControl(this.taskId, opening.binding, this.dependencies.requestControl, this.controllerId);
+          this.rpcPrefix ??= "desk-" + globalThis.crypto.randomUUID() + ":";
+          opening.accept();
+        }
         const step = this.cursor.accept(event.payload.line);
         if (step.failure !== undefined) {
           // The launcher refused the attach outright. Reported as a channel end, since
@@ -321,8 +422,10 @@ export class DesktopPiProcessPort implements PiProcessPort {
           this.transcriptResetHandlers.forEach((handler) => handler());
         }
         step.lines.forEach((line) => {
-          this.observePiResponse(line);
-          this.lineHandlers.forEach((handler) => handler(line));
+          const addressed = this.addressedPiLine(line);
+          if (addressed === null) return;
+          this.observePiResponse(addressed);
+          this.lineHandlers.forEach((handler) => handler(addressed));
         });
         step.diagnostics.forEach((line) => {
           this.stderrHandlers.forEach((handler) => handler(line));
@@ -355,6 +458,10 @@ export class DesktopPiProcessPort implements PiProcessPort {
    * Survives the process generation on purpose: a reattach is a new generation against
    * the same remote task, so this is what makes replay resumable rather than repeated.
    */
+  get remoteJournalTaskId(): string | null {
+    return this.journalTaskId;
+  }
+
   get appliedSequence(): number | null {
     return this.cursor?.appliedSequence ?? null;
   }
@@ -371,7 +478,16 @@ export class DesktopPiProcessPort implements PiProcessPort {
     });
   }
 
+  private releaseControl(release = true): void {
+    this.control?.close(release);
+    this.control = undefined;
+  }
+
   private finishExit(exit: PiProcessExit): void {
+    this.pendingAttach?.reject(new Error("remoteTaskChannelClosed"));
+    // A dropped channel leaves the task alive. Keep the same controller id
+    // for a reconnect so the server can recognize its own unexpired lease.
+    this.releaseControl(exit.detachReason !== undefined);
     this.generation = null;
     this.starting = false;
     this.pendingEvents = [];

@@ -67,6 +67,22 @@ function MainShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const remoteMode = useSessions((s) => s.executionBinding.kind === "ssh");
+  const remoteServerId = useSessions((s) => s.remoteServerId);
+  const projectRoot = useSessions((s) => s.projectRoot);
+  useEffect(() => {
+    if (!remoteServerId || !remoteMode) return;
+    const refresh = () => {
+      if (document.visibilityState === "visible") void useSessions.getState().refreshRemoteHistory(true);
+    };
+    const timer = window.setInterval(refresh, 20_000);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [remoteMode, remoteServerId, projectRoot]);
   const remoteRouteAllowed =
     pathname === "/" ||
     pathname?.startsWith("/settings") ||

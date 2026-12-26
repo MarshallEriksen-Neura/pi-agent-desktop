@@ -993,3 +993,136 @@ test("an unkeyed send is still forwarded verbatim", { skip: !posix }, () => {
 });
 
 
+
+const controllerA = "10000000-0000-4000-8000-000000000000";
+const controllerB = "20000000-0000-4000-8000-000000000000";
+
+function taskControl(home, remoteTaskId, expectedServerId, controllerId, operation) {
+  return run(home, ["--control", encode({
+    protocolVersion: 1, remoteTaskId, expectedServerId, controllerId, operation,
+  })]);
+}
+
+function remoteServerId(home) {
+  const reply = run(home, ["--sessions", encode({ protocolVersion: 1, operation: "projects" })]);
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  return reply.serverId;
+}
+
+test("task control distinguishes vacancy, ownership, takeover, expiry and release", () => {
+  withHome((home) => {
+    const id = "task-control-status";
+    const serverId = remoteServerId(home);
+    const read = (controller, operation) => taskControl(home, id, serverId, controller, operation);
+    const vacant = { ok: true, owned: false, occupied: false, expiresAt: null, remainingMs: 0 };
+    seedTask(home, id, { supervisorPid: process.pid, pid: process.pid });
+    assert.deepEqual(read(controllerA, "inspect"), vacant);
+    const acquired = read(controllerA, "acquire");
+    assert.equal(acquired.owned, true);
+    assert.equal(acquired.occupied, true);
+    assert.ok(acquired.expiresAt > Date.now());
+    assert.equal(acquired.remainingMs, 45_000);
+    const foreign = read(controllerB, "acquire");
+    assert.equal(foreign.owned, false);
+    assert.equal(foreign.expiresAt, acquired.expiresAt);
+    assert.equal(JSON.stringify(foreign).includes(controllerA), false);
+    const renewed = read(controllerA, "renew");
+    assert.equal(renewed.owned, true);
+    assert.ok(renewed.expiresAt > acquired.expiresAt);
+    assert.equal(read(controllerB, "takeover").owned, true);
+    assert.equal(read(controllerA, "renew").owned, false);
+    assert.equal(read(controllerA, "release").occupied, true);
+    assert.deepEqual(read(controllerB, "release"), vacant);
+    assert.deepEqual(read(controllerA, "renew"), vacant);
+    const controlFile = join(taskDir(home, id), "control.json");
+    writeFileSync(controlFile, JSON.stringify({ version: 1, controllerId: controllerA, expiresAt: Date.now() - 1 }));
+    assert.deepEqual(read(controllerA, "renew"), vacant);
+    assert.equal(read(controllerB, "acquire").owned, true);
+    assert.deepEqual(taskControl(home, id, controllerA, controllerA, "takeover"),
+      { ok: false, errorCode: "serverIdentityChanged" });
+    seedTask(home, id, { supervisorPid: process.pid, pid: process.pid, weixinQuestionnaire: true });
+    assert.deepEqual(read(controllerA, "acquire"), { ok: false, errorCode: "taskControlExternalOwner" });
+  });
+});
+
+test("task control gates FIFO mutation and stop across takeover, including legacy callers", { skip: !posix }, () => {
+  withHome((home) => {
+    const serverId = remoteServerId(home);
+    const id = "task-control-fifo";
+    const legacy = "task-control-legacy";
+    const pi = writeFakePi(home, 'while IFS= read -r line; do printf "%s\\n" "echo:$line"; done');
+    const denied = { ok: false, errorCode: "taskControlRequired" };
+    const control = (taskId, controller, operation) => taskControl(home, taskId, serverId, controller, operation);
+    const input = (type, id) => JSON.stringify({ type, id }) + "\n";
+    const send = (taskId, controller, data) => run(home,
+      ["--send", taskId, ...(controller ? [serverId, controller] : [])], { input: data });
+    const stop = (controller) => run(home, ["--stop", id, ...(controller ? [serverId, controller] : [])]);
+    assert.equal(run(home, ["--start-detached-session", encode({
+      protocolVersion: 1, cwd: home, piExecutable: pi, remoteTaskId: id, expectedServerId: serverId,
+    })], { timeout: 40_000 }).ok, true);
+    try {
+      assert.deepEqual(send(id, null, input("prompt", "legacy-rejected")), denied);
+      assert.equal(send(id, null, input("get_state", "viewer-read")).ok, true);
+      assert.deepEqual(send(id, null, input("get_state", "read-mixed") + input("prompt", "mixed-rejected")), denied);
+      assert.equal(control(id, controllerA, "acquire").owned, true);
+      const envelope = JSON.stringify({ idempotencyKey: "controller-send-once", payload: input("prompt", "a-accepted") });
+      assert.equal(send(id, controllerA, envelope).ok, true);
+      assert.equal(send(id, controllerA, envelope).duplicate, true);
+      assert.equal(control(id, controllerB, "takeover").owned, true);
+      assert.deepEqual(send(id, controllerA, input("prompt", "old-owner-rejected")), denied);
+      assert.deepEqual(stop(controllerA), denied);
+      assert.deepEqual(stop(null), denied);
+      assert.equal(send(id, controllerB, input("prompt", "b-accepted")).ok, true);
+      assert.equal(stop(controllerB).ok, true);
+      const output = readJournal(home, id).flatMap((record) => record.data ?? []);
+      for (const id of ["viewer-read", "a-accepted", "b-accepted"]) {
+        assert.equal(output.filter((line) => line.includes(id)).length, 1, id);
+      }
+      assert.equal(output.some((line) => /rejected|read-mixed/.test(line)), false);
+      assert.equal(output.some((line) => line.includes(controllerA) || line.includes(controllerB)), false);
+    } finally {
+      control(id, controllerB, "takeover");
+      stop(controllerB);
+    }
+    assert.equal(startDetached(home, legacy, pi).ok, true);
+    try {
+      assert.equal(send(legacy, null, input("prompt", "legacy-accepted")).ok, true);
+      assert.equal(control(legacy, controllerB, "acquire").owned, true);
+      assert.equal(control(legacy, controllerB, "release").occupied, false);
+      assert.deepEqual(send(legacy, null, input("prompt", "unleased-rejected")), denied);
+    } finally {
+      control(legacy, controllerB, "takeover");
+      run(home, ["--stop", legacy, serverId, controllerB]);
+    }
+  });
+});
+
+test("task control grants one claim when two launchers acquire concurrently", { skip: !posix }, async () => {
+  await withHomeAsync(async (home) => {
+    const remoteTaskId = "task-control-race";
+    const expectedServerId = remoteServerId(home);
+    seedTask(home, remoteTaskId, { supervisorPid: process.pid, pid: process.pid });
+    const acquire = (controllerId) => new Promise((resolve, reject) => {
+      const child = spawn(shell, [launcher, "--control", encode({
+        protocolVersion: 1, expectedServerId, remoteTaskId, controllerId, operation: "acquire",
+      })], { env: launcherEnv(home), stdio: ["ignore", "pipe", "ignore"] });
+      let response = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (text) => { response += text; });
+      child.once("error", reject);
+      child.once("close", (code) => {
+        try {
+          assert.equal(code, 0);
+          resolve(JSON.parse(response));
+        } catch (error) { reject(error); }
+      });
+    });
+    const staleLock = join(taskDir(home, remoteTaskId), "stdin.lock");
+    mkdirSync(staleLock);
+    writeFileSync(join(staleLock, "owner.json"), JSON.stringify({ pid: 999_999_999, createdAt: 0 }));
+    const results = await Promise.all([acquire(controllerA), acquire(controllerB)]);
+    assert.equal(results.filter((lease) => lease.owned).length, 1);
+    assert.ok(results.every((lease) => lease.ok && lease.occupied));
+    assert.equal(results[0].expiresAt, results[1].expiresAt);
+  });
+});

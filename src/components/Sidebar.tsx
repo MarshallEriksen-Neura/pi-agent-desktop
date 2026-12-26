@@ -872,20 +872,21 @@ const SessionRow = memo(function SessionRow({ s, active }: { s: ChatSessionMeta;
     ? "failed"
     : taskWaiting
       ? "waiting"
-      : taskStreaming || taskRunning
+      : taskStreaming || taskRunning || s.remoteBusy
         ? "running"
         : "idle";
   const busy = taskState !== "idle";
   const [hover, setHover] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const [editingSession, setEditingSession] = useState<ChatSessionMeta>();
   const t = useT();
 
   const name = s.name || t("session.untitled");
 
   const commitRename = () => {
     setEditing(false);
-    if (draft.trim() && draft.trim() !== s.name) renameSession(s.id, draft);
+    if (draft.trim() && draft.trim() !== editingSession?.name) renameSession(s.id, draft, editingSession);
   };
 
   return (
@@ -899,6 +900,7 @@ const SessionRow = memo(function SessionRow({ s, active }: { s: ChatSessionMeta;
         onClick={() => !editing && switchSession(s.id)}
         onDoubleClick={() => {
           setDraft(s.name);
+          setEditingSession(s);
           setEditing(true);
         }}
         title={s.preview || name}

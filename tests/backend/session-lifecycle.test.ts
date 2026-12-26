@@ -289,3 +289,89 @@ test("new remote sessions mint their own task without changing historical task b
     }
   }
 });
+
+test("remote catalog sync fences stale replies and refreshes conflicts", async () => {
+  const binding = {
+    kind: "ssh" as const, profileId: "sync-test", profileRevision: 1, hostAlias: "sync-host",
+    remoteCwd: "/srv/app", launcherProtocolVersion: 1, expectedServerId: "server-a",
+    remoteTaskId: "t-000000000001",
+  };
+  const original = {
+    id: "first", name: "First", preview: "Hello", createdAt: 1, updatedAt: 2,
+    version: "a".repeat(64), metadataVersion: "b".repeat(64),
+  };
+  const previous = useSessions.getState();
+  const rows = [original, { ...original, id: "trash", trashed: true, deletedAt: 10 }];
+  const calls: import("../../src/lib/backend/ports/remote-profiles").RemoteSessionsRequest[] = [];
+  let remote = rows;
+  let delay = false;
+  let release!: () => void;
+  configureBrowserBackend({
+    remoteProfiles: {
+      remoteSessions: async (_profileId: string, _revision: number, request: typeof calls[number]) => {
+        calls.push(request);
+        if (request.operation === "sync") {
+          const changes = remote.filter((row) => !request.known.some((known) =>
+            known.id === row.id && known.version === row.version));
+          const removedIds = request.known.filter((known) => !remote.some((row) => row.id === known.id))
+            .map((known) => known.id);
+          if (delay) {
+            delay = false;
+            await new Promise<void>((resolve) => { release = resolve; });
+          }
+          return { ok: true, serverId: "server-a", changes, removedIds };
+        }
+        if (request.operation === "rename") {
+          if (request.expectedMetadataVersion !== remote[0].metadataVersion) throw new Error("sessionMetadataConflict");
+          const updated = { ...remote[0], name: request.name, version: "c".repeat(64), metadataVersion: "d".repeat(64) };
+          remote = [updated, ...remote.slice(1)];
+          return { ok: true, serverId: "server-a", session: updated };
+        }
+        throw new Error("unexpected operation");
+      },
+    },
+  } as unknown as BackendPorts);
+  useSessions.setState({
+    executionBinding: binding, projectRoot: "sync-test", remoteServerId: binding.expectedServerId,
+    remoteRecords: [], sessions: [], activeId: null, trashedSessions: [], trashLoaded: false,
+  });
+  try {
+    const state = useSessions.getState();
+    await state.refreshRemoteHistory();
+    const editing = useSessions.getState().sessions[0];
+    const trash = useSessions.getState().trashedSessions[0];
+    assert.equal(editing.remoteMetadataVersion, original.metadataVersion);
+    assert.equal(trash.sessionId, "trash");
+    delay = true;
+    remote = [{ ...original, name: "Delayed", version: "e".repeat(64) }, rows[1]];
+    const stale = state.refreshRemoteHistory();
+    const duplicate = state.refreshRemoteHistory();
+    assert.equal(calls.length, 2);
+    await state.renameSession(editing.id, "New title", editing);
+    release();
+    await Promise.all([stale, duplicate]);
+    assert.equal(useSessions.getState().sessions[0].name, "New title");
+    assert.equal(useSessions.getState().trashedSessions[0].tombstoneId, trash.tombstoneId);
+
+    remote = [{ ...original, name: "Other device", version: "f".repeat(64), metadataVersion: "1".repeat(64) }];
+    await state.renameSession(editing.id, "Stale edit", editing);
+    assert.equal(useSessions.getState().sessions[0].name, "Other device");
+    assert.deepEqual(useSessions.getState().trashedSessions, []);
+    await assert.rejects(state.restoreTrashedSession(trash.tombstoneId, trash));
+    assert.equal(calls.some((request) => request.operation === "restore"), false);
+    assert.ok(calls.every((request) => request.expectedServerId === binding.expectedServerId));
+    const beforeSwitch = useSessions.getState().sessions;
+    delay = true;
+    remote = [{ ...original, name: "Old workspace", version: "2".repeat(64) }];
+    const pending = state.refreshRemoteHistory();
+    useSessions.setState({ projectRoot: "another-workspace", sessions: [], remoteServerId: "server-b" });
+    release();
+    await pending;
+    assert.deepEqual(useSessions.getState().sessions, []);
+    assert.equal(useSessions.getState().remoteServerId, "server-b");
+    assert.equal(beforeSwitch[0].name, "Other device");
+  } finally {
+    useSessions.setState(previous);
+    resetBackendContainerForTests();
+  }
+});

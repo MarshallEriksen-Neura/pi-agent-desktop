@@ -223,6 +223,7 @@ export type PiEvent =
   | { type: "summarization_retry_attempt_start"; source?: string; reason?: string }
   | { type: "summarization_retry_finished" }
   | ExtensionUiRequest
+  | { type: "desktop_extension_ui_answered"; id: string }
   | PiResponse;
 
 export type PiEventType = PiEvent["type"];

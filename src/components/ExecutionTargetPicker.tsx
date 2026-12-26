@@ -17,6 +17,7 @@ import type { ExecutionBinding, RemotePiProfile } from "@/lib/backend/ports/exec
 import { t } from "@/lib/i18n";
 import { useExtUi } from "@/lib/pi/ext-ui";
 import { useSessions } from "@/lib/pi/sessions";
+import { chooseRemoteWorkspace, requestRemoteSessions } from "@/lib/pi/remote-session-history";
 import { usePi } from "@/lib/pi/store";
 import { rememberRemoteHome } from "@/lib/remote-home-cache";
 import { useWorkspace, type RecentProject } from "@/lib/workspace";
@@ -132,14 +133,28 @@ export function ExecutionTargetPicker() {
       // profile — one machine holds many projects. With none, the target switches with
       // no project and the project picker asks for one.
       const previous = lastProjectFor(`ssh:${profile.id}`, recents);
+      const profileBinding = { profileId: profile.id, profileRevision: profile.revision };
+      await profilesPort.autoUpgradeLauncher(profile.id).catch(() => undefined);
+      const snapshot = await requestRemoteSessions(profileBinding, { operation: "projects" })?.catch(() => undefined);
+      const currentProject = binding.kind === "ssh" && binding.profileId === profile.id
+        ? binding.remoteCwd
+        : undefined;
+      const cwd = chooseRemoteWorkspace(
+        snapshot?.projects,
+        currentProject,
+        previous,
+        profile.remoteCwd ?? preflight.home ?? "/",
+      );
       await switchTarget({
         kind: "ssh",
         profileId: profile.id,
         profileRevision: profile.revision,
         hostAlias: profile.sshHost,
-        remoteCwd: previous ?? profile.remoteCwd ?? preflight.home ?? "/",
+        remoteCwd: cwd,
+        ...(snapshot ? { expectedServerId: snapshot.serverId } : {}),
         launcherProtocolVersion: profile.launcherProtocolVersion,
       }, workspaceRoot);
+      await useWorkspace.getState().openRemoteProject(cwd);
     } catch (error) {
       useExtUi.getState().pushToast(
         t("remoteAgent.target.unavailable", { error: error instanceof Error ? error.message : String(error) }),

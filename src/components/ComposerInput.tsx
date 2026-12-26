@@ -34,6 +34,7 @@ interface ComposerInputProps {
   /** true while an auto-retry is in flight — also surfaces the Stop button */
   retrying?: boolean;
   busy: boolean;
+  readOnly?: boolean;
   /** `alt` swaps steer/queue for this one send (⌘⇧⏎) */
   onSubmit: (alt?: boolean) => void;
   onAbort: () => void;
@@ -68,6 +69,7 @@ export function ComposerInput({
   streaming,
   retrying = false,
   busy,
+  readOnly = false,
   onSubmit,
   onAbort,
   onKeyDown,
@@ -90,7 +92,7 @@ export function ComposerInput({
   const queuedCount = queue.filter((q) => q.kind === "followUp").length;
   const showLongEditor = Boolean(draft.trim()) && (isLongText(draft) || textareaOverflowing);
   const hasLongTextDraft = Boolean(longTextDraft?.trim());
-  const canSend = Boolean(draft.trim() || hasLongTextDraft || attachments.length > 0);
+  const canSend = !readOnly && Boolean(draft.trim() || hasLongTextDraft || attachments.length > 0);
   const documentStats = longTextDraft !== null ? longTextStats(longTextDraft) : null;
 
   /* ── @-mention completion ──────────────────────────────────────────────────
@@ -601,6 +603,7 @@ export function ComposerInput({
           {streaming || retrying ? (
             <motion.button
               onClick={onAbort}
+              disabled={readOnly}
               whileTap={{ scale: 0.9 }}
               title={t("agent.stop")}
               style={{

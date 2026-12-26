@@ -10,6 +10,7 @@ import type {
 export interface RemoteTaskEnsureRequest {
   profileId: string;
   profileRevision?: number;
+  expectedServerId?: string;
   /** Write-ahead id to start or reattach. Detached starts must always supply it. */
   remoteTaskId: string;
   /** Old spent id, recorded only for remote journal diagnostics. */
@@ -17,6 +18,7 @@ export interface RemoteTaskEnsureRequest {
   /** Where pi runs — a per-conversation choice, not a profile setting. */
   remoteCwd: string;
   resumePath?: string;
+  expectedNativeSessionId?: string;
 }
 
 /**
@@ -63,7 +65,74 @@ export interface RemoteTaskHandle {
   nextSequence?: number | null;
 }
 
+export interface RemoteProjectSummary {
+  cwd: string;
+  updatedAt: number;
+  busyTaskCount?: number;
+}
+
+export interface RemoteSessionSummary {
+  id: string;
+  name: string;
+  preview: string;
+  createdAt: number;
+  updatedAt: number;
+  taskId?: string;
+  busy?: boolean;
+  trashed?: boolean;
+  deletedAt?: number;
+  version?: string;
+  metadataVersion?: string;
+}
+
+export type RemoteSessionsRequest = { expectedServerId?: string } & (
+  | { operation: "projects" }
+  | { operation: "list"; cwd: string }
+  | { operation: "sync"; cwd: string; expectedServerId: string; known: { id: string; version: string }[] }
+  | { operation: "read" | "activate"; cwd: string; sessionId: string }
+  | { operation: "trash" | "restore"; cwd: string; sessionId: string; expectedMetadataVersion: string }
+  | { operation: "rename"; cwd: string; sessionId: string; name: string; expectedMetadataVersion: string }
+);
+
+export interface RemoteSessionsReply {
+  ok: true;
+  serverId: string;
+  cwd?: string;
+  projects?: RemoteProjectSummary[];
+  sessions?: RemoteSessionSummary[];
+  changes?: RemoteSessionSummary[];
+  removedIds?: string[];
+  session?: RemoteSessionSummary;
+  transcript?: string;
+  resumePath?: string;
+}
+
+export type RemoteTaskControlOperation = "inspect" | "acquire" | "renew" | "takeover" | "release";
+
+export interface RemoteTaskControlRequest {
+  profileId: string;
+  profileRevision: number;
+  remoteTaskId: string;
+  expectedServerId: string;
+  controllerId: string;
+  operation: RemoteTaskControlOperation;
+}
+
+export interface RemoteTaskControlReply {
+  ok: true;
+  owned: boolean;
+  occupied: boolean;
+  expiresAt: number | null;
+  remainingMs: number;
+}
+
 export interface RemotePiProfilePort {
+  taskControl?(request: RemoteTaskControlRequest): Promise<RemoteTaskControlReply>;
+  remoteSessions?(
+    profileId: string,
+    profileRevision: number,
+    request: RemoteSessionsRequest
+  ): Promise<RemoteSessionsReply>;
   list(): Promise<RemotePiProfile[]>;
   save(profile: RemotePiProfileInput): Promise<RemotePiProfile>;
   delete(id: string): Promise<void>;
@@ -107,7 +176,7 @@ export interface RemotePiProfilePort {
    * The only way out of `lost`: a partitioned pi stays alive for ~2h after the local
    * transport gives up at 24.2s, so the desktop cannot infer this and must not guess.
    */
-  taskStatus(profileId: string, remoteTaskId: string): Promise<RemoteTaskReport>;
+  taskStatus(profileId: string, remoteTaskId: string, expectedServerId?: string, profileRevision?: number): Promise<RemoteTaskReport>;
   /**
    * Stop the remote task itself — not the channel to it.
    *
@@ -115,7 +184,13 @@ export interface RemotePiProfilePort {
    * looking at this" versus "stop working". Conflating them would make closing a window
    * kill remote work, which is the opposite of why detached mode exists.
    */
-  stopTask(profileId: string, remoteTaskId: string): Promise<RemoteTaskReport>;
+  stopTask(
+    profileId: string,
+    remoteTaskId: string,
+    expectedServerId?: string,
+    profileRevision?: number,
+    controllerId?: string,
+  ): Promise<RemoteTaskReport>;
   /** Opportunistic housekeeping — reap orphans and expired task directories. */
   reapTasks(profileId: string): Promise<unknown>;
   /** `Host` aliases from the local `~/.ssh/config`; empty when there is none. */

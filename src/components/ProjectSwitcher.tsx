@@ -7,6 +7,9 @@ import { useWorkspace, projectName } from "@/lib/workspace";
 import { LOCAL_WORKSPACE_TARGET } from "@/lib/workspace-target";
 import { RemoteFolderPicker } from "./RemoteFolderPicker";
 import { useT } from "@/lib/i18n";
+import { useSessions } from "@/lib/pi/sessions";
+import { requestRemoteSessions } from "@/lib/pi/remote-session-history";
+import type { RemoteProjectSummary } from "@/lib/backend/ports/remote-profiles";
 
 /**
  * TopBar project switcher — replaces the static subtitle line.
@@ -27,6 +30,34 @@ export function ProjectSwitcher() {
     removeRecent,
   } = useWorkspace();
   const [open, setOpen] = useState(false);
+  const [remoteProjects, setRemoteProjects] = useState<{
+    targetId: string;
+    profileRevision: number;
+    serverId: string;
+    projects: RemoteProjectSummary[];
+  } | null>(null);
+  const binding = useSessions((state) => state.executionBinding);
+  const remoteServerId = useSessions((state) => state.remoteServerId);
+  const profileId = binding.kind === "ssh" ? binding.profileId : null;
+  const profileRevision = binding.kind === "ssh" ? binding.profileRevision : null;
+  useEffect(() => {
+    if (!open || profileId === null || profileRevision === null) return;
+    let active = true;
+    void requestRemoteSessions({ profileId, profileRevision }, {
+      operation: "projects",
+      expectedServerId: remoteServerId ?? undefined,
+    })?.then((snapshot) => {
+      if (active) setRemoteProjects({
+        targetId,
+        profileRevision,
+        serverId: snapshot.serverId,
+        projects: snapshot.projects ?? [],
+      });
+    }).catch(() => {
+      if (active) setRemoteProjects(null);
+    });
+    return () => { active = false; };
+  }, [open, profileId, profileRevision, remoteServerId, targetId]);
   const [browsing, setBrowsing] = useState(false);
   const t = useT();
 
@@ -34,7 +65,21 @@ export function ProjectSwitcher() {
   // meaningful paired with its host, so showing another host's projects here would
   // offer directories this target cannot open.
   const remote = targetId !== LOCAL_WORKSPACE_TARGET;
-  const visibleRecents = recents.filter((recent) => recent.targetId === targetId);
+  const serverRecents = remoteProjects?.targetId === targetId &&
+    remoteProjects.profileRevision === profileRevision &&
+    (!remoteServerId || remoteProjects.serverId === remoteServerId) ? remoteProjects.projects : [];
+  const busyByPath = new Map(serverRecents.map(({ cwd, busyTaskCount }) => [cwd, busyTaskCount ?? 0]));
+  const syncedPaths = new Set(serverRecents.map((project) => project.cwd));
+  const visibleRecents = [
+    ...serverRecents.map(({ cwd, updatedAt }) => ({
+      path: cwd,
+      name: projectName(cwd),
+      targetId,
+      lastOpenedAt: updatedAt,
+    })),
+    ...recents.filter((recent) => recent.targetId === targetId && !syncedPaths.has(recent.path)),
+  ].sort((a, b) => Number((busyByPath.get(b.path) ?? 0) > 0) - Number((busyByPath.get(a.path) ?? 0) > 0)
+    || b.lastOpenedAt - a.lastOpenedAt);
   const openRecent = (path: string) => (remote ? openRemoteProject(path) : openProject(path));
 
   // Backend kind is configured client-side, so prerendered HTML cannot know it.
@@ -115,6 +160,8 @@ export function ProjectSwitcher() {
                 top: "calc(100% + 10px)",
                 left: -8,
                 width: 300,
+                maxHeight: "min(65vh, 440px)",
+                overflowY: "auto",
                 zIndex: 61,
                 padding: 6,
                 borderRadius: "var(--radius-lg)",
@@ -150,6 +197,7 @@ export function ProjectSwitcher() {
 
               {visibleRecents.map((r) => {
                 const current = r.path === root;
+                const busyCount = busyByPath.get(r.path) ?? 0;
                 return (
                   <div
                     key={r.path}
@@ -205,6 +253,11 @@ export function ProjectSwitcher() {
                         >
                           {r.name}
                         </span>
+                        {busyCount > 0 && (
+                          <span style={{ display: "block", fontSize: 10.5, color: "var(--accent)" }}>
+                            {t("project.remoteBusy", { count: String(busyCount) })}
+                          </span>
+                        )}
                         <span
                           style={{
                             display: "block",
@@ -230,7 +283,7 @@ export function ProjectSwitcher() {
                       >
                         <Check size={13} />
                       </span>
-                    ) : (
+                    ) : !syncedPaths.has(r.path) && (
                       <button
                         onClick={() => void removeRecent(r.path, r.targetId)}
                         title={t("project.remove")}

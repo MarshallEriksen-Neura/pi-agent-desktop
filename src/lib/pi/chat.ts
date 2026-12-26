@@ -657,7 +657,7 @@ export function createChatStore(taskId: string) {
           surfaceStderrLine(line);
         });
 
-        client.onExit((code) => {
+        client.onExit((code, exit) => {
           const s = get();
           if (!s.streaming) return; // not mid-run: a normal exit, ignore
           // Read once, before any await: the same target decides the message and
@@ -666,7 +666,26 @@ export function createChatStore(taskId: string) {
           // What exited is the local `ssh` child, not the remote pi. Under a
           // partition the remote pi can still be alive and holding the session
           // file, so this exit says nothing about remote state.
-          const isRemote = recoveryTarget?.executionBinding?.kind === "ssh";
+          const binding = recoveryTarget?.executionBinding;
+          const isRemote = binding?.kind === "ssh";
+          if (isRemote && binding.remoteTaskId && exit.detachReason !== "taskExited") {
+            // The chat and the replay cursor form a checkpoint. Keep the
+            // in-progress assistant bubble so subsequent deltas append to it.
+            pendingStderr = "";
+            useUI.getState().endAgentRun();
+            piStore().setState({ status: "disconnected" });
+            return;
+          }
+          if (isRemote && exit.detachReason === "taskExited" && code === 0) {
+            set((state) => ({
+              streaming: false,
+              waiting: false,
+              queue: [],
+              messages: state.messages.map((message) => message.streaming ? { ...message, streaming: false } : message),
+            }));
+            useUI.getState().endAgentRun();
+            return;
+          }
           const stderr = pendingStderr.trim();
           let summary: string;
           let detail = "";
@@ -678,7 +697,7 @@ export function createChatStore(taskId: string) {
           } else {
             summary = t("agent.piExitedUnknown");
           }
-          if (isRemote) {
+          if (isRemote && exit.detachReason !== "taskExited") {
             const hint = t("remoteAgent.target.statusUnknown");
             detail = detail ? `${detail}\n\n${hint}` : hint;
           }
