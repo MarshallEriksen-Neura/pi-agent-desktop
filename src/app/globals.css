@@ -209,15 +209,15 @@
   --diff-del-text: #ff6961;
 
   /* Terminal / ANSI colors (dark theme) */
-  --ansi-black: #2d2d2d;
+  --ansi-black: #9aa0aa;
   --ansi-red: #ff6961;
   --ansi-green: #5ac777;
   --ansi-yellow: #ffb340;
   --ansi-blue: #409cff;
   --ansi-magenta: #bf66ff;
   --ansi-cyan: #5dc1e0;
-  --ansi-white: #e5e5ea;
-  --ansi-bright-black: #636366;
+  --ansi-white: #f5f5f7;
+  --ansi-bright-black: #b8bec8;
   --ansi-bright-red: #ff8a80;
   --ansi-bright-green: #72d687;
   --ansi-bright-yellow: #ffc570;
@@ -634,6 +634,53 @@ body {
 }
 .sd-bridge > :first-child { margin-top: 0; }
 .sd-bridge > :last-child { margin-bottom: 0; }
+
+/* Temporary AI Elements-compatible reasoning/tool presentation. The original
+   Pi rows remain in MessageBubble as the fallback implementation. */
+.ai-elements-reasoning,
+.ai-elements-tool {
+  width: 100%;
+  margin: 5px 0;
+  border: 1px solid var(--separator);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-base) 88%, var(--bg-sunken));
+  overflow: hidden;
+}
+.ai-elements-reasoning-trigger,
+.ai-elements-tool-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 0;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  font-size: 11.5px;
+}
+.ai-elements-reasoning-trigger:hover,
+.ai-elements-tool-header:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.ai-elements-chevron,
+.ai-elements-tool-chevron { margin-left: auto; transition: transform 160ms ease; }
+.ai-elements-chevron.is-open,
+[data-state="open"] .ai-elements-tool-chevron { transform: rotate(180deg); }
+.ai-elements-reasoning-content,
+.ai-elements-tool-content {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--separator);
+  animation: pi-ai-elements-slide-in 160ms ease both;
+}
+.ai-elements-reasoning-content { color: var(--text-tertiary); font-size: 12px; line-height: 1.55; white-space: pre-wrap; }
+.ai-elements-tool-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; }
+.ai-elements-tool-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 999px; font-size: 10px; background: var(--bg-sunken); }
+.ai-elements-tool-badge.status-running { color: var(--agent-thinking); }
+.ai-elements-tool-badge.status-done { color: var(--text-tertiary); }
+.ai-elements-tool-badge.status-error { color: var(--danger); }
+.ai-elements-tool-detail { padding: 2px 0; color: var(--text-tertiary); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-elements-tool-status-running { animation: pi-icon-breathe 1.4s ease-in-out infinite; }
+@keyframes pi-ai-elements-slide-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
 
 .sd-bridge h1,
 .sd-bridge h2,

@@ -18,9 +18,7 @@ export interface Toast {
   kind: "info" | "warning" | "error";
 }
 
-export interface NotificationEntry {
-  id: string;
-  message: string;
+export interface NotificationEntry extends Toast {
   createdAt: number;
   count: number;
   unread: boolean;
@@ -175,7 +173,7 @@ interface ExtUiStore {
     opts?: { closing?: boolean }
   ) => void;
   dismissToast: (id: string) => void;
-  /** Info goes to the drawer. Warnings and errors keep their own toast timers. */
+  /** Keep a copy in the drawer. Warnings and errors also appear as timed toasts. */
   pushToast: (message: string, kind?: Toast["kind"], ms?: number, taskId?: string) => void;
   /** AgentPanel calls this once it has moved editorText into its draft. */
   clearEditorText: () => void;
@@ -401,24 +399,22 @@ export const useExtUi = create<ExtUiStore>((set, get) => ({
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   pushToast: (message, kind = "info", ms = 5000, taskId) => {
-    const id = `toast-${++toastSeq}`;
-    if (kind !== "info") {
-      set((s) => ({ toasts: [...s.toasts, { id, message, kind }] }));
-      setTimeout(() => get().dismissToast(id), ms);
-      return;
-    }
     if (!message.trim()) return;
-    const { notifications } = get();
+    const id = `toast-${++toastSeq}`;
+    const toast = { id, message, kind };
+    const { notifications, toasts } = get();
     const now = Date.now();
     const repeat = notifications.find((entry) =>
-      entry.message === message && entry.taskId === taskId &&
+      entry.message === message && entry.kind === kind && entry.taskId === taskId &&
       now - entry.createdAt < REPEAT_WINDOW_MS);
     const entry = {
-      id, message, taskId, createdAt: now, count: (repeat?.count ?? 0) + 1, unread: true,
+      ...toast, taskId, createdAt: now, count: (repeat?.count ?? 0) + 1, unread: true,
     };
     set({
       notifications: [entry, ...notifications.filter((item) => item !== repeat)].slice(0, HISTORY_LIMIT),
+      toasts: kind === "info" ? toasts : [...toasts, toast],
     });
+    if (kind !== "info") setTimeout(() => get().dismissToast(id), ms);
   },
 
   clearEditorText: () => set({ editorText: null }),

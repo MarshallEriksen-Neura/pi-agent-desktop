@@ -158,7 +158,7 @@ export default function Home() {
      local — a latency difference, not a correctness one. */
   const inspectorOpen = useFileInspector((s) => s.open);
   const showInspector = inspectorOpen && showAgent;
-  const showSubagent = !remoteMode && subagentOpen && showAgent && !showInspector;
+  const showSubagent = subagentOpen && showAgent && !showInspector;
 
   // Track the row's width so the rail can be capped against what's actually
   // available. An observer rather than a window resize listener: the row is also

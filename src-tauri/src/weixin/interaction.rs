@@ -32,6 +32,8 @@ pub(crate) struct QuestionView {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Copy {
+    #[serde(skip)]
+    zh: bool,
     waiting: String,
     pub unavailable: String,
     pub expired: String,
@@ -46,6 +48,14 @@ pub(super) struct Copy {
 }
 
 impl Copy {
+    pub fn from_replies(replies: &super::Replies) -> Self {
+        let zh = matches!(replies.local.as_str(), "本地" | "服务器");
+        match &replies.interaction {
+            Some(copy) => Self { zh, ..copy.clone() },
+            None => Self::for_locale(zh),
+        }
+    }
+
     pub fn for_locale(zh: bool) -> Self {
         let tr = |zh_text: &str, en_text: &str| {
             if zh {
@@ -55,6 +65,7 @@ impl Copy {
             }
         };
         Self {
+            zh,
             waiting: tr("等待回复", "Waiting for reply"),
             unavailable: tr(
                 "该交互无法在微信完成，请在 Pi 桌面端重试。",
@@ -269,7 +280,7 @@ impl Question {
             return format!(
                 "#{task} · {label} · {}\n{}",
                 copy.waiting,
-                form.prompt(draft, copy.waiting == "等待回复")
+                form.prompt(draft, copy.zh)
             );
         }
         let hint = match &self.request.kind {
@@ -520,7 +531,7 @@ impl Exchange {
         } else if let (Kind::Questionnaire(form), Some(draft)) =
             (&p.question.request.kind, &mut p.question.draft)
         {
-            match form.apply(draft, text, copy.waiting == "等待回复") {
+            match form.apply(draft, text, copy.zh) {
                 questionnaire::Action::Prompt => {
                     p.question.visible_since = Some(ilink::now_ms());
                     return Reply::Updated;
@@ -579,6 +590,25 @@ impl Question {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questionnaire_language_follows_the_channel_for_saved_and_default_replies() {
+        for (local, waiting, zh) in [
+            ("本地", "等待微信回复", true),
+            ("服务器", "等待回复", true),
+            ("Local", "Waiting for a WeChat reply", false),
+        ] {
+            let mut replies = super::super::Replies::default();
+            replies.local = local.into();
+            assert_eq!(Copy::from_replies(&replies).zh, zh);
+            let mut saved = serde_json::to_value(Copy::for_locale(zh)).unwrap();
+            saved["waiting"] = json!(waiting);
+            replies.interaction = Some(serde_json::from_value(saved).unwrap());
+            let copy = Copy::from_replies(&replies);
+            assert_eq!(copy.waiting(), waiting);
+            assert_eq!(copy.zh, zh);
+        }
+    }
 
     #[test]
     fn interaction_confirmation_is_bound_to_the_current_request() {

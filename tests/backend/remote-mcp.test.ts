@@ -149,6 +149,8 @@ test("bound MCP store preserves custom fields, serializes edits and keeps tokens
 test("SSH MCP reuses the existing editor design, isolates old reads/saves and marks the original target dirty", async () => {
   const { GlobalRegistrator } = await import("@happy-dom/global-registrator");
   GlobalRegistrator.register();
+  // Use Motion's fallback because happy-dom rejects canceled native animations.
+  Reflect.deleteProperty(Element.prototype, "animate");
   const [{ render, waitFor, act, fireEvent, cleanup }, React, browser, container, sessions, mcp, management, page] = await Promise.all([
     import("@testing-library/react"), import("react"),
     import("../../src/lib/backend/composition/browser"), import("../../src/lib/backend/composition/container"),
@@ -162,6 +164,7 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
   let finishSave!: () => void;
   let failNext = false;
   let deferSave = false;
+  const remoteOperations: unknown[] = [];
   const writes: { target: typeof binding; request: Record<string, unknown> }[] = [];
   const dirty: { scope: string; cwd: string }[] = [];
   const ports = browser.createBrowserBackendPorts();
@@ -171,8 +174,16 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     assert.equal(target.kind, "ssh");
     return createDesktopRemoteMcpConfiguration(target, { invoke: async <T>(_command: string, args?: Record<string, unknown>) => {
       const request = args!.request as Record<string, unknown>;
+      remoteOperations.push(request.operation);
       if (failNext) throw new Error("launcher-upgrade-required: pi-mcp-config-read-v1");
-      if (request.operation === "inspectMcp") return { ok: true, result: snapshot("remote") } as T;
+      if (request.operation === "inspectMcp") {
+        const result = snapshot("remote");
+        if (target.remoteCwd.endsWith("project-b")) {
+          result.adapterRegistered = false;
+          result.adapterPackagePresent = false;
+        }
+        return { ok: true, result } as T;
+      }
       const name = target.remoteCwd.endsWith("project-c") ? "server-c" : target.profileId === binding.profileId ? "stale-server-a" : "server-b";
       const file = { path: `${target.remoteCwd}/.pi/mcp.json`, exists: true, stateToken: token(1),
         content: JSON.stringify({ mcpServers: request.scope === "global" ? { [name]: { command: "node" } } : {} }) };
@@ -194,12 +205,18 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     const view = render(React.createElement(page.default));
     await waitFor(() => assert.equal(finishOld.length, 2));
     assert.match(view.container.textContent ?? "", /remote-a/);
+    assert.match(view.container.textContent ?? "", /Checking remote files/);
+    assert.equal(view.queryByText(/Install and configure pi-mcp-adapter/), null);
+    assert.equal(view.queryByRole("button", { name: "Installing…" }), null);
     const targetB = { ...binding, profileId: "host-b", hostAlias: "remote-b", remoteCwd: "/remote/project-b" };
     await act(async () => sessions.useSessions.setState({ executionBinding: targetB }));
     await waitFor(() => assert.ok(view.getByText("server-b")));
     await act(async () => finishOld.forEach((finish) => finish()));
     assert.equal(view.queryByText("stale-server-a"), null);
     assert.match(view.container.textContent ?? "", /remote-b/);
+    assert.ok(view.getByText(/Install and configure pi-mcp-adapter/));
+    assert.equal(view.queryByRole("button", { name: "Install" }), null);
+    assert.deepEqual(new Set(remoteOperations), new Set(["readMcpConfig", "inspectMcp"]));
     assert.ok(view.getByRole("button", { name: "Add server" }), "the original form editor remains available");
     assert.equal((view.getByRole("button", { name: /Open config folder/ }) as HTMLButtonElement).disabled, true);
     assert.match(view.container.textContent ?? "", /do not verify extension loading or live connections/);
@@ -214,19 +231,41 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     assert.equal(view.queryByRole("textbox"), null, "scope switches cannot save an old editor into a different file");
     fireEvent.click(view.getByRole("button", { name: "Global" }));
     fireEvent.click(view.getByRole("button", { name: /Edit raw JSON/ }));
+    const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '{ "mcpServers": {}, "custom": [9007199254740993, "a,b: \\"", {}] }' } });
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    const formatted = [
+      '{',
+      '  "mcpServers": {},',
+      '  "custom": [',
+      '    9007199254740993,',
+      '    "a,b: \\"",',
+      '    {}',
+      '  ]',
+      '}',
+      '',
+    ].join("\n");
+    await waitFor(() => assert.equal((view.getByRole("textbox") as HTMLTextAreaElement).value, formatted));
+    assert.equal(writes[0].request.content, formatted);
+    fireEvent.change(textarea, { target: { value: "{invalid" } });
+    fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await waitFor(() => assert.ok(view.getByRole("alert")));
+    assert.equal(textarea.value, "{invalid");
+    assert.equal(writes.length, 1);
     fireEvent.change(view.getByRole("textbox"), { target: { value: '{"mcpServers":{"saved-b":{"command":"node","env":{"SECRET":"remote-only"}}}}' } });
     deferSave = true;
     fireEvent.click(view.getByRole("button", { name: "Save" }));
-    await waitFor(() => assert.equal(writes.length, 1));
-    assert.equal(writes[0].target.remoteCwd, targetB.remoteCwd);
-    assert.equal(writes[0].request.scope, "global");
-    assert.equal(writes[0].request.expectedState, token(1));
+    await waitFor(() => assert.equal(writes.length, 2));
+    assert.equal(writes[1].target.remoteCwd, targetB.remoteCwd);
+    assert.equal(writes[1].request.scope, "global");
+    assert.equal(writes[1].request.expectedState, token(2));
     await act(async () => sessions.useSessions.setState({ executionBinding: { ...targetB, remoteCwd: "/remote/project-c" } }));
     await waitFor(() => assert.ok(view.getByText("server-c")));
+    assert.equal(view.queryByText(/Install and configure pi-mcp-adapter/), null);
     await act(async () => finishSave());
     assert.equal(view.queryByText("saved-b"), null);
     assert.equal(view.queryByRole("textbox"), null, "old raw JSON and secrets are unmounted on a target switch");
-    assert.deepEqual(dirty, [{ scope: "global", cwd: "/remote/project-b" }]);
+    assert.deepEqual(dirty, Array(2).fill({ scope: "global", cwd: "/remote/project-b" }));
     failNext = true;
     fireEvent.click(view.getByRole("button", { name: "Refresh" }));
     await waitFor(() => assert.match(view.getByRole("alert").textContent ?? "", /Update the remote launcher/));

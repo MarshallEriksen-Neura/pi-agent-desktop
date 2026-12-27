@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef } from "react";
-import { Bell, BellOff, ListX, MessageSquare, X } from "lucide-react";
+import { AlertTriangle, Bell, BellOff, ListX, MessageSquare, X } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useModalFocus } from "@/hooks/useModalFocus";
 import { useI18n, useT } from "@/lib/i18n";
@@ -31,14 +31,16 @@ function NotificationRow({ entry, onRemove }: { entry: NotificationEntry; onRemo
   const locale = useI18n((s) => s.locale);
   const time = new Date(entry.createdAt);
   const source = entry.taskId ? getSessionTitle(entry.taskId) || t("inbox.extension") : t("inbox.desktop");
+  const severity = entry.kind === "info" ? null : t(`inbox.${entry.kind}`);
   return (
-    <li className="inbox-row">
-      <span className="inbox-icon" data-unread={entry.unread}>
-        {entry.taskId ? <MessageSquare size={15} /> : <Bell size={15} />}
+    <li className="inbox-row" data-kind={entry.kind}>
+      <span className="inbox-icon" data-unread={entry.unread} aria-hidden="true">
+        {severity ? <AlertTriangle size={15} /> : entry.taskId ? <MessageSquare size={15} /> : <Bell size={15} />}
       </span>
       <div style={{ minWidth: 0 }}>
         <div className="inbox-meta">
           <strong title={source}>{source}</strong>
+          {severity && <span className="inbox-severity">{severity}</span>}
           {entry.count > 1 && (
             <span title={t("inbox.repeated", { count: entry.count })}>×{entry.count}</span>
           )}

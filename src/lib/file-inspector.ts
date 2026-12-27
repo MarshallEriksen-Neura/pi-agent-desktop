@@ -102,16 +102,20 @@ function admit(tabs: InspectorTab[], tab: InspectorTab): InspectorTab[] {
   return merged.length > MAX_TABS ? merged.slice(merged.length - MAX_TABS) : merged;
 }
 
-export const useFileInspector = create<FileInspectorStore>((set, get) => ({
+export const initialInspectorState = {
   open: false,
-  segment: "task",
+  segment: "task" as const,
   focusSection: null,
-  tabs: [],
+  tabs: [] as InspectorTab[],
   activePath: null,
-  view: "source",
+  view: "source" as const,
   follow: true,
   missed: 0,
   latest: null,
+};
+
+export const useFileInspector = create<FileInspectorStore>((set, get) => ({
+  ...initialInspectorState,
 
   openTab: ({ path, toolCallId, kind, sinceAt }) =>
     set((s) => {

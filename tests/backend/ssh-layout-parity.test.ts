@@ -23,6 +23,7 @@ test("SSH targets use the same editor and chat layout predicates as local target
   );
   assert.ok(!page.includes("workMode || remoteMode"));
   assert.ok(!page.includes("effectiveWorkMode"));
+  assert.match(page, /const showSubagent = subagentOpen && showAgent && !showInspector;/);
   assert.ok(
     !page.includes("useUI.setState({ zenMode: false })"),
     "switching to SSH must not reset a target-independent layout mode",

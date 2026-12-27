@@ -21,6 +21,8 @@ import { useT } from "@/lib/i18n";
 import { isLongText, longTextPreview, longTextStats } from "@/lib/long-text";
 import { useMessageActions } from "@/lib/pi/message-actions";
 import { useSessions } from "@/lib/pi/sessions";
+import { useWorkspace } from "@/lib/workspace";
+import { workspaceTargetIdFor } from "@/lib/workspace-target";
 import {
   argPath,
   mcpAuthCompleteExample,
@@ -45,6 +47,15 @@ import { DiffStatBadge } from "./DiffStatBadge";
 import { ImageLightbox } from "./ImageLightbox";
 import { LongTextModal } from "./LongTextModal";
 import { useChat, type ChatMessage } from "@/lib/pi/chat";
+import {
+  Reasoning,
+  ReasoningContent,
+  ReasoningTrigger,
+} from "./ai-elements/Reasoning";
+import { Tool as ElementsTool } from "./ai-elements/Tool";
+
+// Temporary visual trial switch. Set false to restore the original Pi rows.
+const USE_AI_ELEMENTS_CHAT_PARTS = true;
 
 // Lazy: keeps streamdown + shiki out of the route's First Load JS.
 const StreamdownRenderer = dynamic(
@@ -704,16 +715,15 @@ function PlanToolRow({
  * Branching on the tool *name* rather than inside one component keeps the store
  * subscription off the ordinary rows, and the branch is stable for a given call.
  */
-function ToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }) {
-  const remoteMode = useSessions((state) => state.executionBinding.kind === "ssh");
+function LegacyToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }) {
   if (isSubagentTool(tool.name)) {
     return <SubagentToolRow tool={tool} animateIn={animateIn} />;
   }
   if (EDIT_TOOL.test(tool.name)) {
-    return <EditToolRow tool={tool} animateIn={animateIn} remoteMode={remoteMode} />;
+    return <EditToolRow tool={tool} animateIn={animateIn} />;
   }
   if (toolKind(tool.name) === "read") {
-    return <ReadToolRow tool={tool} animateIn={animateIn} remoteMode={remoteMode} />;
+    return <ReadToolRow tool={tool} animateIn={animateIn} />;
   }
   return (
     <ActivityLine
@@ -723,6 +733,29 @@ function ToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }
       detail={toolDetail(tool.args)}
       animateIn={animateIn}
     />
+  );
+}
+
+/**
+ * AI Elements-style tool shell used for the trial. The existing specialized
+ * rows remain inside the content area so file, diff, and subagent interactions
+ * keep working and can be restored as the default without losing code.
+ */
+function ToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }) {
+  if (!USE_AI_ELEMENTS_CHAT_PARTS) {
+    return <LegacyToolRow tool={tool} animateIn={animateIn} />;
+  }
+  const specialized = isSubagentTool(tool.name) || EDIT_TOOL.test(tool.name) || toolKind(tool.name) === "read";
+  return (
+    <ElementsTool tool={tool}>
+      {specialized ? (
+        <LegacyToolRow tool={tool} animateIn={animateIn} />
+      ) : (
+        <div className="ai-elements-tool-detail">
+          {toolDetail(tool.args) || "No additional details"}
+        </div>
+      )}
+    </ElementsTool>
   );
 }
 
@@ -737,25 +770,24 @@ function ToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }
 function useFileRow(
   tool: ChatToolCall,
   kind: "read" | "edit",
-  disabled = false,
   fallbackPath?: string,
 ) {
   const t = useT();
-  const path = useMemo(() => {
-    const raw =
-      argPath(
-        typeof tool.args === "object" && tool.args !== null
-          ? (tool.args as Record<string, unknown>)
-          : {},
-      ) ?? fallbackPath;
-    return raw ? normPath(raw) : undefined;
-  }, [tool.args, fallbackPath]);
+  const binding = useSessions((s) => s.executionBinding);
+  const targetId = useWorkspace((s) => s.targetId);
+  const root = useWorkspace((s) => s.root);
+  const raw = argPath(
+    typeof tool.args === "object" && tool.args !== null
+      ? (tool.args as Record<string, unknown>)
+      : {},
+  ) ?? fallbackPath;
+  const path = raw ? normPath(raw, binding.kind === "ssh" ? binding.remoteCwd : root) : undefined;
 
   const active = useFileInspector(
     (s) => s.open && path !== undefined && s.activePath === path,
   );
 
-  if (!path || disabled) return undefined;
+  if (!path || targetId !== workspaceTargetIdFor(binding)) return undefined;
   return {
     active,
     label: t("inspector.open", { file: relPath(path) }),
@@ -776,13 +808,11 @@ function useFileRow(
 function ReadToolRow({
   tool,
   animateIn,
-  remoteMode,
 }: {
   tool: ChatToolCall;
   animateIn: boolean;
-  remoteMode: boolean;
 }) {
-  const row = useFileRow(tool, "read", remoteMode);
+  const row = useFileRow(tool, "read");
   return (
     <ActivityLine
       status={tool.status}
@@ -809,17 +839,16 @@ function ReadToolRow({
 function EditToolRow({
   tool,
   animateIn,
-  remoteMode,
 }: {
   tool: ChatToolCall;
   animateIn: boolean;
-  remoteMode: boolean;
 }) {
   const t = useT();
+  const remoteMode = useSessions((s) => s.executionBinding.kind === "ssh");
   const liveStat = useToolDiffStat(tool.id);
   const stat = liveStat ?? tool.diffStat;
   const recordedDiff = useFileDiff(tool.id);
-  const row = useFileRow(tool, "edit", remoteMode, recordedDiff?.path);
+  const row = useFileRow(tool, "edit", recordedDiff?.path);
   const changed = stat && (stat.added > 0 || stat.removed > 0);
   // the preview opens the file as it is on disk now, so it only shows once the
   // write has landed — not while the call is still running
@@ -1100,7 +1129,7 @@ const errorActionStyle: React.CSSProperties = {
   cursor: "pointer",
 };
 
-function ThinkingBlock({ text, done }: { text: string; done: boolean }) {
+function LegacyThinkingBlock({ text, done }: { text: string; done: boolean }) {
   const [open, setOpen] = useState(false);
   const t = useT();
   return (
@@ -1153,5 +1182,18 @@ function ThinkingBlock({ text, done }: { text: string; done: boolean }) {
         </div>
       </CollapsibleContent>
     </Collapsible>
+  );
+}
+
+/** AI Elements-style reasoning shell. Legacy ThinkingBlock remains above. */
+function ThinkingBlock({ text, done }: { text: string; done: boolean }) {
+  if (!USE_AI_ELEMENTS_CHAT_PARTS) {
+    return <LegacyThinkingBlock text={text} done={done} />;
+  }
+  return (
+    <Reasoning isStreaming={!done} defaultOpen>
+      <ReasoningTrigger />
+      <ReasoningContent>{text}</ReasoningContent>
+    </Reasoning>
   );
 }

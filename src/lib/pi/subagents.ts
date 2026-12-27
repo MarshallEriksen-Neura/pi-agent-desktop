@@ -1,8 +1,9 @@
 "use client";
 
 import { create } from "zustand";
-import { getPiClient } from "./client";
-import { getActiveTaskId, useTaskContext } from "./task-context";
+import { onAnyTaskEvent } from "./client";
+import { useSessions } from "./sessions";
+import { workspaceTargetIdFor, type WorkspaceTargetId } from "@/lib/workspace-target";
 import type { PiEvent } from "./protocol";
 import {
   asyncStateToStatus,
@@ -459,8 +460,8 @@ export const useSubagents = create<SubagentStore>((set, get) => ({
     if (get().bridged) return;
     set({ bridged: true });
 
-    /** toolCallIds we recognized at start — updates for anything else are ignored */
-    const owned = new Set<string>();
+    // Capture the host before the user can switch away from this call.
+    const owned = new Map<string, WorkspaceTargetId>();
     /**
      * Worker count declared in the tool args. Chain mode appends to `results[]`
      * as steps finish, so `results.length` is the progress numerator, never the
@@ -468,12 +469,13 @@ export const useSubagents = create<SubagentStore>((set, get) => ({
      */
     const declaredTotal = new Map<string, number>();
 
-    /** the tool-call handlers, bound per pi process (see `bind` at the end) */
     const onAgentStart = () => get().clearFinished();
 
-    const onToolStart = (e: PiEvent) => {
+    const onToolStart = (taskId: string, e: PiEvent) => {
       if (e.type !== "tool_execution_start" || !isSubagentTool(e.toolName)) return;
-      owned.add(e.toolCallId);
+      const { sessions, executionBinding } = useSessions.getState();
+      const binding = sessions.find((s) => s.id === taskId)?.executionBinding ?? executionBinding;
+      owned.set(e.toolCallId, workspaceTargetIdFor(binding));
       const seeded = seedFromArgs(e.args, e.toolCallId, Date.now());
       if (seeded.length > 0) {
         declaredTotal.set(e.toolCallId, seeded.length);
@@ -526,10 +528,11 @@ export const useSubagents = create<SubagentStore>((set, get) => ({
         ]);
       }
 
-      if (asyncPollers.has(toolCallId)) return; // already watching this run
+      const targetId = owned.get(toolCallId);
+      if (!targetId || asyncPollers.has(toolCallId)) return;
       asyncPollers.set(
         toolCallId,
-        pollAsyncRun(asyncDir, (status) => get().syncAsyncRun(toolCallId, status))
+        pollAsyncRun(asyncDir, (status) => get().syncAsyncRun(toolCallId, status), targetId)
       );
     };
 
@@ -665,8 +668,8 @@ export const useSubagents = create<SubagentStore>((set, get) => ({
 
     const onToolEnd = (e: PiEvent) => {
       if (e.type !== "tool_execution_end" || !owned.has(e.toolCallId)) return;
-      owned.delete(e.toolCallId);
       absorb(e.toolCallId, e.result, e.isError === true);
+      owned.delete(e.toolCallId);
       declaredTotal.delete(e.toolCallId); // after absorb — it reads the total
       // A worker still marked running after the call ended never reported a
       // terminal exitCode — settle it rather than spinning forever. Detached
@@ -684,32 +687,12 @@ export const useSubagents = create<SubagentStore>((set, get) => ({
       }));
     };
 
-    /**
-     * Subscribe to one conversation's pi process.
-     *
-     * Each conversation runs its own pi process, keyed by task id — so the
-     * default client this used to listen on belongs to no conversation at all,
-     * and no subagent event ever arrived. Bindings for previously seen tasks are
-     * deliberately kept rather than swapped out: a subagent launched in a
-     * background conversation must keep being tracked while you look at another
-     * one. Cards are keyed by toolCallId, so a row only ever resolves its own
-     * call and the shared store cannot cross conversations.
-     */
-    const bound = new Set<string>();
-    const bind = (taskId: string) => {
-      if (bound.has(taskId)) return;
-      bound.add(taskId);
-      const client = getPiClient(taskId);
-      client.on("agent_start", onAgentStart);
-      client.on("tool_execution_start", onToolStart);
-      client.on("tool_execution_update", onToolUpdate);
-      client.on("tool_execution_end", onToolEnd);
-    };
-
-    bind(getActiveTaskId());
-    useTaskContext.subscribe((s, prev) => {
-      if (s.activeTaskId !== prev.activeTaskId) bind(s.activeTaskId);
-    });
+    // Reopening an idle SSH session can create a new client with the same task id.
+    // The cross-task bus follows that replacement as well as background clients.
+    onAnyTaskEvent("agent_start", onAgentStart);
+    onAnyTaskEvent("tool_execution_start", onToolStart);
+    onAnyTaskEvent("tool_execution_update", (_, e) => onToolUpdate(e));
+    onAnyTaskEvent("tool_execution_end", (_, e) => onToolEnd(e));
   },
 
   focus: (id) => set({ focusedId: id }),

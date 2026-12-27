@@ -92,6 +92,13 @@
   color: var(--text-secondary);
 }
 .inbox-icon[data-unread="true"] { color: var(--accent); background: var(--accent-muted); }
+.inbox-row[data-kind="warning"] { --inbox-tone: var(--warning); }
+.inbox-row[data-kind="error"] { --inbox-tone: var(--danger); }
+.inbox-row[data-kind="warning"] .inbox-icon, .inbox-row[data-kind="error"] .inbox-icon {
+  color: var(--inbox-tone);
+  background: color-mix(in srgb, var(--inbox-tone) 14%, var(--bg-base));
+}
+.inbox-meta .inbox-severity { flex-shrink: 0; color: var(--text-primary); }
 .inbox-meta {
   display: flex;
   align-items: center;

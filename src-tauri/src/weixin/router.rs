@@ -173,11 +173,7 @@ pub(super) fn normalized_interaction_choice(text: &str) -> Option<usize> {
 
 impl Router {
     fn interaction_copy(&self) -> interaction::Copy {
-        self.binding
-            .replies
-            .interaction
-            .clone()
-            .unwrap_or_else(|| interaction::Copy::for_locale(self.binding.replies.local == "本地"))
+        interaction::Copy::from_replies(&self.binding.replies)
     }
 
     fn current_question(&self) -> Option<(i64, String, interaction::Question)> {

@@ -133,7 +133,7 @@ test("pathless edit rows open the diff recovered from their result", () => {
 
   assert.ok(row.includes("useFileDiff(tool.id)"), "the row must observe its recorded diff");
   assert.ok(
-    row.includes('useFileRow(tool, "edit", remoteMode, recordedDiff?.path)'),
+    row.includes('useFileRow(tool, "edit", recordedDiff?.path)'),
     "the recorded result path must make a pathless edit row openable",
   );
 });

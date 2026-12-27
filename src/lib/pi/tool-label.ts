@@ -102,8 +102,8 @@ export function argCommand(args: Record<string, unknown>): string | undefined {
 }
 
 /** normalize to the workspace key style (forward slashes, absolute in Tauri) */
-export function normPath(raw: string): string {
-  const root = (useWorkspace.getState().root ?? "").replace(/\\/g, "/");
+export function normPath(raw: string, cwd = useWorkspace.getState().root): string {
+  const root = (cwd ?? "").replace(/\\/g, "/");
   let p = raw.replace(/\\/g, "/");
   const absolute = /^[a-zA-Z]:\//.test(p) || p.startsWith("/");
   if (!absolute && root) p = root.replace(/\/+$/, "") + "/" + p.replace(/^\.\//, "");

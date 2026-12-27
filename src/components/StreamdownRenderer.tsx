@@ -2,6 +2,9 @@
 
 import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
+import { cjk } from "@streamdown/cjk";
+import { math } from "@streamdown/math";
+import { mermaid } from "@streamdown/mermaid";
 
 interface StreamdownRendererProps {
   text: string;
@@ -15,7 +18,10 @@ interface StreamdownRendererProps {
  */
 export function StreamdownRenderer({ text, animating }: StreamdownRendererProps) {
   return (
-    <Streamdown isAnimating={animating} plugins={{ code }}>
+    <Streamdown
+      isAnimating={animating}
+      plugins={{ code, mermaid, math, cjk }}
+    >
       {text}
     </Streamdown>
   );

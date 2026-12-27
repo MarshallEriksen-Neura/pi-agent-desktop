@@ -147,6 +147,14 @@ interface WorkspaceStore {
  */
 const fs = () => workspaceFsFor(useWorkspace.getState().targetId);
 
+// A bare path is valid only until the next host/project switch, even if the
+// user switches back before a slow SSH request finishes.
+let workspaceRevision = 0;
+export function workspaceReadGuard() {
+  const revision = workspaceRevision;
+  return () => revision === workspaceRevision;
+}
+
 export const useWorkspace = create<WorkspaceStore>((set, get) => ({
   root: null,
   targetId: LOCAL_WORKSPACE_TARGET,
@@ -171,6 +179,8 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
       entries: {},
       expanded: {},
       docs: {},
+      docHashes: {},
+      conflicts: {},
       loadError: null,
     });
     useUI.getState().setActiveFile("");
@@ -372,6 +382,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
     // images are fetched as base64 by the ImageViewer — no text doc to load
     if (isImageFile(path)) return true;
     if (get().docs[path] !== undefined) return true;
+    const current = workspaceReadGuard();
     try {
       const port = fs();
       // On a target that supports it, the read also yields the token a later write has
@@ -379,6 +390,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
       // lose whichever change landed first with nothing to say it happened.
       if (supportsHashedWrites(port)) {
         const { content, hash } = await port.readFileHashed(path);
+        if (!current()) return false;
         set((s) => ({
           docs: { ...s.docs, [path]: content },
           docHashes: { ...s.docHashes, [path]: hash },
@@ -386,23 +398,28 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
         return true;
       }
       const content = await port.readFile(path);
+      if (!current()) return false;
       set((s) => ({ docs: { ...s.docs, [path]: content } }));
       return true;
     } catch (e) {
+      if (!current()) return false;
       set({ loadError: e instanceof Error ? e.message : String(e) });
       return false;
     }
   },
 
   openFile: async (path) => {
-    if (!(await get().ensureDoc(path))) return; // don't open a file we couldn't read
+    const current = workspaceReadGuard();
+    if (!(await get().ensureDoc(path)) || !current()) return;
     useUI.getState().setActiveFile(path);
   },
 
   reloadFile: async (path) => {
     if (get().mock || isImageFile(path)) return;
+    const current = workspaceReadGuard();
     try {
       const content = await fs().readFile(path);
+      if (!current()) return;
       set((s) => ({ docs: { ...s.docs, [path]: content } }));
     } catch {
       // binary / deleted / unreadable — keep whatever we had
@@ -412,8 +429,10 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
   refreshDir: async (path) => {
     const { mock, entries } = get();
     if (mock || !entries[path]) return; // only refresh dirs already listed
+    const current = workspaceReadGuard();
     try {
       const children = await fs().listDir(path);
+      if (!current()) return;
       set((s) => ({ entries: { ...s.entries, [path]: children } }));
     } catch {
       // tree stays as-is on failure
@@ -594,6 +613,10 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
     }
   },
 }));
+
+useWorkspace.subscribe((state, previous) => {
+  if (state.targetId !== previous.targetId || state.root !== previous.root) workspaceRevision++;
+});
 
 /** Display name of a project root — its last path segment. */
 export function projectName(root: string | null): string {

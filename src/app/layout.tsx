@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Cormorant_Garamond } from "next/font/google";
 import "./globals.css";
 import "streamdown/styles.css";
+import "katex/dist/katex.min.css";
 import { AppShell } from "@/components/AppShell";
 import { BootScreen } from "@/components/BootScreen";
 import { GlobalErrorBoundary } from "@/components/GlobalErrorBoundary";

@@ -20,6 +20,8 @@ import { AnimatePresence, motion } from "motion/react";
 import { ExternalLink, Pin, PinOff, X } from "lucide-react";
 import { useUI } from "@/lib/store";
 import { useWorkspace } from "@/lib/workspace";
+import { isImageFile } from "@/lib/image-files";
+import { ImageViewer } from "./ImageViewer";
 import { useFileDiffs } from "@/lib/pi/file-diffs";
 import { useActiveTab, useFileInspector } from "@/lib/file-inspector";
 import { relPath } from "@/lib/pi/tool-label";
@@ -49,6 +51,7 @@ export function FileInspector() {
   const layoutMode = useUI((s) => s.layoutMode);
   const diff = useFileDiffs((s) => (tab?.toolCallId ? s.diffs[tab.toolCallId] : undefined));
   const doc = useWorkspace((s) => (tab ? s.docs[tab.path] : undefined));
+  const [failedTab, setFailedTab] = useState<typeof tab>();
   const [jump, setJump] = useState<{ line: number; nonce: number } | undefined>();
 
   const showDiff = view === "diff" && diff !== undefined;
@@ -83,8 +86,13 @@ export function FileInspector() {
   // the text is only needed by the source view, so it is fetched when that view
   // is the one showing — and without touching what the editor has open
   useEffect(() => {
-    if (!tab || showDiff || doc !== undefined) return;
-    void useWorkspace.getState().ensureDoc(tab.path);
+    if (!tab || showDiff || doc !== undefined || isImageFile(tab.path)) return;
+    let active = true;
+    setFailedTab(undefined);
+    void useWorkspace.getState().ensureDoc(tab.path).then((ok) => {
+      if (active && !ok) setFailedTab(tab);
+    });
+    return () => { active = false; };
   }, [tab, showDiff, doc]);
 
   /* Esc closes the column — handled by `InspectorColumn`, which owns the frame, so
@@ -197,8 +205,12 @@ export function FileInspector() {
       >
         {showDiff ? (
           <DiffBody diff={diff} onViewSource={viewSource} />
+        ) : isImageFile(tab.path) ? (
+          <ImageViewer path={tab.path} />
         ) : doc !== undefined ? (
           <SourceBody text={doc} changed={changed} jump={jump} />
+        ) : failedTab === tab ? (
+          <Placeholder text={t("inspector.readFailed")} />
         ) : (
           <Placeholder
             text={

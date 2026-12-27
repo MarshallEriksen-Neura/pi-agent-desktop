@@ -225,6 +225,7 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
   const [importOpen, setImportOpen] = useState(false);
   const file = scope === "global" ? mcp.global : mcp.project;
   const configPath = file.path || (mcp.remote ? t("mcp.remoteChecking") : scope === "global" ? "~/.pi/agent/mcp.json" : ".pi/mcp.json");
+  const otherConfigCount = mcp.adapter?.otherConfigPaths.length ?? 0;
   const servers = useMemo(() => Object.entries(file.data?.mcpServers ?? {}), [file.data]);
 
   useEffect(() => {
@@ -247,10 +248,6 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
   const openRaw = () => {
     setRaw(editorContent(file));
     setRawOpen((value) => !value);
-  };
-  const saveRaw = async () => {
-    await mcp.setRaw(scope, raw);
-    if (!store.getState().lastError) setRawOpen(false);
   };
   const discover = async () => {
     setImportOpen(true);
@@ -286,7 +283,7 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
         </button>
       </div>
 
-      {!mcp.adapter.installed && (
+      {mcp.adapter?.installed === false && (
         <div
           style={{
             marginTop: 14,
@@ -302,30 +299,31 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
           <span style={{ flex: 1, fontSize: 13, color: INK.ink700, lineHeight: 1.45 }}>
             {t(mcp.remote ? "mcp.remoteManualSetup" : "mcp.adapterMissing")}
           </span>
-          <button
-            type="button"
-            onClick={() => mcp.installAdapter()}
-            disabled={mcp.busy || mcp.remote}
-            title={mcp.remote ? t("mcp.remoteManualSetup") : undefined}
-            style={{
-              flexShrink: 0,
-              border: "none",
-              borderRadius: 99,
-              padding: "6px 14px",
-              background: SEAL.muted,
-              color: INK.ink700,
-              fontFamily: SANS,
-              fontSize: 12.5,
-              fontWeight: 600,
-              cursor: mcp.busy ? "wait" : "pointer",
-            }}
-          >
-            {mcp.busy ? t("mcp.installing") : t("mcp.install")}
-          </button>
+          {!mcp.remote && (
+            <button
+              type="button"
+              onClick={() => mcp.installAdapter()}
+              disabled={mcp.busy}
+              style={{
+                flexShrink: 0,
+                border: "none",
+                borderRadius: 99,
+                padding: "6px 14px",
+                background: SEAL.muted,
+                color: INK.ink700,
+                fontFamily: SANS,
+                fontSize: 12.5,
+                fontWeight: 600,
+                cursor: mcp.busy ? "wait" : "pointer",
+              }}
+            >
+              {mcp.installingAdapter ? t("mcp.installing") : t("mcp.install")}
+            </button>
+          )}
         </div>
       )}
 
-      {mcp.adapter.otherConfigPaths.length > 0 && (
+      {otherConfigCount > 0 && (
         <div
           style={{
             marginTop: 10,
@@ -338,7 +336,7 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
           }}
         >
           <Info size={13} style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>{t("mcp.otherSources", { count: mcp.adapter.otherConfigPaths.length })}</span>
+          <span>{t("mcp.otherSources", { count: otherConfigCount })}</span>
         </div>
       )}
 
@@ -574,6 +572,7 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
           <textarea
             value={raw}
             onChange={(event) => setRaw(event.target.value)}
+            readOnly={mcp.busy}
             spellCheck={false}
             style={{
               display: "block",
@@ -611,7 +610,7 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
             </button>
             <button
               type="button"
-              onClick={saveRaw}
+              onClick={() => void mcp.setRaw(scope, raw)}
               disabled={mcp.busy || !mcp.loaded}
               style={{
                 border: "none",

@@ -16,7 +16,7 @@ import { Command } from "lucide-react";
 /**
  * pi extension UI requests rendered with Appica UI primitives:
  *   confirm/select/input/editor → Dialog styled as an iOS sheet,
- *   notify → info goes to the drawer, warnings and errors appear as toasts.
+ *   notify → notification history, with toasts for warnings and errors.
  */
 export function ExtensionSheet() {
   const queue = useExtUi((s) => s.queue);

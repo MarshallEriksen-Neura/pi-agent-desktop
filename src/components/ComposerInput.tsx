@@ -210,14 +210,10 @@ export function ComposerInput({
     if (!textarea) return;
 
     const lineHeight = 20;
-    const verticalPadding = 54; // 14px top + 40px bottom (matches textarea style)
     textarea.style.height = "auto";
-    const measuredLines = Math.max(
-      2,
-      Math.ceil((textarea.scrollHeight - verticalPadding) / lineHeight)
-    );
+    const measuredLines = Math.max(2, Math.ceil(textarea.scrollHeight / lineHeight));
     const visibleLines = Math.min(6, measuredLines);
-    textarea.style.height = `${visibleLines * lineHeight + verticalPadding}px`;
+    textarea.style.height = `${visibleLines * lineHeight}px`;
     setTextareaOverflowing(measuredLines > visibleLines);
   }, [draft]);
 
@@ -523,13 +519,15 @@ export function ComposerInput({
           rows={2}
           className="composer-textarea"
           style={{
+            display: "block",
             width: "100%",
+            marginTop: 14,
             // room for the send button, plus Stop next to it while streaming
-            padding: `14px ${(streaming || retrying ? 90 : 52) + (showLongEditor ? 38 : 0)}px 40px 14px`,
+            padding: `0 ${(streaming || retrying ? 90 : 52) + (showLongEditor ? 38 : 0)}px 0 14px`,
             border: "none",
             outline: "none",
             background: "transparent",
-            borderRadius: 16,
+            overflowY: "auto",
             fontSize: 13.5,
             lineHeight: "20px",
             color: "var(--text-primary)",
@@ -663,16 +661,11 @@ export function ComposerInput({
           )}
         </div>
 
-        {/* Bottom controls — model + thinking pickers (left), delivery mode /
-            char count (right). The row does not wrap (it is anchored to the
-            composer's bottom edge), so the left cluster absorbs any squeeze by
-            truncating the model name rather than overflowing the send button. */}
+        {/* Keep the controls in flow, outside the textarea's scrollable area. */}
         <div
           style={{
-            position: "absolute",
-            bottom: 10,
-            left: 10,
-            right: 52,
+            margin: "6px 52px 10px 10px",
+            minHeight: 24,
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",

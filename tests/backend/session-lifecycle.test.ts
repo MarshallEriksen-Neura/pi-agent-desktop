@@ -360,6 +360,7 @@ test("remote history refreshes missing write versions before trash and restore w
   let legacyOnly = true;
   const writes: RemoteSessionsRequest[] = [];
   configureBrowserBackend({
+    sessionRepository: { listTrash: async () => [] },
     remoteProfiles: {
       remoteSessions: async (_id: string, _rev: number, request: RemoteSessionsRequest) => {
         const reply = { ok: true, serverId: "server" };
@@ -411,6 +412,90 @@ test("remote history refreshes missing write versions before trash and restore w
     await state.refreshRemoteHistory();
     assert.deepEqual(writes.map((request) => request.operation), ["trash", "restore"]);
     assert.equal(useSessions.getState().trashedSessions.length, 0);
+  } finally {
+    useSessions.setState(previous);
+    resetBackendContainerForTests();
+  }
+});
+
+test("remote history recycles an orphaned desktop copy only after an exact server lookup", async () => {
+  const previous = useSessions.getState();
+  const binding = {
+    kind: "ssh" as const, profileId: "orphan-test", profileRevision: 1, hostAlias: "host",
+    remoteCwd: "/srv/app", launcherProtocolVersion: 1, expectedServerId: "server",
+  };
+  const scope = executionScopeKey(binding, "");
+  const orphan: ChatSessionMeta = {
+    id: "cached", authoritySessionId: "former-session", name: "", preview: "",
+    createdAt: 1, updatedAt: 2, sessionPath: "/srv/pi/session.jsonl", projectRoot: scope,
+    executionBinding: binding, remoteServerId: "server",
+  };
+  const oldTrash = {
+    id: "already-trashed", name: "On the server", preview: "", createdAt: 1, updatedAt: 2,
+    trashed: true, deletedAt: 2, version: "a".repeat(64), metadataVersion: "b".repeat(64),
+  };
+  let lookup = "sessionNotFound";
+  let cached = true;
+  const calls: RemoteSessionsRequest[] = [];
+  const localTrash = {
+    ...orphan, remoteServerId: undefined, tombstoneId: 1, sessionId: orphan.id,
+    targetKey: "ssh:orphan-test", deletedAt: 10,
+  };
+  configureBrowserBackend({
+    sessionRepository: {
+      list: async () => cached ? [{ ...orphan, remoteServerId: undefined }] : [],
+      listTrash: async () => cached ? [] : [localTrash],
+      delete: async (requestScope: { projectRoot: string; targetKey: string }, id: string) => {
+        assert.deepEqual(requestScope, { projectRoot: scope, targetKey: "ssh:orphan-test" });
+        assert.equal(id, orphan.id);
+        cached = false;
+      },
+      restoreTrash: async () => { cached = true; },
+    },
+    remoteProfiles: {
+      remoteSessions: async (_id: string, _rev: number, request: RemoteSessionsRequest) => {
+        calls.push(request);
+        assert.equal(request.expectedServerId, "server");
+        assert.equal("cwd" in request && request.cwd, binding.remoteCwd);
+        if (request.operation === "sync") {
+          return { ok: true, serverId: "server", changes: [], removedIds: [] };
+        }
+        assert.equal(request.operation, "activate");
+        if (request.operation !== "activate") throw new Error("unexpected mutation");
+        assert.equal(request.sessionId, orphan.authoritySessionId);
+        if (lookup === "exists") {
+          return { ok: true, serverId: "server", session: { ...oldTrash, id: orphan.authoritySessionId, trashed: false }, resumePath: orphan.sessionPath };
+        }
+        throw new Error(lookup);
+      },
+    },
+  } as unknown as BackendPorts);
+  useSessions.setState({
+    executionBinding: binding, projectRoot: scope, remoteServerId: "server",
+    remoteRecords: [oldTrash], sessions: [orphan], activeId: null,
+    trashedSessions: [{ ...localTrash, remoteServerId: "server", tombstoneId: -1, sessionId: oldTrash.id }],
+    trashLoaded: true,
+  });
+  try {
+    const state = useSessions.getState();
+    for (const outcome of ["remoteSessionsTransport", "exists"]) {
+      lookup = outcome;
+      await state.deleteSession(orphan.id);
+      assert.equal(cached, true);
+      assert.equal(useSessions.getState().sessions[0]?.id, orphan.id);
+    }
+
+    lookup = "sessionNotFound";
+    await state.deleteSession(orphan.id);
+    assert.equal(cached, false);
+    assert.equal(useSessions.getState().sessions.length, 0);
+    assert.deepEqual(useSessions.getState().trashedSessions.map((row) => row.tombstoneId), [-1, 1]);
+    assert.equal(calls.filter((request) => request.operation === "activate").length, 3);
+
+    await state.restoreTrashedSession(1, localTrash);
+    assert.equal(cached, true);
+    assert.equal(useSessions.getState().sessions[0]?.id, orphan.id);
+    assert.deepEqual(useSessions.getState().trashedSessions.map((row) => row.tombstoneId), [-1]);
   } finally {
     useSessions.setState(previous);
     resetBackendContainerForTests();

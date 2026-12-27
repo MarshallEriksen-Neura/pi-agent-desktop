@@ -878,7 +878,9 @@ async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
     }
     if (!getChatStore(meta.id).getState().streaming) await hydrateNativeTranscript(updated, epoch, cacheError);
   } catch (error) {
-    if (current()) showRemoteHistoryError(error);
+    if (current()) showRemoteHistoryError(errorText(error) === "sessionNotFound"
+      ? t("session.remoteHistoryMissing")
+      : error);
   }
 }
 
@@ -1171,8 +1173,8 @@ function remoteTrashRows(
   binding: ExecutionBinding,
   serverId: string,
 ): TrashedSessionMeta[] {
-  const existing = new Map(state.trashedSessions.map((row) => [row.sessionId, row]));
-  return records.filter((row) => row.trashed).map((row) => {
+  const existing = new Map(state.trashedSessions.filter((row) => row.tombstoneId < 0).map((row) => [row.sessionId, row]));
+  const remote = records.filter((row) => row.trashed).map((row) => {
     const prior = existing.get(row.id);
     return {
       ...row,
@@ -1188,6 +1190,7 @@ function remoteTrashRows(
       remoteMetadataVersion: row.metadataVersion,
     };
   });
+  return [...remote, ...state.trashedSessions.filter((row) => row.tombstoneId >= 0)];
 }
 
 function applyRemoteCatalog(
@@ -1265,6 +1268,57 @@ async function refreshRemoteCatalog(silent: boolean): Promise<void> {
     if (!silent) showRemoteHistoryError(error);
     throw error;
   }
+}
+
+async function recycleMissingRemoteCopy(target: ChatSessionMeta): Promise<boolean> {
+  const binding = target.executionBinding;
+  const generation = catalogScope;
+  const isListed = (state: SessionsStore) =>
+    state.remoteRecords?.some((row) => row.id === target.authoritySessionId);
+  if (binding?.kind !== "ssh" || !target.authoritySessionId ||
+      binding.expectedServerId !== target.remoteServerId || isListed(useSessions.getState())) return false;
+
+  const verifyCurrent = () => {
+    const state = useSessions.getState();
+    const row = state.sessions.find((item) => item.id === target.id);
+    if (generation !== catalogScope || state.projectRoot !== target.projectRoot ||
+        state.remoteServerId !== target.remoteServerId ||
+        !sameExecutionScope(binding, state.executionBinding) ||
+        !row || row.authoritySessionId !== target.authoritySessionId ||
+        !sameExecutionBinding(row.executionBinding, binding)) throw new Error("remoteSessionsTargetChanged");
+    if (liveTasks.has(target.id) || binding.remoteTaskPending || row.remoteBusy) throw new Error("sessionConflict");
+    return !isListed(state);
+  };
+
+  if (!verifyCurrent()) return false;
+  // The catalog is capped. Resolve the exact ID on the pinned server before
+  // recycling the cache. Activate is a lookup and also sees attachable tasks.
+  try {
+    const reply = await remoteSessionRequest(target, "activate");
+    if (!reply) throw new Error("remoteSessionsInvalidReply");
+    return false;
+  } catch (error) {
+    if (errorText(error) !== "sessionNotFound") throw error;
+  }
+  await flushSave(target.id);
+  if (!verifyCurrent()) return false;
+  if (dirtyTasks.has(target.id)) throw new Error(t("session.remoteCacheSaveFailed"));
+  // The SSH-scoped desktop repository recycles the cache row only.
+  await backendDelete(target);
+  return true;
+}
+
+async function loadCachedTrash(projectRoot: string, binding: ExecutionBinding): Promise<void> {
+  const generation = catalogScope;
+  const local = await backendListTrash(projectRoot, binding);
+  useSessions.setState((state) => {
+    if (generation !== catalogScope || state.projectRoot !== projectRoot ||
+        !sameExecutionScope(binding, state.executionBinding)) return state;
+    return {
+      trashedSessions: [...state.trashedSessions.filter((row) => row.tombstoneId < 0), ...local],
+      trashLoaded: true,
+    };
+  });
 }
 
 async function mutateRemoteHistory(
@@ -1665,9 +1719,12 @@ export const useSessions = create<SessionsStore>((set, get) => ({
   deleteSession: async (id) => {
     const target = get().sessions.find((x) => x.id === id);
     if (!target) return;
+    const generation = catalogScope;
+    let recycledLocally = !target.remoteServerId;
     try {
       if (target.remoteServerId) {
-        await mutateRemoteHistory(target, "trash");
+        recycledLocally = await recycleMissingRemoteCopy(target);
+        if (!recycledLocally) await mutateRemoteHistory(target, "trash");
         if (get().projectRoot !== target.projectRoot || get().remoteServerId !== target.remoteServerId) return;
       } else {
         await backendDelete(target);
@@ -1676,23 +1733,26 @@ export const useSessions = create<SessionsStore>((set, get) => ({
       if (target.remoteServerId) showRemoteHistoryError(error);
       return; // deletion failed — keep the row rather than lying about it
     }
+    if (generation !== catalogScope || get().projectRoot !== target.projectRoot) return;
     const wasActive = get().activeId === id;
+    if (wasActive) ++hydrationEpoch;
     set((s) => ({
       sessions: s.sessions.filter((x) => x.id !== id),
       ...(wasActive ? { activeId: null } : {}),
     }));
-    if (get().trashLoaded && !target.remoteServerId) {
+    disposeSessionTask(id);
+    if (get().trashLoaded && recycledLocally) {
       try {
-        await get().loadTrash();
+        await loadCachedTrash(target.projectRoot, target.executionBinding ?? LOCAL_EXECUTION_BINDING);
       } catch {
         // The conversation is already safely recycled; a stale trash badge can
         // refresh the next time the recycle bin opens.
       }
     }
 
-    disposeSessionTask(id);
-    if (target.remoteServerId) void get().refreshRemoteHistory(true);
-    if (!wasActive) return;
+    if (generation !== catalogScope || get().projectRoot !== target.projectRoot) return;
+    if (!recycledLocally) void get().refreshRemoteHistory(true);
+    if (!wasActive || get().activeId) return;
 
     const next = get().sessions[0];
     if (next?.remoteServerId || (next && get().remoteServerId)) {
@@ -1728,18 +1788,17 @@ export const useSessions = create<SessionsStore>((set, get) => ({
 
   loadTrash: async () => {
     const { projectRoot, executionBinding, remoteServerId } = get();
+    const loads = [loadCachedTrash(projectRoot, executionBinding)];
     if (executionBinding.kind === "ssh" && remoteServerId) {
-      await get().refreshRemoteHistory();
-      return;
+      loads.push(get().refreshRemoteHistory());
     }
-    const trashedSessions = await backendListTrash(projectRoot, executionBinding);
-    set({ trashedSessions, trashLoaded: true });
+    await Promise.all(loads);
   },
 
   restoreTrashedSession: async (tombstoneId, expected) => {
     const { projectRoot, executionBinding, remoteServerId } = get();
     const target = get().trashedSessions.find((session) => session.tombstoneId === tombstoneId);
-    if (remoteServerId || expected?.remoteServerId || tombstoneId < 0) {
+    if (expected?.remoteServerId || tombstoneId < 0) {
       if (!target?.remoteServerId || target.remoteServerId !== remoteServerId ||
           (expected && (expected.sessionId !== target.sessionId ||
             expected.remoteMetadataVersion !== target.remoteMetadataVersion))) {
@@ -1748,19 +1807,35 @@ export const useSessions = create<SessionsStore>((set, get) => ({
       await mutateRemoteHistory(target, "restore");
       return;
     }
+    if (!target || (expected && expected.sessionId !== target.sessionId)) return;
+    const generation = catalogScope;
     await backendRestoreTrash(projectRoot, executionBinding, tombstoneId);
     const [sessions, trashedSessions] = await Promise.all([
       backendList(projectRoot, executionBinding),
       backendListTrash(projectRoot, executionBinding),
     ]);
+    const current = get();
+    if (generation !== catalogScope || current.projectRoot !== projectRoot ||
+        current.remoteServerId !== remoteServerId ||
+        !sameExecutionScope(executionBinding, current.executionBinding)) return;
+    if (remoteServerId) {
+      const restored = sessions.find((row) => row.id === target.sessionId);
+      set({ trashedSessions: [...current.trashedSessions.filter((row) => row.tombstoneId < 0), ...trashedSessions] });
+      if (restored && current.remoteRecords && !current.sessions.some((row) => row.id === restored.id)) {
+        applyRemoteCatalog(current.remoteRecords, remoteServerId, [...current.sessions, restored]);
+      }
+      return;
+    }
     sessions.forEach((session) => setSessionTitle(session.id, session.name));
     set({ sessions, trashedSessions, trashLoaded: true });
   },
 
   purgeTrashedSession: async (tombstoneId) => {
     const { projectRoot, executionBinding } = get();
-    if (get().remoteServerId || tombstoneId < 0) return;
+    if (tombstoneId < 0) return;
+    const generation = catalogScope;
     await backendPurgeTrash(projectRoot, executionBinding, tombstoneId);
+    if (generation !== catalogScope) return;
     set((state) => ({
       trashedSessions: state.trashedSessions.filter(
         (session) => session.tombstoneId !== tombstoneId

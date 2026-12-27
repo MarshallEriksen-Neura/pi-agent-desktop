@@ -165,6 +165,9 @@ export function SessionTrashDialog({ open, onClose }: { open: boolean; onClose: 
                           <div style={ROW_TITLE} title={name}>{name}</div>
                           <div style={ROW_META}>
                             {new Date(session.deletedAt).toLocaleString()}
+                            {session.executionBinding?.kind === "ssh" && !session.remoteServerId && (
+                              <> · {t("trash.localCopy")}</>
+                            )}
                           </div>
                           {session.preview && (
                             <div style={ROW_PREVIEW} title={session.preview}>

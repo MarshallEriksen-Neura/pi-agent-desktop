@@ -18,7 +18,7 @@ import { getPiClient, onAnyTaskEvent } from "./client";
 import { useSessions } from "./sessions";
 import { getActiveTaskId, useTaskContext } from "./task-context";
 import { useUI } from "@/lib/store";
-import { useWorkspace } from "@/lib/workspace";
+import { useWorkspace, workspaceReadGuard } from "@/lib/workspace";
 import { workspaceTargetIdFor } from "@/lib/workspace-target";
 import { termBus, ansi } from "@/lib/terminal-bus";
 import { editorBus } from "@/lib/editor-bus";
@@ -28,7 +28,8 @@ import { diffStatFromArgs, diffStatFromResult, useDiffStats } from "./diff-stat"
 import { buildDiff, diffBodyFromResult, filePathFromResult, useFileDiffs } from "./file-diffs";
 import { isPlanTool, usePlan } from "./plan";
 import { useTurn } from "./turn";
-import { isFollowingAgent, useFileInspector } from "@/lib/file-inspector";
+import { initialInspectorState, isFollowingAgent, useFileInspector } from "@/lib/file-inspector";
+import { useSubagents } from "./subagents";
 import {
   BASH_TOOL,
   EDIT_TOOL,
@@ -41,6 +42,8 @@ import {
 interface ToolRec {
   kind: "edit" | "bash" | "other";
   path?: string;
+  isCurrent?: () => boolean;
+  cwd?: string | null;
   /** file content before the edit (undefined if it wasn't loaded in time) */
   oldText?: string;
   /**
@@ -161,6 +164,7 @@ let bridged = false;
 let bridgeUnlisteners: Array<() => void> = [];
 let recs = new Map<string, ToolRec>();
 let taskSwitchUnlisten: (() => void) | null = null;
+let workspaceUnlisten: (() => void) | null = null;
 let allTaskEditUnlisten: (() => void) | null = null;
 
 /** Subscribe the agent surfaces to a specific task's pi event stream. */
@@ -232,9 +236,13 @@ function bindAgentBridge(taskId: string) {
       // them as edits now so end-event metrics and patches are not discarded.
       rec.kind = "edit";
       rec.args = args;
+      const binding = taskBinding(taskId);
+      rec.cwd = binding.kind === "ssh" ? binding.remoteCwd : useWorkspace.getState().root;
+      const sameWorkspace = workspaceReadGuard();
+      rec.isCurrent = () => sameWorkspace() && getActiveTaskId() === taskId && workspaceMatchesTask(taskId);
       const raw = argPath(args);
       if (raw) {
-        rec.path = normPath(raw);
+        rec.path = normPath(raw, rec.cwd);
         const path = rec.path;
         const ws = useWorkspace.getState();
         const cached = ws.docs[path];
@@ -250,6 +258,7 @@ function bindAgentBridge(taskId: string) {
             }
             if (isFollowingAgent()) await ws.openFile(path);
             else await ws.ensureDoc(path);
+            if (!rec.isCurrent?.()) return;
             rec.oldText ??= useWorkspace.getState().docs[path];
             // the read leaves docs untouched when it fails, which is exactly
             // how a file pi is about to create reads here
@@ -354,6 +363,8 @@ function bindAgentBridge(taskId: string) {
     }
 
     if (rec.kind === "edit" && !e.isError) {
+      const current = rec.isCurrent;
+      if (!current?.()) return;
       const toolCallId = e.toolCallId;
       // Extension editors such as pi-hashline-edit-pro already return both their
       // operation metrics and a standard patch. Publish both before any workspace
@@ -366,7 +377,7 @@ function bindAgentBridge(taskId: string) {
       }
       const reportedBody = diffBodyFromResult(e.result);
       const reportedPath = filePathFromResult(e.result);
-      const path = rec.path ?? (reportedPath ? normPath(reportedPath) : undefined);
+      const path = rec.path ?? (reportedPath ? normPath(reportedPath, rec.cwd) : undefined);
       if (reportedBody && path) {
         useFileDiffs.getState().record(toolCallId, path, reportedBody, taskId);
         useFileInspector.getState().noteAgentEdit(path, toolCallId);
@@ -377,14 +388,17 @@ function bindAgentBridge(taskId: string) {
       if (!path) return;
       void (async () => {
         await rec.snapshot; // only disk fallback/highlighting waits for the pre-edit read
+        if (!current()) return;
         // a file pi created has no previous content, which is a diff against
         // empty — not an unknown one
         const oldText = rec.existedBefore === false ? "" : rec.oldText;
         const ws = useWorkspace.getState();
         await ws.reloadFile(path); // pull pi's write from disk
+        if (!current()) return;
         // Re-focus only while the surface is still chasing the agent. Pinned, the
         // user keeps the file they were reading.
         if (isFollowingAgent()) await ws.openFile(path);
+        if (!current()) return;
         void ws.refreshDir(parentDir(path)); // new files show up in the tree
         const newText = useWorkspace.getState().docs[path];
 
@@ -425,7 +439,9 @@ function bindAgentBridge(taskId: string) {
         const lines = changedLines(oldText, newText);
         if (lines.length === 0) return;
         // let the editor swap to the fresh doc before decorating it
-        setTimeout(() => editorBus.highlight({ path, lines }), 90);
+        setTimeout(() => {
+          if (current()) editorBus.highlight({ path, lines });
+        }, 90);
       })();
     }
   }));
@@ -458,10 +474,18 @@ export function initAgentBridge() {
 
   bindAgentBridge(getActiveTaskId());
 
+  // Inspector tabs and artifact paths belong to the workspace that opened them.
+  workspaceUnlisten = useWorkspace.subscribe((state, previous) => {
+    if (state.targetId === previous.targetId && state.root === previous.root) return;
+    useFileInspector.setState(initialInspectorState);
+    useSubagents.getState().focus(null);
+  });
+
   // Rebind whenever the focused conversation switches so the task strip and
   // terminal reflect the active task's tool events.
   taskSwitchUnlisten = useTaskContext.subscribe((s, prev) => {
     if (s.activeTaskId === prev.activeTaskId) return;
+    useSubagents.getState().focus(null);
     initPetBridge(s.activeTaskId);
     bindAgentBridge(s.activeTaskId);
   });
@@ -473,6 +497,8 @@ export function destroyAgentBridge() {
   allTaskEditUnlisten = null;
   taskSwitchUnlisten?.();
   taskSwitchUnlisten = null;
+  workspaceUnlisten?.();
+  workspaceUnlisten = null;
   while (bridgeUnlisteners.length > 0) bridgeUnlisteners.pop()?.();
   destroyPetBridge();
   bridged = false;

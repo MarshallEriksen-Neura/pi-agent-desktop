@@ -373,13 +373,14 @@ impl Form {
 
     pub(super) fn prompt(&self, draft: &Draft, zh: bool) -> String {
         match draft.stage {
+            Stage::Recommended if self.questions.len() == 1 => self.question(0, None, true, zh),
             Stage::Recommended => {
                 let answers = self.recommendations().expect("validated recommendations");
                 self.summary(&answers, true, zh)
             }
             Stage::Review => self.summary(&draft.answers, false, zh),
             Stage::Question { index, .. } => {
-                self.question(index, draft.answers[index].as_ref(), zh)
+                self.question(index, draft.answers[index].as_ref(), false, zh)
             }
         }
     }
@@ -412,24 +413,44 @@ impl Form {
                 "回「按推荐」采用，或回「逐项选」。",
                 "Reply “recommended” to use these answers, or “continue” to answer individually.",
             )
+        } else if self.questions.len() == 1 {
+            if answers[0].is_some() {
+                tr(
+                    zh,
+                    "回「提交」确认，或回「修改 1」重新选择。",
+                    "Reply “submit” to confirm or “edit 1” to change your answer.",
+                )
+            } else {
+                tr(
+                    zh,
+                    "回「继续填写」回答第 1 题。",
+                    "Reply “continue” to answer question 1.",
+                )
+            }
         } else if answers.iter().all(Option::is_some) {
             tr(
                 zh,
-                "回「提交」，或回「修改 2」修改第 2 题。",
-                "Reply “submit”, or “edit 2” to change answer 2.",
+                "回「提交」确认，或回「修改 题号」更改答案，例如「修改 2」。",
+                "Reply “submit” to confirm or “edit” followed by a question number, e.g. “edit 2”.",
             )
         } else {
             tr(
                 zh,
-                "回「继续填写」，或用「修改 2」前往第 2 题。",
-                "Reply “continue”, or use “edit 2” to open question 2.",
+                "回「继续填写」，或回「修改 题号」跳转到指定题目，例如「修改 2」。",
+                "Reply “continue” or “edit” followed by a question number, e.g. “edit 2”.",
             )
         };
         let _ = write!(output, "\n\n{hint}");
         output
     }
 
-    fn question(&self, index: usize, answer: Option<&Answer>, zh: bool) -> String {
+    fn question(
+        &self,
+        index: usize,
+        answer: Option<&Answer>,
+        offer_recommended: bool,
+        zh: bool,
+    ) -> String {
         let question = &self.questions[index];
         let count = self.questions.len();
         let heading = tr(zh, "问卷", "Questionnaire");
@@ -487,8 +508,8 @@ impl Form {
         } else if question.multi_select {
             tr(
                 zh,
-                "可多选，例如「1、3」。也可回「自填 内容」。",
-                "Reply with numbers such as “1,3”, or “custom your answer”.",
+                "可多选，用逗号分隔编号，也可回「自填 内容」。",
+                "Reply with comma-separated numbers or “custom your answer”.",
             )
         } else {
             tr(
@@ -497,7 +518,15 @@ impl Form {
                 "Reply with a number or option label, or “custom your answer”.",
             )
         };
-        let nav_hint = tr(zh, "上一步 · 查看答案", "back · review");
+        let nav_hint = if offer_recommended {
+            tr(
+                zh,
+                "回「按推荐」采用推荐选项。",
+                "Reply “recommended” to accept the recommendation.",
+            )
+        } else {
+            tr(zh, "上一步 · 查看答案", "back · review")
+        };
         let _ = write!(output, "\n\n{reply_hint}\n{nav_hint}");
         output
     }
@@ -561,8 +590,8 @@ impl Form {
             Some(Command::Edit(_)) | Some(Command::InvalidEdit) => {
                 return Action::Invalid(tr(
                     zh,
-                    "请回复有效的题号，例如「修改 2」。",
-                    "Use a valid question number, such as “edit 2”.",
+                    "请使用问卷中的题号，例如「修改 1」。",
+                    "Use a question number from the form, e.g. “edit 1”.",
                 ))
             }
             Some(Command::Submit) => {
@@ -579,16 +608,19 @@ impl Form {
                 }
             }
             None => {
-                let Stage::Question {
-                    index,
-                    back_to_review,
-                } = draft.stage
-                else {
-                    return Action::Invalid(tr(
-                        zh,
-                        "请使用消息中的回复方式。",
-                        "Reply using one of the instructions in the message.",
-                    ));
+                let (index, back_to_review) = match draft.stage {
+                    Stage::Recommended if self.questions.len() == 1 => (0, false),
+                    Stage::Question {
+                        index,
+                        back_to_review,
+                    } => (index, back_to_review),
+                    _ => {
+                        return Action::Invalid(tr(
+                            zh,
+                            "请使用消息中的回复方式。",
+                            "Reply using one of the instructions in the message.",
+                        ))
+                    }
                 };
                 let Some(answer) = self.questions[index].answer(text) else {
                     return Action::Invalid(tr(
@@ -626,6 +658,76 @@ mod tests {
             {"question": "哪些领域？","multiSelect":true,"options":[
                 {"label":"科技","recommended":true}, {"label":"商业"},{"label":"社交"}]}
         ]}))).unwrap().unwrap()
+    }
+
+    #[test]
+    fn single_recommendation_shows_all_options_and_reviews_before_submit() {
+        let form = Form::parse(&format!(
+            "{PREFIX}{}",
+            json!({"questions": [{
+                "header":"迁移范围", "question":"要迁移哪些内容？", "options":[
+                    {"label":"安全迁移（推荐）", "recommended":true},
+                    {"label":"同时试验新功能"}, {"label":"只启用现有开关"}
+                ]
+            }]})
+        ))
+        .unwrap()
+        .unwrap();
+        for zh in [true, false] {
+            let mut draft = form.draft();
+            let prompt = form.prompt(&draft, zh);
+            assert!(prompt.contains("1/1\n要迁移哪些内容？"));
+            assert!(prompt.contains(tr(zh, "1. 安全迁移（推荐）", "1. 安全迁移 (recommended)")));
+            assert!(prompt.contains("2. 同时试验新功能\n3. 只启用现有开关"));
+            assert!(prompt.contains(tr(zh, "按推荐", "recommended")));
+            assert_eq!(form.apply(&mut draft, "recommended", zh), Action::Prompt);
+            let review = form.prompt(&draft, zh);
+            assert!(review.contains("1. 迁移范围 · 安全迁移"));
+            assert!(review.contains(tr(zh, "修改 1", "edit 1")));
+            assert!(!review.contains(tr(zh, "修改 2", "edit 2")));
+            let Action::Invalid(reason) = form.apply(&mut draft, "edit 2", zh) else {
+                panic!()
+            };
+            assert!(reason.contains(tr(zh, "修改 1", "edit 1")));
+            assert_eq!(form.apply(&mut draft, "edit 1", zh), Action::Prompt);
+            assert_eq!(form.apply(&mut draft, "3", zh), Action::Prompt);
+            assert_eq!(
+                form.apply(&mut draft, "submit", zh),
+                Action::Submit(json!({"answers":[{"selected":[2]}]}).to_string())
+            );
+        }
+        let mut draft = form.draft();
+        assert_eq!(form.apply(&mut draft, "2", true), Action::Prompt);
+        assert!(form
+            .prompt(&draft, true)
+            .contains("迁移范围 · 同时试验新功能"));
+        let mut draft = form.draft();
+        assert_eq!(form.apply(&mut draft, "查看答案", true), Action::Prompt);
+        assert!(!form.prompt(&draft, true).contains("修改 2"));
+        assert_eq!(form.apply(&mut draft, "continue", true), Action::Prompt);
+        assert!(form.prompt(&draft, true).contains("1/1"));
+    }
+
+    #[test]
+    fn recommendations_and_review_include_every_question_up_to_the_limit() {
+        let questions = (1..=MAX_QUESTIONS).map(|i| json!({
+            "question":format!("问题{i}"), "options":[{"label":"甲","recommended":true},{"label":"乙"}]
+        })).collect::<Vec<_>>();
+        let form = Form::parse(&format!("{PREFIX}{}", json!({"questions":questions})))
+            .unwrap()
+            .unwrap();
+        let mut draft = form.draft();
+        let initial = form.prompt(&draft, true);
+        assert_eq!(form.apply(&mut draft, "按推荐", true), Action::Prompt);
+        let review = form.prompt(&draft, true);
+        for i in 1..=MAX_QUESTIONS {
+            let row = format!("{i}. 问题{i} · 甲");
+            assert!(initial.contains(&row) && review.contains(&row));
+        }
+        assert_eq!(form.apply(&mut draft, "edit 3", true), Action::Prompt);
+        assert!(form.prompt(&draft, true).contains("3/8"));
+        assert_eq!(form.apply(&mut draft, "2", true), Action::Prompt);
+        assert!(form.prompt(&draft, true).contains("3. 问题3 · 乙"));
     }
 
     #[test]

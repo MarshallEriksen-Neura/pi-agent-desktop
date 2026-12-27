@@ -1,6 +1,6 @@
 {
   "name": "pi-desktop",
-  "version": "0.18.9",
+  "version": "0.18.10",
   "private": true,
   "description": "Pi Coding Agent — iOS-inspired desktop client",
   "repository": {
@@ -49,7 +49,10 @@
     "@pi/remote-control-contracts": "workspace:*",
     "@shikijs/langs": "^3.19.0",
     "@shikijs/themes": "^3.19.0",
-    "@streamdown/code": "^1.1.1",
+    "@streamdown/cjk": "^1.0.8",
+    "@streamdown/code": "^2.0.2",
+    "@streamdown/math": "^1.1.0",
+    "@streamdown/mermaid": "^2.0.0",
     "@tauri-apps/api": "2.4.1",
     "@tauri-apps/plugin-dialog": "2.2.2",
     "@tauri-apps/plugin-notification": "2.2.3",
@@ -73,7 +76,7 @@
     "react-dom": "^19.0.0",
     "react-virtuoso": "^4.18.11",
     "shiki": "^3.19.0",
-    "streamdown": "^2.5.0",
+    "streamdown": "^2.8.4",
     "zustand": "^5.0.3"
   },
   "devDependencies": {

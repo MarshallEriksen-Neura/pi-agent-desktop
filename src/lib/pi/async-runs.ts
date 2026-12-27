@@ -507,7 +507,8 @@ const MAX_STALE_MS = 15 * 60 * 1000;
  */
 export function pollAsyncRun(
   asyncDir: string,
-  onSnapshot: (status: AsyncRunStatus) => void
+  onSnapshot: (status: AsyncRunStatus) => void,
+  targetId: WorkspaceTargetId = useWorkspace.getState().targetId,
 ): () => void {
   let cancelled = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -517,7 +518,7 @@ export function pollAsyncRun(
 
   const tick = async () => {
     if (cancelled) return;
-    const status = await readAsyncStatus(asyncDir);
+    const status = await readAsyncStatus(asyncDir, targetId);
     if (cancelled) return;
     if (status) {
       onSnapshot(status);
@@ -531,6 +532,8 @@ export function pollAsyncRun(
       } else if (now - seenAt > MAX_STALE_MS) {
         return; // the runner has stopped writing; keep the snapshot, stop asking
       }
+    } else if (Date.now() - seenAt > MAX_STALE_MS) {
+      return; // an unreachable host must not keep scheduling SSH reads forever
     }
     timer = setTimeout(tick, pollDelay());
   };

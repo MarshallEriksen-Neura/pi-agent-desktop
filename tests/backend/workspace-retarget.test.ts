@@ -33,6 +33,8 @@ function seedLocalTree(): void {
     entries: { "D:/project": [{ name: "main.rs", path: "D:/project/main.rs", isDir: false }] },
     expanded: { "D:/project": true },
     docs: { "D:/project/main.rs": "fn main() {}" },
+    docHashes: { "D:/project/main.rs": "old-host" },
+    conflicts: { "D:/project/main.rs": { currentHash: "different" } },
     loadError: null,
   });
   useUI.getState().setActiveFile("D:/project/main.rs");
@@ -50,12 +52,38 @@ test("retargeting to a remote host drops the previous host's tree and documents"
     assert.equal(state.root, null, "the previous host's root is not valid here");
     assert.deepEqual(state.entries, {}, "tree entries name files on another machine");
     assert.deepEqual(state.docs, {}, "open documents came from another machine");
+    assert.deepEqual(state.docHashes, {});
+    assert.deepEqual(state.conflicts, {});
     assert.deepEqual(state.expanded, {});
     assert.equal(
       useUI.getState().activeFile,
       "",
       "an editor left open on the previous host's file would show foreign content under a remote path",
     );
+  } finally {
+    resetBackendContainerForTests();
+  }
+});
+
+test("late SSH reads cannot populate or focus a file after switching hosts", async () => {
+  resetBackendContainerForTests();
+  const ports = createBrowserBackendPorts();
+  const file = "/repo/main.ts";
+  let finish!: (text: string) => void;
+  const pending = new Promise<string>((resolve) => { finish = resolve; });
+  ports.createWorkspaceFs = () => ({ ...ports.workspaceFs, readFile: () => pending });
+  configureBrowserBackend(ports);
+  try {
+    const ws = useWorkspace.getState();
+    ws.retarget("ssh:prod-1");
+    const open = ws.openFile(file);
+    const reload = ws.reloadFile(file);
+    ws.retarget("local");
+    ws.retarget("ssh:prod-1");
+    finish("old workspace");
+    await Promise.all([open, reload]);
+    assert.equal(useWorkspace.getState().docs[file], undefined);
+    assert.equal(useUI.getState().activeFile, "");
   } finally {
     resetBackendContainerForTests();
   }

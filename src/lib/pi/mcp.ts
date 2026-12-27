@@ -242,9 +242,10 @@ interface McpStore {
   remote: boolean;
   loaded: boolean;
   busy: boolean;
+  installingAdapter: boolean;
   dirtyRestart: boolean;
   lastError: string | null;
-  adapter: McpAdapterStatusDto;
+  adapter: McpAdapterStatusDto | null;
   sources: McpDiscoverySourceDto[];
   global: McpScopeFile;
   project: McpScopeFile;
@@ -327,6 +328,29 @@ function cloneConfig(file: McpScopeFile): McpConfigFile {
   return structuredClone(file.data ?? {});
 }
 
+function formatRawMcpJson(content: string): string {
+  let depth = 0;
+  const newline = () => "\n" + "  ".repeat(depth);
+  // The input is already validated. Change only whitespace to preserve all JSON literals.
+  return content.replace(/"(?:[^"\\]|\\.)*"|\{\s*\}|\[\s*\]|[{}[\],:]|\s+/g, (token) => {
+    switch (token[0]) {
+      case '"': return token;
+      case "{":
+      case "[":
+        if (token.length > 1) return token[0] + token.at(-1);
+        depth++;
+        return token + newline();
+      case "}":
+      case "]":
+        depth--;
+        return newline() + token;
+      case ",": return token + newline();
+      case ":": return ": ";
+      default: return "";
+    }
+  }) + "\n";
+}
+
 function serverMap(config: McpConfigFile): Record<string, McpServerConfig> {
   const servers = config.mcpServers;
   return servers && typeof servers === "object" && !Array.isArray(servers)
@@ -389,9 +413,10 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
     remote: Boolean(boundPort),
     loaded: false,
     busy: false,
+    installingAdapter: false,
     dirtyRestart: false,
     lastError: null,
-    adapter: { installed: false, otherConfigPaths: [] },
+    adapter: null,
     sources: [],
     global: EMPTY_SCOPE,
     project: EMPTY_SCOPE,
@@ -478,7 +503,8 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
     },
 
     installAdapter: async () => {
-      set({ busy: true, lastError: null });
+      if (get().busy) return;
+      set({ busy: true, installingAdapter: true, lastError: null });
       try {
         await configuration().installAdapter();
         await get().refreshAdapter();
@@ -486,7 +512,7 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
       } catch (error) {
         set({ lastError: error instanceof Error ? error.message : String(error) });
       } finally {
-        set({ busy: false });
+        set({ busy: false, installingAdapter: false });
       }
     },
 
@@ -529,16 +555,13 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
 
     setRaw: async (scope, content) => {
       const current = get()[scope];
-      const normalizedContent = content.endsWith("\n") ? content : `${content}\n`;
-      const parsed = parseScope({ path: current.path, exists: true, content: normalizedContent });
-      if (parsed.parseError || !parsed.data) {
+      const parsed = parseScope({ path: current.path, exists: true, content });
+      if (parsed.parseError || !parsed.data || !content.trim()) {
         set({ lastError: parsed.parseError ?? "MCP config must be a JSON object" });
         return;
       }
-      const contentToWrite = parsed.migrationWarning
-        ? JSON.stringify(parsed.data, null, 2) + "\n"
-        : normalizedContent;
-      await write(scope, contentToWrite);
+      const contentToWrite = parsed.migrationWarning ? `{"mcpServers":${content}}` : content;
+      await write(scope, formatRawMcpJson(contentToWrite));
     },
   };
   });

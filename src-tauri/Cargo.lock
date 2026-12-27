@@ -2790,7 +2790,7 @@ dependencies = [
 
 [[package]]
 name = "pi-desktop"
-version = "0.18.9"
+version = "0.18.10"
 dependencies = [
  "aes",
  "axum",
