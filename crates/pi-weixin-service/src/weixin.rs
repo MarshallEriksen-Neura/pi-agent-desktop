@@ -554,6 +554,30 @@ fn read_input<T: serde::de::DeserializeOwned>(limit: u64) -> Result<T> {
     serde_json::from_slice(&input).map_err(|_| "input")
 }
 
+// The staged binary validates the old worker's status without opening its database.
+// Keep the response independent of user-controlled labels and question text.
+pub(super) fn upgrade_probe() -> Result<()> {
+    let status: Value = read_input(128 * 1024)?;
+    let (version, running) = idle_service(&status)?;
+    println!("{version}:{running}:{}", crate::VERSION);
+    Ok(())
+}
+
+fn idle_service(status: &Value) -> Result<(&str, bool)> {
+    let version = status["version"].as_str().ok_or("protocol")?;
+    let running = status["running"].as_bool().ok_or("protocol")?;
+    if status["ok"] != true
+        || status["busy"] != false
+        || status["queued"].as_u64() != Some(0)
+        || status["awaitingInput"] != false
+        || !status["question"].is_null()
+        || (running && !status["error"].is_null())
+    {
+        return Err("busy");
+    }
+    Ok((version, running))
+}
+
 fn snapshot(view: &View) -> Result<Value> {
     serde_json::to_value(view.snapshot()).map_err(|_| "storage")
 }
@@ -807,6 +831,37 @@ fn status(root: &Path, lock: &Path, store: &Store) -> Result<()> {
     emit(&status)
 }
 
+// Only the independent desktop copy belongs in Pi's SSH session catalog.
+// Keep the receiver's live files under its private state root.
+fn desktop_fork_dir(home: &Path, workspace: &str) -> Result<PathBuf> {
+    if !home.is_absolute() {
+        return Err("forkStorage");
+    }
+    let encoded = workspace
+        .strip_prefix('/')
+        .ok_or("workspace")?
+        .replace(['/', '\\', ':'], "-");
+    let mut dir = home.to_path_buf();
+    for component in [".pi", "agent", "sessions", &format!("--{encoded}--")] {
+        dir.push(component);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                let created = {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new().mode(0o700).create(&dir)
+                };
+                #[cfg(not(unix))]
+                let created = fs::create_dir(&dir);
+                created.map_err(|_| "forkStorage")?;
+            }
+            _ => return Err("forkStorage"),
+        }
+    }
+    Ok(dir)
+}
+
 fn fork_session(root: &Path, store: &Store, id: i64) -> Result<Value> {
     if id <= 0 {
         return Err("forkUnavailable");
@@ -825,7 +880,8 @@ fn fork_session(root: &Path, store: &Store, id: i64) -> Result<Value> {
     if workspace != Path::new(&target.detail) || !workspace.is_dir() {
         return Err("workspace");
     }
-    let destination = private_dir(&root.join("forks"))?;
+    let home = std::env::var_os("HOME").ok_or("forkStorage")?;
+    let destination = desktop_fork_dir(Path::new(&home), &target.detail)?;
     let path = fork::local(
         &root.join("sessions").join(target.id),
         &workspace,
@@ -842,12 +898,28 @@ fn fork_session(root: &Path, store: &Store, id: i64) -> Result<Value> {
     Ok(json!({"ok":true, "sessionPath":path, "workspacePath":target.detail}))
 }
 
-fn history(store: &Store) -> Result<Value> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HistoryPage {
+    before_id: i64,
+}
+
+fn history(store: &Store, before_id: Option<i64>) -> Result<Value> {
     let mut records = Vec::new();
-    for record in store.history()? {
+    // Leave room for the response envelope inside the desktop's 8 MiB SSH limit.
+    let mut remaining = 8 * 1024 * 1024 - 128;
+    for record in store.history_before(before_id)? {
         let can_fork = record.kind == "local" && store.fork_source(record.id)?.is_some();
         let mut row = serde_json::to_value(record).map_err(|_| "storage")?;
         row["canFork"] = json!(can_fork);
+        let bytes = serde_json::to_vec(&row).map_err(|_| "storage")?.len() + 1;
+        if bytes > remaining {
+            if records.is_empty() {
+                return Err("historyTooLarge");
+            }
+            break;
+        }
+        remaining -= bytes;
         records.push(row);
     }
     Ok(json!({"ok":true, "records":records}))
@@ -875,7 +947,10 @@ pub(super) async fn execute(path: &Path, verb: &str) -> Result<()> {
     let root = private_dir(path)?;
     let lock = state_file(&root, "instance.sqlite3")?;
     let database = state_file(&root, "channel.sqlite3")?;
-    let _instance = if matches!(verb, "status" | "history" | "fork" | "answer-question") {
+    let _instance = if matches!(
+        verb,
+        "status" | "history" | "history-page" | "fork" | "answer-question"
+    ) {
         None
     } else {
         Some(Store::lock_instance(&lock).map_err(|_| "busy")?)
@@ -883,7 +958,11 @@ pub(super) async fn execute(path: &Path, verb: &str) -> Result<()> {
     let store = Store::open(Some(&database))?;
     match verb {
         "status" => status(&root, &lock, &store),
-        "history" => emit(&history(&store)?),
+        "history" => emit(&history(&store, None)?),
+        "history-page" => emit(&history(
+            &store,
+            Some(read_input::<HistoryPage>(1024)?.before_id),
+        )?),
         "answer-question" => {
             answer_question(&lock, &store, read_input(256 * 1024)?)?;
             emit(&json!({"ok":true}))
@@ -945,6 +1024,78 @@ pub(super) async fn execute(path: &Path, verb: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_fork_matches_the_ssh_project_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = desktop_fork_dir(home.path(), "/srv/team:one/project").unwrap();
+        assert_eq!(
+            dir,
+            home.path()
+                .join(".pi/agent/sessions/--srv-team-one-project--")
+        );
+        assert!(dir.is_dir());
+        assert_eq!(
+            desktop_fork_dir(home.path(), "/srv/team:one/project").unwrap(),
+            dir
+        );
+        let blocked = tempfile::tempdir().unwrap();
+        fs::write(blocked.path().join(".pi"), b"occupied").unwrap();
+        assert_eq!(
+            desktop_fork_dir(blocked.path(), "/srv/app"),
+            Err("forkStorage")
+        );
+    }
+
+    #[test]
+    fn upgrade_probe_rejects_incomplete_and_busy_snapshots() {
+        let state = json!({"ok":true, "version":"0.18.7","running":true,"busy":false,
+            "queued":0,"awaitingInput":false,"question":null});
+        assert_eq!(idle_service(&state), Ok(("0.18.7", true)));
+        for (key, value) in [
+            ("busy", json!(true)),
+            ("queued", json!(1)),
+            ("question", json!({})),
+            ("awaitingInput", json!(null)),
+            ("error", json!("connection")),
+        ] {
+            let mut changed = state.clone();
+            changed[key] = value;
+            assert_eq!(idle_service(&changed), Err("busy"));
+        }
+    }
+
+    #[test]
+    fn long_history_replies_continue_on_the_next_page_without_truncation() {
+        let store = Store::open(None).unwrap();
+        let target = Target::fixture("host");
+        let answer = "x".repeat(1024 * 1024);
+        for i in 1..=8 {
+            let id = store
+                .stage(
+                    &format!("task-{i}"),
+                    &target,
+                    "question",
+                    i,
+                    "queued",
+                    "reply",
+                )
+                .unwrap()
+                .unwrap();
+            store.transition(id, "queued", "running", "").unwrap();
+            store.finish(id, &target.id, "done", &answer, None).unwrap();
+        }
+        let first = history(&store, None).unwrap();
+        assert_eq!(first["records"].as_array().unwrap().len(), 7);
+        assert_eq!(first["records"][6]["id"], 2);
+        assert_eq!(first["records"][6]["conversationId"], 1);
+        let next = history(&store, Some(2)).unwrap();
+        assert_eq!(next["records"][0]["id"], 1);
+        assert_eq!(
+            next["records"][0]["answer"].as_str().unwrap().len(),
+            answer.len()
+        );
+    }
 
     #[test]
     fn answer_question_requires_active_link_and_current_revision() {

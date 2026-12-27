@@ -17,6 +17,8 @@ use std::{
 };
 use tauri::State;
 
+mod upgrade;
+
 const MANAGER: &str = include_str!("../../../remote-launcher/pi-weixin-manage.sh");
 const MAX_BINARY: usize = 24 * 1024 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -117,7 +119,6 @@ enum Action {
     CancelPair,
     Start,
     Stop,
-    Upgrade,
     AnswerQuestion,
 }
 
@@ -141,7 +142,10 @@ pub(crate) struct ServerStatus {
     desktop_workspaces: Vec<DesktopWorkspace>,
     worker_health: Vec<WorkerHealth>,
     linked: bool,
-    upgrade_available: bool,
+    #[serde(skip)]
+    idle: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_update: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     install_progress: Option<InstallProgress>,
 }
@@ -212,9 +216,12 @@ impl ServerStatus {
             enabled: value["enabled"] == true,
             boot_enabled: value["bootEnabled"] == true,
             linger: value["linger"] == true,
-            upgrade_available: version
-                .as_deref()
-                .is_some_and(|version| version != env!("CARGO_PKG_VERSION")),
+            idle: service["busy"] == false
+                && service["queued"].as_u64() == Some(0)
+                && service["awaitingInput"] == false
+                && service["question"].is_null()
+                && service["running"] == running,
+            auto_update: None,
             version,
             linked: service["linked"] == true
                 || service["remembered"] == true
@@ -240,10 +247,12 @@ fn string(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 pub(crate) struct Manager {
-    control: tokio::sync::Mutex<Option<Pairing>>,
-    installation: Mutex<Option<(String, InstallTracker)>>,
+    control: Arc<tokio::sync::Mutex<Option<Pairing>>>,
+    package: tauri::PackageInfo,
+    updates: Arc<Mutex<std::collections::HashMap<(String, String), &'static str>>>,
+    installation: Arc<Mutex<Option<(String, InstallTracker)>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -356,13 +365,13 @@ async fn execute_with_progress(
     progress: Option<InstallTracker>,
 ) -> Result<Value, String> {
     let ssh = spec(profile, script, action);
-    let uploading = script == UPLOAD;
+    let uploading = script == UPLOAD || script == upgrade::UPGRADE;
     let timeout = if uploading {
         UPLOAD_TIMEOUT
     } else {
         CONTROL_TIMEOUT
     };
-    let output_limit = if action == "history" {
+    let output_limit = if matches!(action, "history" | "history-page") {
         8 * 1024 * 1024
     } else {
         128 * 1024
@@ -572,16 +581,11 @@ fn verify_download(bytes: &[u8], sha_file: &[u8], asset: &str) -> Result<String,
     Ok(digest.to_ascii_lowercase())
 }
 
-async fn install(
+async fn service_artifact(
     profile: &RemotePiProfile,
-    input: &Input,
+    version: &str,
     progress: &InstallTracker,
-) -> Result<ServerStatus, String> {
-    let payload = if input.action == Action::Install {
-        Some(configure_payload(profile, input)?)
-    } else {
-        None
-    };
+) -> Result<(String, String), String> {
     let platform = execute(profile, MANAGER, "platform", None).await?;
     let arch = match (
         platform["platform"].as_str(),
@@ -590,22 +594,31 @@ async fn install(
         (Some("linux"), Some(arch @ ("x86_64" | "aarch64"))) => arch,
         _ => return Err("unsupported".into()),
     };
-    let state = manager(profile, "status", None).await?;
-    if state.running || state.enabled {
-        return Err("busy".into());
-    }
-    if !state.available {
-        return Err("serviceManager".into());
-    }
     let asset = format!("pi-weixin-service-linux-{arch}");
-    let url = format!("{RELEASE_ORIGIN}/v{}/{asset}", env!("CARGO_PKG_VERSION"));
+    let url = format!("{RELEASE_ORIGIN}/v{version}/{asset}");
     progress.set("downloadingChecksum", None);
     let sha = download(format!("{url}.sha256"), 512, None).await?;
     progress.set("downloading", Some((0, None)));
     let bytes = download(url, MAX_BINARY, Some(progress)).await?;
     progress.set("verifying", None);
     let digest = verify_download(&bytes, &sha, &asset)?;
-    let encoded = STANDARD.encode(bytes);
+    Ok((digest, STANDARD.encode(bytes)))
+}
+
+async fn install(
+    profile: &RemotePiProfile,
+    input: &Input,
+    progress: &InstallTracker,
+) -> Result<ServerStatus, String> {
+    let payload = configure_payload(profile, input)?;
+    let state = manager(profile, "status", None).await?;
+    if state.running || state.enabled || state.installed {
+        return Err("busy".into());
+    }
+    if !state.available {
+        return Err("serviceManager".into());
+    }
+    let (digest, encoded) = service_artifact(profile, env!("CARGO_PKG_VERSION"), progress).await?;
     progress.set("uploading", Some((0, Some(encoded.len()))));
     let result = execute_with_progress(
         profile,
@@ -623,12 +636,8 @@ async fn install(
     if state.error.is_some() {
         return Ok(state);
     }
-    if let Some(payload) = payload {
-        progress.set("configuring", None);
-        manager(profile, "configure", Some(payload)).await
-    } else {
-        Ok(state)
-    }
+    progress.set("configuring", None);
+    manager(profile, "configure", Some(payload)).await
 }
 
 impl Channel {
@@ -718,8 +727,24 @@ impl Channel {
     }
 }
 
-pub(super) async fn history(profile: &RemotePiProfile) -> Result<Vec<HistoryRecord>, String> {
-    let value = execute(profile, MANAGER, "history", None).await?;
+pub(super) async fn history(
+    profile: &RemotePiProfile,
+    before_id: Option<i64>,
+) -> Result<Vec<HistoryRecord>, String> {
+    // The first page also works with a server that hasn't applied its update yet.
+    let value = match before_id {
+        Some(id) if id > 0 => {
+            execute(
+                profile,
+                MANAGER,
+                "history-page",
+                Some(json!({"beforeId":id}).to_string()),
+            )
+            .await?
+        }
+        Some(_) => return Err("input".into()),
+        None => execute(profile, MANAGER, "history", None).await?,
+    };
     let rows = value["records"].as_array().ok_or("protocol")?;
     rows.iter()
         .take(100)
@@ -906,8 +931,13 @@ pub(crate) async fn weixin_server_manage(
         pairing.take();
     }
     match input.action {
-        Action::Status | Action::CancelPair => manager(&profile, "status", None).await,
-        Action::Install | Action::Upgrade => {
+        Action::Status => {
+            let mut status = manager(&profile, "status", None).await?;
+            remote.schedule_update(&local, &profile, &mut status);
+            Ok(status)
+        }
+        Action::CancelPair => manager(&profile, "status", None).await,
+        Action::Install => {
             let (_guard, tracker) = remote.install_tracker(&profile.id)?;
             install(&profile, &input, &tracker).await
         }
@@ -942,7 +972,9 @@ pub(crate) async fn weixin_server_manage(
                 return Err("auth".into());
             }
             local.reserve_remote(&profile).await?;
-            manager(&profile, "start", None).await
+            let mut status = manager(&profile, "start", None).await?;
+            remote.schedule_update(&local, &profile, &mut status);
+            Ok(status)
         }
         Action::Stop => {
             let state = manager(&profile, "stop", None).await?;
@@ -983,7 +1015,13 @@ mod tests {
 
     #[test]
     fn installation_progress_is_profile_scoped_and_released_after_completion() {
-        let manager = Manager::default();
+        let manager = Manager::new(tauri::PackageInfo {
+            name: "test".into(),
+            version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+            authors: "",
+            description: "",
+            crate_name: "test",
+        });
         assert!(manager
             .progress_status("host")
             .unwrap()

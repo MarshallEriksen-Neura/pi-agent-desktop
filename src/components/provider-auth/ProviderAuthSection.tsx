@@ -1,12 +1,11 @@
 "use client";
 
 import { memo, useCallback, useEffect } from "react";
-import type { ProviderAuthMethod } from "@/lib/backend/ports";
 import { getPort } from "@/lib/backend/composition/container";
 import { useProviderAuth } from "@/lib/provider-auth/store";
 import { InsetGroup } from "@/components/settings-ui";
 import { useT } from "@/lib/i18n";
-import { ProviderListGroup } from "./ProviderListGroup";
+import { ProviderListGroup, type OAuthProvider } from "./ProviderListGroup";
 import { LoginFlowModal } from "./LoginFlowModal";
 
 /**
@@ -50,13 +49,16 @@ export const ProviderAuthSection = memo(function ProviderAuthSection() {
   }, [authUrl, openUrl]);
 
   const onLogin = useCallback(
-    (providerId: string, method: ProviderAuthMethod) => {
-      void beginLogin(providerId, method);
+    (providerId: string) => {
+      void beginLogin(providerId, "oauth");
     },
     [beginLogin]
   );
 
-  const activeProvider = providers.find((provider) => provider.id === active?.providerId);
+  const oauthProviders = providers.filter(
+    (provider): provider is OAuthProvider => provider.oauth !== null
+  );
+  const activeProvider = oauthProviders.find((provider) => provider.id === active?.providerId);
 
   return (
     <>
@@ -68,7 +70,7 @@ export const ProviderAuthSection = memo(function ProviderAuthSection() {
         </InsetGroup>
       )}
 
-      {!loading && providers.length === 0 && !lastError && (
+      {!loading && oauthProviders.length === 0 && !lastError && (
         <InsetGroup>
           <div style={{ padding: "12px 14px", fontSize: 12, color: "var(--muted)" }}>
             {t("providerAuth.empty")}
@@ -82,15 +84,15 @@ export const ProviderAuthSection = memo(function ProviderAuthSection() {
             {t("common.loading")}
           </div>
         </InsetGroup>
-      ) : (
+      ) : oauthProviders.length > 0 ? (
         <ProviderListGroup
-          providers={providers}
+          providers={oauthProviders}
           loggingOut={loggingOut}
           disabled={active !== null}
           onLogin={onLogin}
           onLogout={(providerId) => void logout(providerId)}
         />
-      )}
+      ) : null}
 
       {active && (
         <LoginFlowModal

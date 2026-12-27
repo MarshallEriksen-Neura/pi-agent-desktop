@@ -45,6 +45,9 @@ async fn execute() -> Result<(), &'static str> {
     if verb == "version" || verb == "--version" {
         return emit(&json!({"ok":true, "version":VERSION, "protocol":1}));
     }
+    if verb == "upgrade-probe" {
+        return weixin::upgrade_probe();
+    }
     if matches!(
         verb,
         "desktop-discover" | "desktop-register" | "desktop-proxy"
@@ -54,7 +57,15 @@ async fn execute() -> Result<(), &'static str> {
     }
     if !matches!(
         verb,
-        "status" | "configure" | "pair" | "run" | "unlink" | "history" | "fork" | "answer-question"
+        "status"
+            | "configure"
+            | "pair"
+            | "run"
+            | "unlink"
+            | "history"
+            | "history-page"
+            | "fork"
+            | "answer-question"
     ) {
         return Err("invalidArguments");
     }

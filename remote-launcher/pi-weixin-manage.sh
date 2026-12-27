@@ -176,7 +176,7 @@ UNIT
 case $action in
   setup) setup ;;
   status) write_status null ;;
-  history|fork)
+  history|history-page|fork)
     if [ -x "$binary" ] && owns_unit; then
       exec "$binary" --state-dir "$state_dir" "$action"
     fi

@@ -715,11 +715,18 @@ impl Store {
     }
 
     pub fn history(&self) -> Result<Vec<Record>> {
+        self.history_before(None)
+    }
+
+    pub fn history_before(&self, before: Option<i64>) -> Result<Vec<Record>> {
+        if before.is_some_and(|id| id <= 0) {
+            return Err("input");
+        }
         let connection = self.conn()?;
         let mut stmt = db(connection.prepare(&format!(
-            "SELECT {FIELDS} FROM task ORDER BY id DESC LIMIT 100"
+            "SELECT {FIELDS} FROM task WHERE id <= ?1 ORDER BY id DESC LIMIT 100"
         )))?;
-        let records = db(stmt.query_map([], row))?;
+        let records = db(stmt.query_map([before.map_or(i64::MAX, |id| id - 1)], row))?;
         db(records.collect())
     }
 
@@ -1241,6 +1248,35 @@ mod tests {
         assert!(!store.transition(id, "queued", "running", "").unwrap());
         assert_eq!(store.conversations("ssh").unwrap().len(), 1);
         assert_eq!(store.conversations("local").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn history_cursor_keeps_all_turns_when_new_tasks_arrive() {
+        let store = Store::open(None).unwrap();
+        let target = Target::fixture("host");
+        for i in 1..=102 {
+            store
+                .stage(
+                    &format!("wx-{i}"),
+                    &target,
+                    "question",
+                    i,
+                    "queued",
+                    "context",
+                )
+                .unwrap();
+        }
+        let first = store.history().unwrap();
+        assert_eq!(first.len(), 100);
+        assert_eq!(first[0].id, 102);
+        store
+            .stage("new", &target, "new task", 103, "queued", "context")
+            .unwrap();
+        let next = store.history_before(Some(first[99].id)).unwrap();
+        assert_eq!(next.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(next[1].conversation_id, first[0].conversation_id);
+        assert!(store.history_before(Some(1)).unwrap().is_empty());
+        assert!(store.history_before(Some(0)).is_err());
     }
 
     #[test]

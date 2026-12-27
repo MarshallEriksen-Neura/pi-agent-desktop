@@ -15,7 +15,7 @@ export interface WeixinPowerStatus {
 }
 
 export type WeixinServerAction = "status" | "install" | "configure" | "pair" | "pin" | "cancelPair"
-  | "start" | "stop" | "upgrade" | "answerQuestion" | "installProgress";
+  | "start" | "stop" | "answerQuestion" | "installProgress";
 
 export interface WeixinInstallProgress {
   stage: "checking" | "downloadingChecksum" | "downloading" | "verifying" | "uploading"
@@ -95,8 +95,8 @@ export interface WeixinServerStatus {
   sshWorkspaces?: WeixinSshWorkspace[] | null;
   desktopWorkspaces?: WeixinDesktopWorkspace[] | null;
   workerHealth?: WeixinWorkerHealth[] | null;
-  upgradeAvailable?: boolean | null;
   installProgress?: WeixinInstallProgress | null;
+  autoUpdate?: "pending" | "updating" | "retry" | null;
 }
 
 /** Login credentials, routing details and the polling cursor stay in the native process. */
@@ -146,6 +146,7 @@ export type WeixinReplies = Record<
 
 export interface WeixinRecord {
   id: number;
+  conversationId?: number;
   targetId: string;
   label: string;
   kind: "local" | "ssh" | "desktop";
@@ -165,7 +166,7 @@ export interface WeixinSessionFork {
 }
 
 export interface WeixinPort {
-  history(): Promise<WeixinRecord[]>;
+  history(beforeId?: number): Promise<WeixinRecord[]>;
   forkSession(id: number, serverProfileId?: string | null): Promise<WeixinSessionFork>;
   targets(): Promise<WeixinTarget[]>;
   status(): Promise<WeixinStatus>;

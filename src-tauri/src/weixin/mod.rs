@@ -176,7 +176,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl Channel {
-    pub fn start(&self, root: PathBuf) {
+    pub fn start(&self, root: PathBuf, remote: server::Manager) {
         let channel = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut control = channel.control.lock().await;
@@ -197,6 +197,7 @@ impl Channel {
                     }
                     let _ = channel.instance.set(Mutex::new(instance));
                     let _ = channel.disk.set(store.clone());
+                    remote.check_receiver(channel.clone());
                     let _ = channel.session_root.set(root.join("sessions"));
                     channel
                         .desktop_worker
@@ -534,9 +535,10 @@ pub(crate) struct HistoryRecord {
 #[tauri::command]
 pub(crate) async fn weixin_history(
     state: State<'_, Channel>,
+    before_id: Option<i64>,
 ) -> Result<Vec<HistoryRecord>, String> {
     if let Some(profile) = state.server_profile().await? {
-        return server::history(&profile).await;
+        return server::history(&profile, before_id).await;
     }
     let store = state.active_store();
     blocking(move || {
@@ -544,7 +546,7 @@ pub(crate) async fn weixin_history(
             return Ok(vec![]);
         };
         store
-            .history()?
+            .history_before(before_id)?
             .into_iter()
             .map(|record| {
                 let can_fork = record.state == "done" && store.fork_source(record.id)?.is_some();

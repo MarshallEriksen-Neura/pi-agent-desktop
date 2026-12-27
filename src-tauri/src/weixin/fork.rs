@@ -170,7 +170,10 @@ mod tests {
         let source = source_dir.join("original.jsonl");
         let header = json!({"type":"session","version":3,"id":"source","cwd":fixture.path(),
             "timestamp":"2026-12-15T10:00:00.000Z"});
-        let entry = r#"{"type":"message","id":"entry","parentId":null,"message":{"role":"user","content":"hello"}}"#;
+        let entry = r#"{"type":"message","id":"entry","parentId":null,"message":{"role":"user","content":"hello"}}
+{"type":"message","id":"reply","parentId":"entry","message":{"role":"assistant","content":"hi"}}
+{"type":"compaction","id":"summary","parentId":"reply","firstKeptEntryId":"reply","summary":"Greeting"}
+{"type":"message","id":"followup","parentId":"summary","message":{"role":"user","content":"continue"}}"#;
         let original = format!("{header}\n{entry}\n");
         fs::write(&source, &original).unwrap();
 

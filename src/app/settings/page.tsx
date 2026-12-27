@@ -639,7 +639,7 @@ export default function PiSettingsPage() {
       </InsetGroup>}
 
       {/* scope switch — mirrors `pi config` (Tab toggles global/project) */}
-      {!remoteMode && category !== "remote" && category !== "weixin" && <InsetGroup
+      {!remoteMode && category !== "remote" && category !== "weixin" && category !== "accounts" && <InsetGroup
         header={t("settings.scope")}
         footer={
           scope === "global"

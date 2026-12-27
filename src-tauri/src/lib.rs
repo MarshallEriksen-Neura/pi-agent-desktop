@@ -353,7 +353,6 @@ pub fn run() {
         .manage(BackendLifecycle::default())
         .manage(RemoteControlState::default())
         .manage(weixin::Channel::default())
-        .manage(weixin::server::Manager::default())
         .manage(remote_terminal::RemoteTerminalState::default())
         .manage(provider_auth::ProviderAuthState::default())
         .manage(remote_provider_sync::RemoteProviderSyncState::default())
@@ -481,8 +480,11 @@ pub fn run() {
             app_quit
         ])
         .setup(|app| {
+            let weixin_manager = weixin::server::Manager::new(app.package_info().clone());
+            app.manage(weixin_manager.clone());
             if let Ok(root) = app.path().app_data_dir() {
-                app.state::<weixin::Channel>().start(root.join("weixin"));
+                app.state::<weixin::Channel>()
+                    .start(root.join("weixin"), weixin_manager);
             }
             if let Err(e) = app
                 .state::<RemoteControlState>()

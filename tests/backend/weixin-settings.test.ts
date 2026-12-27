@@ -160,23 +160,37 @@ test("WeChat settings connect, manage workspaces, and continue a saved conversat
       executionBinding: { kind: "local", targetId: "local" } as const,
       sessionPath: "/sessions/copied.jsonl",
     };
-    ports.weixin.history = async () => [
-      {
-        id: 3, targetId: "laptop", label: "Laptop", kind: "local",
-        prompt: "Interactive task", answer: "", state: "awaiting_input", createdAt: 0,
-        canFork: false,
-      },
-      {
-        id: 2, targetId: "host", label: "Host", kind: "ssh",
-        prompt: "Remote task", answer: "Remote reply", state: "done", createdAt: 0,
-        canFork: true, serverProfileId: "remote-host",
-      },
-      {
-        id: 2, targetId: "laptop", label: "Laptop", kind: "local",
-        prompt: "Local task", answer: "Local reply", state: "done", createdAt: 0,
-        canFork: false,
-      },
-    ];
+    const cursors: Array<number | undefined> = [];
+    ports.weixin.history = async (before) => {
+      cursors.push(before);
+      if (before !== undefined) return [{
+        id: 1, conversationId: 7, targetId: "host", label: "Host", kind: "ssh",
+        prompt: "Original task", answer: "Original reply", state: "done", createdAt: 1,
+        canFork: false, serverProfileId: "remote-host",
+      }];
+      return [
+        ...Array.from({ length: 97 }, (_, index) => ({
+          id: 100 - index, conversationId: 8, targetId: "host", label: "Host", kind: "ssh" as const,
+          prompt: "Different session", answer: "Other reply", state: "done" as const, createdAt: 100 - index,
+          canFork: false, serverProfileId: "remote-host",
+        })),
+        {
+          id: 3, conversationId: 7, targetId: "laptop", label: "Laptop", kind: "local",
+          prompt: "Interactive task", answer: "", state: "awaiting_input", createdAt: 0,
+          canFork: false,
+        },
+        {
+          id: 2, conversationId: 7, targetId: "host", label: "Host", kind: "ssh",
+          prompt: "Remote task", answer: "Remote reply", state: "done", createdAt: 2,
+          canFork: true, serverProfileId: "remote-host",
+        },
+        {
+          id: 2, conversationId: 7, targetId: "laptop", label: "Laptop", kind: "local",
+          prompt: "Local task", answer: "Local reply", state: "done", createdAt: 0,
+          canFork: false,
+        },
+      ];
+    };
     const originalOpenFork = workspace.useWorkspace.getState().openWeixinFork;
     let opened: Parameters<typeof originalOpenFork> | undefined;
     let copied: Parameters<typeof ports.weixin.forkSession> | undefined;
@@ -189,17 +203,35 @@ test("WeChat settings connect, manage workspaces, and continue a saved conversat
     });
     try {
       const taskHistory = render(React.createElement(history.WeixinHistory));
-      fireEvent.click(taskHistory.getByRole("button", { name: "WeChat task history" }));
+      fireEvent.click(taskHistory.getByRole("button", { name: "WeChat conversations" }));
       assert.ok(await taskHistory.findByText(/Laptop · Waiting for a WeChat reply/));
-      const dialog = taskHistory.getByRole("dialog", { name: "WeChat task history" });
+      const dialog = taskHistory.getByRole("dialog", { name: "WeChat conversations" });
+      const grouped = await taskHistory.findByRole("button", { name: /Original task.*Turns: 2/ });
+      assert.deepEqual(cursors, [undefined, 2]);
+      assert.equal(dialog.querySelectorAll("section").length, 3);
+      fireEvent.click(grouped);
+      assert.equal(dialog.querySelectorAll("article").length, 2);
+      assert.ok(dialog.textContent!.indexOf("Original reply") < dialog.textContent!.indexOf("Remote task"));
+      assert.equal(dialog.textContent?.includes("Other reply"), false);
       assert.equal(dialog.parentElement?.parentElement === document.body, true, "History must render outside the sidebar");
       assert.equal(dialog.textContent?.includes("Remote reply"), true);
       const actions = await taskHistory.findAllByRole("button", { name: "Continue on desktop", hidden: true });
       assert.equal(actions.length, 1);
       fireEvent.click(actions[0]);
-      await waitFor(() => assert.deepEqual(opened, [fork, "WeChat · Host"]));
+      await waitFor(() => assert.deepEqual(opened, [fork, "WeChat · Original task"]));
       assert.deepEqual(copied, [2, "remote-host"]);
       await waitFor(() => assert.equal(taskHistory.queryByRole("dialog"), null));
+
+      // An older server may ignore the cursor. Retain the visible page and allow a retry.
+      const pagedHistory = ports.weixin.history;
+      ports.weixin.history = async () => pagedHistory();
+      fireEvent.click(taskHistory.getByRole("button", { name: "WeChat conversations" }));
+      assert.ok(await taskHistory.findByText(/Earlier messages could not be loaded/));
+      assert.equal(taskHistory.getAllByRole("button", { name: /Remote task.*Turns: 1/ }).length, 1);
+      ports.weixin.history = pagedHistory;
+      fireEvent.click(taskHistory.getByRole("button", { name: "Load earlier messages" }));
+      assert.ok(await taskHistory.findByRole("button", { name: /Original task.*Turns: 2/ }));
+      assert.equal(taskHistory.queryByText(/Earlier messages could not be loaded/), null);
     } finally {
       workspace.useWorkspace.setState({ openWeixinFork: originalOpenFork });
     }
@@ -336,6 +368,8 @@ test("WeChat power preferences and explicit server pairing stay separate", async
     await waitFor(() => assert.ok(button("Show QR code")));
     assert.equal(view.queryByText("Installation in progress"), null);
     assert.equal(view.queryByRole("progressbar"), null);
+    assert.ok(view.getByText("The service updates automatically with the desktop app when idle."));
+    assert.equal(view.queryByRole("button", { name: "Upgrade service" }), null);
     assert.deepEqual(calls.find(({ action }) => action === "install")?.workspaces, ["/home/pi/project", "/home/pi/docs"]);
     assert.deepEqual(calls.find(({ action }) => action === "install")?.sshWorkspaces, [{ host: "worker", path: "/srv/project" }]);
     assert.deepEqual(calls.find(({ action }) => action === "install")?.desktopWorkspaces, expectedDesktop);
@@ -368,12 +402,14 @@ test("WeChat power preferences and explicit server pairing stay separate", async
       ...remote,
       awaitingInput: true,
       question: { taskId: 8, revision: "first", prompt: "Choose a server topic" },
+      autoUpdate: "pending",
       workerHealth: [
         { id: "ssh", kind: "ssh", label: "worker", detail: "worker:/srv/project", online: true },
         { id: "desktop", kind: "desktop", label: desktopTarget.label, detail: `${deviceId}:${desktopTarget.id}`, online: false },
       ],
     };
     fireEvent.click(button("Refresh"));
+    assert.ok(await view.findByText("Waiting for the service to be idle before updating."));
     assert.ok(await view.findByText("Waiting for a WeChat reply"));
     assert.ok(await view.findByText("Choose a server topic"));
     assert.ok(view.getByText("/srv/project · Online"));

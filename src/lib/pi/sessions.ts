@@ -1099,6 +1099,47 @@ function resetTaskRegistry(): void {
   clearPiStores();
 }
 
+// Only use a local path or a freshly created fork here. Cached SSH entries
+// still go through the remote catalog and its identity checks in switchSession.
+async function resumeSession(id: string): Promise<void> {
+  const { getState: get, setState: set } = useSessions;
+  const needsRecovery = id === get().activeId && getChatStore(id).getState().messages.length === 0;
+  if (id === get().activeId && !needsRecovery) return;
+  const previousId = get().activeId;
+  await flushSave();
+  releaseIdleTask(previousId);
+  const meta = get().sessions.find((s) => s.id === id);
+  const executionBinding = meta?.executionBinding ?? LOCAL_EXECUTION_BINDING;
+  set({ activeId: id, executionBinding });
+  setActiveTaskId(id);
+
+  const sessionPath = meta?.sessionPath ?? "";
+
+  if (!liveTasks.has(id) && !sessionPath) {
+    // No session path was ever persisted for this conversation — pi cannot
+    // resume prior context. Start the task fresh and tell the user explicitly.
+    useExtUi.getState().pushToast(t("session.contextLost"), "warning", 8000);
+  }
+  const shouldHydrate = !liveTasks.has(id) || needsRecovery;
+  const epoch = ++hydrationEpoch;
+  let cacheError: Error | null = null;
+  let nativeLoaded = false;
+  if (shouldHydrate) {
+    cacheError = await repaint(id);
+    if (meta) nativeLoaded = await hydrateNativeFile(meta, epoch);
+  }
+
+  const localRoot = sessionDependencies().projectRoot() ?? get().projectRoot;
+  await ensureTaskStarted(id, {
+    cwd: cwdForBinding(executionBinding, localRoot),
+    resumePath: sessionPath || undefined,
+    executionBinding,
+  });
+  if (meta && shouldHydrate && !nativeLoaded) {
+    await hydrateNativeTranscript(meta, epoch, cacheError);
+  }
+}
+
 /** Begin an empty conversation in `projectRoot` as its own new task/process. */
 async function startFresh(projectRoot: string): Promise<void> {
   const meta = createMeta(projectRoot, useSessions.getState().executionBinding);
@@ -1526,6 +1567,9 @@ export const useSessions = create<SessionsStore>((set, get) => ({
         initialized: true,
         projectRoot: scope,
         sessions: [meta, ...sessions.filter((session) => session.id !== meta.id)],
+        remoteServerId: null,
+        remoteHistoryUnavailable: false,
+        remoteRecords: undefined,
         trashedSessions: [],
         trashLoaded: false,
         activeId: null,
@@ -1536,7 +1580,8 @@ export const useSessions = create<SessionsStore>((set, get) => ({
     }
     setSessionTitle(meta.id, name);
     activateWorkspace();
-    await get().switchSession(meta.id);
+    // This copy was just created by the backend and has no catalog row yet.
+    await resumeSession(meta.id);
   },
 
   switchSession: async (id) => {
@@ -1566,41 +1611,7 @@ export const useSessions = create<SessionsStore>((set, get) => ({
       showRemoteHistoryError(t("session.remoteHistoryCachedOnly"));
       return;
     }
-    const needsRecovery = id === get().activeId && getChatStore(id).getState().messages.length === 0;
-    if (id === get().activeId && !needsRecovery) return;
-    const previousId = get().activeId;
-    await flushSave();
-    releaseIdleTask(previousId);
-    const meta = get().sessions.find((s) => s.id === id);
-    const executionBinding = meta?.executionBinding ?? LOCAL_EXECUTION_BINDING;
-    set({ activeId: id, executionBinding });
-    setActiveTaskId(id);
-
-    const sessionPath = meta?.sessionPath ?? "";
-
-    if (!liveTasks.has(id) && !sessionPath) {
-      // No session path was ever persisted for this conversation — pi cannot
-      // resume prior context. Start the task fresh and tell the user explicitly.
-      useExtUi.getState().pushToast(t("session.contextLost"), "warning", 8000);
-    }
-    const shouldHydrate = !liveTasks.has(id) || needsRecovery;
-    const epoch = ++hydrationEpoch;
-    let cacheError: Error | null = null;
-    let nativeLoaded = false;
-    if (shouldHydrate) {
-      cacheError = await repaint(id);
-      if (meta) nativeLoaded = await hydrateNativeFile(meta, epoch);
-    }
-
-    const localRoot = sessionDependencies().projectRoot() ?? get().projectRoot;
-    await ensureTaskStarted(id, {
-      cwd: cwdForBinding(executionBinding, localRoot),
-      resumePath: sessionPath || undefined,
-      executionBinding,
-    });
-    if (meta && shouldHydrate && !nativeLoaded) {
-      await hydrateNativeTranscript(meta, epoch, cacheError);
-    }
+    await resumeSession(id);
   },
 
   renameSession: async (id, name, expected) => {

@@ -199,7 +199,7 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
   const [pendingAction, setPending] = useState<WeixinServerAction>();
   const [installProgress, setInstallProgress] = useState<WeixinInstallProgress>();
   const pending = pendingAction ?? (installProgress ? "install" : undefined);
-  const installing = pending === "install" || pending === "upgrade" || installProgress !== undefined;
+  const installing = pending === "install" || installProgress !== undefined;
   const [failure, setFailure] = useState<string>();
   const [pin, setPin] = useState("");
   const [editingFolders, setEditingFolders] = useState(false);
@@ -225,7 +225,7 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
     if (!poll) {
       mutation.current = true;
       setPending(action);
-      if (action === "install" || action === "upgrade") {
+      if (action === "install") {
         progressGeneration.current++;
         setInstallProgress(INITIAL_INSTALL_PROGRESS);
       }
@@ -264,7 +264,7 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
     } finally {
       if (id === generation.current && !poll) {
         mutation.current = false;
-        if (action === "install" || action === "upgrade") {
+        if (action === "install") {
           progressGeneration.current++;
           setInstallProgress(undefined);
         }
@@ -327,11 +327,12 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
   const pairing = pairingPhases.has(status?.phase ?? "");
   const running = status?.running === true;
   const awaitingInput = status?.awaitingInput === true;
+  const autoUpdate = status?.autoUpdate;
   useEffect(() => {
-    if ((!pairing && !running) || pending) return;
+    if ((!pairing && !running && !autoUpdate) || pending) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
-    const interval = pairing || awaitingInput ? 1500 : 5000;
+    const interval = pairing || awaitingInput ? 1500 : !running && autoUpdate === "retry" ? 60_000 : 5000;
     const refresh = async () => {
       await request("status", {}, true);
       if (!stopped) timer = setTimeout(refresh, interval);
@@ -341,7 +342,7 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
       stopped = true;
       clearTimeout(timer);
     };
-  }, [awaitingInput, pairing, pending, request, running]);
+  }, [autoUpdate, awaitingInput, pairing, pending, request, running]);
   const question = running ? status?.question : undefined;
 
   const workspaces = workspacesFrom(folders);
@@ -543,11 +544,14 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
         <GroupRow first title={t("settings.weixin.server.state")} detail={
           <span role="status" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             {pending === "status" && !installing && <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
-            {t(installing ? pending === "upgrade" ? "settings.weixin.server.installProgress.upgrade" : "settings.weixin.server.installProgress.active" : stateKey)}
+            {t(installing ? "settings.weixin.server.installProgress.active" : stateKey)}
           </span>
         } />
         {installing && <InstallProgress progress={installProgress ?? INITIAL_INSTALL_PROGRESS} />}
-        {status?.version && <GroupRow title={t("settings.weixin.server.version")} detail={status.version} />}
+        {status?.version && (
+          <GroupRow title={t("settings.weixin.server.version")} trailing={status.version}
+            detail={t(`settings.weixin.server.autoUpdate.${autoUpdate ?? "default"}`)} />
+        )}
         {status?.bootEnabled != null && (
           <GroupRow
             title={t("settings.weixin.server.boot")}
@@ -639,13 +643,6 @@ function ServerInstance({ profileId, owned, folders, onFoldersChange, replies }:
                 {canStart && (
                   <Button size="sm" variant="outline" disabled={Boolean(pending)}
                     onClick={() => void request("start")}>{t("settings.weixin.server.start")}</Button>
-                )}
-                {status.upgradeAvailable && (
-                  <Button size="sm" variant="outline" disabled={Boolean(pending)}
-                    onClick={() => void request("upgrade")}>
-                    {pending === "upgrade" && <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />}
-                    {t("settings.weixin.server.upgrade")}
-                  </Button>
                 )}
               </div>
             }

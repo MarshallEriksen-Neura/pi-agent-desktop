@@ -14,6 +14,7 @@ import { configurePiClientForTests, resetPiClientForTests } from "../../src/lib/
 import type { PiCommand, PiState } from "../../src/lib/pi/protocol";
 import {
   configureSessionDependenciesForTests,
+  executionScopeKey,
   peekLatestSessionPath,
   useSessions, flushActiveSession, type ChatSessionMeta,
 } from "../../src/lib/pi/sessions";
@@ -23,6 +24,7 @@ import type { RemotePiProfilePort, RemoteTaskEnsureRequest } from "../../src/lib
 
 class StateProcess implements PiProcessPort {
   readonly sent: PiCommand[] = [];
+  transcript: { entries: unknown[]; leafId: string | null } = { entries: [], leafId: null };
   stopped = false;
   private line: ((line: string) => void) | null = null;
 
@@ -55,7 +57,7 @@ class StateProcess implements PiProcessPort {
       id: request.id,
       data: request.type === "get_state" ? this.state
         : request.type === "get_available_models" ? { models: [{ id: "test", provider: "test", name: "Test" }] }
-        : request.type === "get_entries" ? { entries: [], leafId: null }
+        : request.type === "get_entries" ? this.transcript
         : { commands: [] },
     })));
   }
@@ -179,6 +181,61 @@ test("switching away and back rebuilds the chat client and restores autosave", a
     configureSessionDependenciesForTests(null);
     resetBackendContainerForTests();
     useSessions.setState({ sessions: [], activeId: null });
+    setActiveTaskId("default");
+  }
+});
+
+test("WeChat desktop continuation resumes the SSH fork and restores both turns across compaction", async () => {
+  const sessionPath = "/srv/forks/desktop.jsonl";
+  const binding: ExecutionBinding = {
+    kind: "ssh", profileId: "gateway", profileRevision: 1, hostAlias: "gateway",
+    remoteCwd: "/srv/app", launcherProtocolVersion: 1,
+  };
+  const repository = {
+    list: async () => [], load: async () => [], save: async () => {}, delete: async () => {},
+  } as unknown as SessionRepositoryPort;
+  let resumed: string | undefined;
+  configureSessionDependenciesForTests({ repository, desktopFeatures: true, projectRoot: () => "/srv/app" });
+  configureBrowserBackend({
+    remoteProfiles: { list: async () => [] } as unknown as RemotePiProfilePort,
+    createPiProcess: (taskId = "default") => {
+      const process = new class extends StateProcess {
+        override async start(options: PiProcessStartOptions = {}) {
+          resumed = options.resumePath;
+          await super.start();
+        }
+      }({ sessionFile: sessionPath }, taskId);
+      const message = (id: string, parentId: string | null, role: string, text: string) => ({
+        type: "message", id, parentId, message: { role, content: [{ type: "text", text }] },
+      });
+      process.transcript = { leafId: "d", entries: [
+        message("a", null, "user", "First"), message("b", "a", "assistant", "One"),
+        { type: "compaction", id: "summary", parentId: "b", firstKeptEntryId: "b", summary: "Greeting" },
+        message("c", "summary", "user", "Second"), message("d", "c", "assistant", "Two"),
+      ] };
+      return process;
+    },
+  } satisfies Partial<BackendPorts> as unknown as BackendPorts);
+  const previous = useSessions.getState();
+  try {
+    useSessions.setState({
+      initialized: true, executionBinding: binding, projectRoot: executionScopeKey(binding, "/srv/app"),
+      remoteServerId: "gateway-server", remoteRecords: [], sessions: [], activeId: null,
+    });
+    await previous.openWeixinFork({ executionBinding: binding, projectRoot: "/srv/app", sessionPath }, "WeChat", () => {});
+    const id = useSessions.getState().activeId!;
+    assert.equal(resumed, sessionPath);
+    assert.deepEqual(getChatStore(id).getState().messages.map((m) => m.text), ["First", "One", "Second", "Two"]);
+  } finally {
+    const id = useSessions.getState().activeId;
+    useSessions.setState({ activeId: null });
+    if (id) await useSessions.getState().deleteSession(id);
+    resetPiStoreForTests();
+    clearChatStores();
+    resetPiClientForTests();
+    configureSessionDependenciesForTests(null);
+    resetBackendContainerForTests();
+    useSessions.setState(previous);
     setActiveTaskId("default");
   }
 });

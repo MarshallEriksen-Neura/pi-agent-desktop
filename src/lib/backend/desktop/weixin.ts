@@ -2,7 +2,7 @@ import type { WeixinDesktopWorkerStatus, WeixinPort, WeixinPowerStatus, WeixinRe
 import { desktopInvoke } from "./invoke";
 
 export const desktopWeixinPort: WeixinPort = {
-  history: () => desktopInvoke<WeixinRecord[]>("weixin_history"),
+  history: (beforeId) => desktopInvoke<WeixinRecord[]>("weixin_history", { beforeId }),
   forkSession: (id, serverProfileId) => desktopInvoke<WeixinSessionFork>("weixin_fork_session", { id, serverProfileId }),
   targets: () => desktopInvoke<WeixinTarget[]>("weixin_targets"),
   status: () => desktopInvoke<WeixinStatus>("weixin_status"),

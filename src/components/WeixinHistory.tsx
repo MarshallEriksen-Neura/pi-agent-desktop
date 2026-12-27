@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { MessagesSquare, X } from "lucide-react";
 import { getBackendKind, getPort } from "@/lib/backend/composition/container";
@@ -29,14 +29,31 @@ const forkErrorKeys: Record<string, string> = {
   forkUpgrade: "weixin.history.forkUpgrade",
 };
 
-function recordKey(record: WeixinRecord) {
-  return `${record.serverProfileId ?? "desktop"}:${record.id}`;
+function groupConversations(records: WeixinRecord[]) {
+  const groups = new Map<string, WeixinRecord[]>();
+  for (const record of records) {
+    const key = JSON.stringify([record.serverProfileId, record.targetId, record.conversationId ?? `task-${record.id}`]);
+    const turns = groups.get(key);
+    if (turns) turns.push(record);
+    else groups.set(key, [record]);
+  }
+  return Array.from(groups, ([key, turns]) => {
+    turns.sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
+    const latest = turns[turns.length - 1];
+    const title = Array.from(turns[0].prompt.trim().replace(/\s+/g, " ")).slice(0, 64).join("") || latest.label;
+    return { key, title, turns, latest, source: turns.find((turn) => turn.canFork) };
+  }).sort((a, b) => b.latest.createdAt - a.latest.createdAt || b.latest.id - a.latest.id);
 }
 
 export function WeixinHistory() {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [records, setRecords] = useState<WeixinRecord[]>();
+  const [loading, setLoading] = useState(false);
+  const [cursor, setCursor] = useState<{ before: number }>();
+  const [more, setMore] = useState<number>();
+  const [expanded, setExpanded] = useState<string>();
+  const conversations = useMemo(() => groupConversations(records ?? []), [records]);
   const [error, setError] = useState("");
   const [openingKey, setOpeningKey] = useState<string | null>(null);
   const [forkError, setForkError] = useState("");
@@ -49,24 +66,47 @@ export function WeixinHistory() {
   useEffect(() => {
     if (!open) return;
     let live = true;
-    setRecords(undefined);
+    if (cursor === undefined) setRecords(undefined);
+    setLoading(true);
+    setMore(undefined);
     setError("");
     setForkError("");
-    void port.history().then((items) => { if (live) setRecords(items); })
-      .catch((cause: unknown) => {
-        const code = cause instanceof Error ? cause.message : "";
-        if (live) setError(forkErrorKeys[code] ?? "settings.weixin.error.storage");
-      });
+    void (async () => {
+      let before = cursor?.before;
+      try {
+        // Each page is at most 100 tasks. Bound automatic SSH work for large archives.
+        for (let page = 0; page < 10; page++) {
+          const limit = before;
+          const items = await port.history(limit);
+          if (!live) return;
+          if (limit !== undefined && items.some((item) => item.id >= limit)) {
+            throw new Error("historyCursor");
+          }
+          setRecords((prior) => [...(prior ?? []), ...items]);
+          const last = items.at(-1);
+          // The SSH service can return a short page when replies are large.
+          if (!last || last.id <= 1) return;
+          before = last.id;
+        }
+        setMore(before);
+      } catch {
+        if (!live) return;
+        setError(before === undefined ? "settings.weixin.error.storage" : "weixin.history.incomplete");
+        setMore(before);
+      } finally {
+        if (live) setLoading(false);
+      }
+    })();
     return () => { live = false; };
-  }, [open, port]);
+  }, [open, port, cursor]);
 
-  const continueOnDesktop = async (record: WeixinRecord) => {
+  const continueOnDesktop = async (record: WeixinRecord, key: string, name: string) => {
     if (openingKey !== null || useWorkspace.getState().switching) return;
-    setOpeningKey(recordKey(record));
+    setOpeningKey(key);
     setForkError("");
     try {
       const fork = await port.forkSession(record.id, record.serverProfileId);
-      await useWorkspace.getState().openWeixinFork(fork, t("weixin.history.forkTitle", { label: record.label }));
+      await useWorkspace.getState().openWeixinFork(fork, t("weixin.history.forkTitle", { label: name }));
       setOpen(false);
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
@@ -79,7 +119,12 @@ export function WeixinHistory() {
   if (getBackendKind() !== "desktop-tauri") return null;
   return (
     <>
-      <button type="button" className="pi-row" onClick={() => setOpen(true)}
+      <button type="button" className="pi-row" onClick={() => {
+        setRecords(undefined);
+        setCursor(undefined);
+        setExpanded(undefined);
+        setOpen(true);
+      }}
         style={{ display: "flex", alignItems: "center", gap: 8, width: "calc(100% - 12px)",
           margin: "3px 6px 0", padding: "6px 10px", borderRadius: 8, border: "none",
           color: "var(--text-tertiary)", background: "transparent", fontSize: 12, cursor: "pointer" }}>
@@ -100,32 +145,45 @@ export function WeixinHistory() {
               <button ref={close} type="button" aria-label={t("common.close")} onClick={onClose} disabled={openingKey !== null}><X size={16} /></button>
             </header>
             {forkError && <p role="alert" style={{ marginBottom: 12 }}>{forkError}</p>}
-            {error ? <p role="alert">{t(error)}</p>
-              : records === undefined ? <p role="status">{t("common.loading")}</p>
-                : records.length === 0 ? <p>{t("settings.weixin.reply.empty")}</p>
-                  : records.map((record) => (
-                    <details key={recordKey(record)} style={{ padding: "9px 0", borderTop: "1px solid var(--separator)", fontSize: 13 }}>
-                      <summary style={{ cursor: "pointer", overflowWrap: "anywhere" }}>
-                        #{record.id} · {record.kind === "ssh" ? t("settings.weixin.ssh") : t("settings.weixin.reply.local")} · {record.label}
-                        {record.state === "awaiting_input" && ` · ${t(stateLabels.awaiting_input)}`}
-                      </summary>
-                      <div style={{ margin: "6px 0", color: "var(--text-secondary)" }}>
-                        {new Date(record.createdAt).toLocaleString()}
-                        {record.state !== "awaiting_input" && ` · ${t(stateLabels[record.state])}`}
-                      </div>
-                      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontWeight: 600 }}>{record.prompt}</p>
-                      {record.answer && (
-                        <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", marginTop: 8 }}>{record.answer}</p>
-                      )}
-                      {record.canFork && (
-                        <button type="button" className="pi-row" title={t("weixin.history.forkHint")}
-                          disabled={openingKey !== null} onClick={() => void continueOnDesktop(record)}
-                          style={{ marginTop: 8, border: "1px solid var(--separator)", padding: "5px 9px", borderRadius: 6 }}>
-                          {t(openingKey === recordKey(record) ? "common.loading" : "weixin.history.fork")}
-                        </button>
-                      )}
-                    </details>
-                  ))}
+            {records?.length === 0 && <p>{t("settings.weixin.reply.empty")}</p>}
+            {conversations.map(({ key, title, latest, turns, source }) => (
+              <section key={key} style={{ padding: "10px 0", borderTop: "1px solid var(--separator)", fontSize: 13 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <button type="button" className="pi-row" aria-expanded={expanded === key}
+                    onClick={() => setExpanded(expanded === key ? undefined : key)}
+                    style={{ flex: 1, minWidth: 0, textAlign: "left", padding: 6, background: "transparent",
+                      border: 0, color: "inherit", cursor: "pointer", overflowWrap: "anywhere", borderRadius: 6 }}>
+                    <strong>{expanded === key ? "▾ " : "▸ "}{title}</strong>
+                    <span style={{ display: "block", marginTop: 4, color: "var(--text-secondary)", fontSize: 12 }}>
+                      {latest.kind === "ssh" ? t("settings.weixin.ssh") : t("settings.weixin.reply.local")} · {latest.label}
+                      {latest.state === "awaiting_input" && ` · ${t(stateLabels.awaiting_input)}`}
+                      {" · "}{t("weixin.history.turns", { count: turns.length })} · {new Date(latest.createdAt).toLocaleString()}
+                    </span>
+                  </button>
+                  {source && (
+                    <button type="button" className="pi-row" title={t("weixin.history.forkHint")}
+                      disabled={openingKey !== null} onClick={() => void continueOnDesktop(source, key, title)}
+                      style={{ border: "1px solid var(--separator)", padding: "5px 9px", borderRadius: 6 }}>
+                      {t(openingKey === key ? "common.loading" : "weixin.history.fork")}
+                    </button>
+                  )}
+                </div>
+                {expanded === key && turns.map((record) => (
+                  <article key={record.id} style={{ padding: "10px 8px", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                    <div style={{ marginBottom: 6, color: "var(--text-secondary)", fontSize: 12 }}>
+                      #{record.id} · {new Date(record.createdAt).toLocaleString()} · {t(stateLabels[record.state])}
+                    </div>
+                    <p style={{ fontWeight: 600 }}>{record.prompt}</p>
+                    {record.answer && <p style={{ marginTop: 8, lineHeight: 1.6 }}>{record.answer}</p>}
+                  </article>
+                ))}
+              </section>
+            ))}
+            {loading && <p role="status">{t("common.loading")}</p>}
+            {error && <p role="alert">{t(error)}</p>}
+            {more !== undefined && <button type="button" className="pi-row" onClick={() => setCursor({ before: more })}>
+              {t("weixin.history.earlier")}
+            </button>}
           </div>
         </div>,
         document.body,

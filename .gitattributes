@@ -5,3 +5,5 @@
 remote-launcher/pi-desktop-launcher text eol=lf
 remote-launcher/pi-weixin-manage.sh text eol=lf
 remote-launcher/test-weixin-manage.sh text eol=lf
+remote-launcher/pi-weixin-upgrade.sh text eol=lf
+remote-launcher/test-weixin-upgrade.sh text eol=lf
