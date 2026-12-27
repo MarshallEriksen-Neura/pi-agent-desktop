@@ -21,6 +21,8 @@ import {
 import type { ExecutionBinding } from "../../src/lib/backend/ports/execution-target";
 import type { PiProcessStartOptions } from "../../src/lib/backend/ports/pi-process";
 import type { RemotePiProfilePort, RemoteTaskEnsureRequest } from "../../src/lib/backend/ports/remote-profiles";
+import type { RemoteSessionSummary, RemoteSessionsRequest } from "../../src/lib/backend/ports/remote-profiles";
+import { t } from "../../src/lib/i18n";
 
 class StateProcess implements PiProcessPort {
   readonly sent: PiCommand[] = [];
@@ -344,6 +346,74 @@ test("new remote sessions mint their own task without changing historical task b
       useSessions.setState({ sessions: [], activeId: null, executionBinding: { kind: "local", targetId: "local" } });
       setActiveTaskId("default");
     }
+  }
+});
+
+test("remote history refreshes missing write versions before trash and restore without overwriting conflicts", async () => {
+  const previous = useSessions.getState();
+  const binding = {
+    kind: "ssh" as const, profileId: "history", profileRevision: 1, hostAlias: "host",
+    remoteCwd: "/srv/app", launcherProtocolVersion: 1, expectedServerId: "server",
+  };
+  const legacy = { id: "first", name: "First", preview: "", createdAt: 1, updatedAt: 2 };
+  let remote: RemoteSessionSummary = { ...legacy, version: "a".repeat(64), metadataVersion: "b".repeat(64) };
+  let legacyOnly = true;
+  const writes: RemoteSessionsRequest[] = [];
+  configureBrowserBackend({
+    remoteProfiles: {
+      remoteSessions: async (_id: string, _rev: number, request: RemoteSessionsRequest) => {
+        const reply = { ok: true, serverId: "server" };
+        if (request.operation === "list") {
+          const { version, metadataVersion, ...row } = remote;
+          return { ...reply, sessions: [row] };
+        }
+        if (request.operation === "sync") {
+          if (legacyOnly) throw new Error("remoteSessionsUnsupported");
+          return { ...reply, changes: [remote], removedIds: [] };
+        }
+        if (request.operation !== "trash" && request.operation !== "restore") throw new Error("unexpected write");
+        writes.push(request);
+        assert.equal(request.expectedMetadataVersion, remote.metadataVersion);
+        const trashed = request.operation === "trash";
+        remote = { ...legacy, trashed, deletedAt: trashed ? 12 : undefined,
+          version: (trashed ? "c" : "e").repeat(64), metadataVersion: (trashed ? "d" : "f").repeat(64) };
+        return { ...reply, session: remote };
+      },
+    },
+  } as unknown as BackendPorts);
+  useSessions.setState({
+    executionBinding: binding, projectRoot: "history", remoteServerId: "server",
+    remoteRecords: [], sessions: [], activeId: null, trashedSessions: [], trashLoaded: false,
+  });
+  try {
+    const state = useSessions.getState();
+    await state.refreshRemoteHistory();
+    const first = useSessions.getState().sessions[0];
+    assert.equal(first.remoteMetadataVersion, undefined);
+    legacyOnly = false;
+    await state.deleteSession(first.id);
+    await state.refreshRemoteHistory();
+    assert.deepEqual(writes.map((request) => request.operation), ["trash"]);
+    legacyOnly = true;
+    await state.loadTrash();
+    const trash = useSessions.getState().trashedSessions[0];
+    assert.equal(trash.remoteMetadataVersion, undefined);
+    await assert.rejects(state.restoreTrashedSession(trash.tombstoneId, trash), { message: t("session.remoteHistoryReadOnly") });
+    legacyOnly = false;
+    remote = { ...remote, name: "Changed elsewhere" };
+    await assert.rejects(state.restoreTrashedSession(trash.tombstoneId, trash), { message: t("session.remoteMetadataConflict") });
+    assert.equal(writes.length, 1);
+    legacyOnly = true;
+    await state.loadTrash();
+    const updated = useSessions.getState().trashedSessions[0];
+    legacyOnly = false;
+    await state.restoreTrashedSession(updated.tombstoneId, updated);
+    await state.refreshRemoteHistory();
+    assert.deepEqual(writes.map((request) => request.operation), ["trash", "restore"]);
+    assert.equal(useSessions.getState().trashedSessions.length, 0);
+  } finally {
+    useSessions.setState(previous);
+    resetBackendContainerForTests();
   }
 });
 

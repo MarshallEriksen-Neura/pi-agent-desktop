@@ -18,6 +18,15 @@ export interface Toast {
   kind: "info" | "warning" | "error";
 }
 
+export interface NotificationEntry {
+  id: string;
+  message: string;
+  createdAt: number;
+  count: number;
+  unread: boolean;
+  taskId?: string;
+}
+
 /** A widget is a block of text lines an extension pins around the composer. */
 export interface ExtWidget {
   lines: string[];
@@ -133,6 +142,11 @@ interface ExtUiStore {
   /** modal requests across every task, oldest first; `queue[0]` is on screen */
   queue: QueuedExtRequest[];
   toasts: Toast[];
+  notifications: NotificationEntry[];
+  notificationsOpen: boolean;
+  setNotificationsOpen: (open: boolean) => void;
+  clearNotifications: () => void;
+  removeNotification: (id: string) => void;
   /** taskId → statusKey → text, rendered in that task's agent panel header */
   statuses: Record<string, Record<string, string>>;
   /** taskId → widgetKey → lines + placement, rendered around the composer */
@@ -161,17 +175,15 @@ interface ExtUiStore {
     opts?: { closing?: boolean }
   ) => void;
   dismissToast: (id: string) => void;
-  /**
-   * Push an app-level toast (not from a pi extension). Auto-dismisses after
-   * `ms` (default 5000). Used for non-extension surfaces such as the
-   * session-restore fallback warning.
-   */
-  pushToast: (message: string, kind?: Toast["kind"], ms?: number) => void;
+  /** Info goes to the drawer. Warnings and errors keep their own toast timers. */
+  pushToast: (message: string, kind?: Toast["kind"], ms?: number, taskId?: string) => void;
   /** AgentPanel calls this once it has moved editorText into its draft. */
   clearEditorText: () => void;
 }
 
 let toastSeq = 0;
+const HISTORY_LIMIT = 100;
+const REPEAT_WINDOW_MS = 30_000;
 
 /** setTitle — reflect in the document and, under Tauri, the native window. */
 function applyTitle(title: string) {
@@ -213,6 +225,17 @@ async function sendExtensionResponse(
 export const useExtUi = create<ExtUiStore>((set, get) => ({
   queue: [],
   toasts: [],
+  notifications: [],
+  notificationsOpen: false,
+  setNotificationsOpen: (open) => set((state) => ({
+    notificationsOpen: open,
+    notifications: open ? state.notifications : state.notifications.map((entry) =>
+      entry.unread ? { ...entry, unread: false } : entry),
+  })),
+  clearNotifications: () => set({ notifications: [] }),
+  removeNotification: (id) => set((state) => ({
+    notifications: state.notifications.filter((entry) => entry.id !== id),
+  })),
   statuses: {},
   widgets: {},
   editorText: null,
@@ -234,7 +257,7 @@ export const useExtUi = create<ExtUiStore>((set, get) => ({
 
       switch (req.method) {
         case "notify":
-          get().pushToast(req.message ?? "", req.notifyType ?? "info", 3800);
+          get().pushToast(req.message ?? "", req.notifyType ?? "info", 3800, taskId);
           return;
 
         case "setStatus": {
@@ -377,10 +400,25 @@ export const useExtUi = create<ExtUiStore>((set, get) => ({
   dismissToast: (id) =>
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
-  pushToast: (message, kind = "info", ms = 5000) => {
+  pushToast: (message, kind = "info", ms = 5000, taskId) => {
     const id = `toast-${++toastSeq}`;
-    set((s) => ({ toasts: [...s.toasts, { id, message, kind }] }));
-    setTimeout(() => get().dismissToast(id), ms);
+    if (kind !== "info") {
+      set((s) => ({ toasts: [...s.toasts, { id, message, kind }] }));
+      setTimeout(() => get().dismissToast(id), ms);
+      return;
+    }
+    if (!message.trim()) return;
+    const { notifications } = get();
+    const now = Date.now();
+    const repeat = notifications.find((entry) =>
+      entry.message === message && entry.taskId === taskId &&
+      now - entry.createdAt < REPEAT_WINDOW_MS);
+    const entry = {
+      id, message, taskId, createdAt: now, count: (repeat?.count ?? 0) + 1, unread: true,
+    };
+    set({
+      notifications: [entry, ...notifications.filter((item) => item !== repeat)].slice(0, HISTORY_LIMIT),
+    });
   },
 
   clearEditorText: () => set({ editorText: null }),

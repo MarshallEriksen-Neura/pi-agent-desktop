@@ -88,7 +88,28 @@ test("an unchanged delta keeps the row identities and only removes entries expli
   const result = reconcileRemoteHistory(rows, { ok: true, serverId: "server", changes: [changed], removedIds: [third.id] });
   assert.deepEqual(result, [first, changed]);
   assert.equal(result[0], first);
-  assert.equal(remoteHistoryRequest("/srv/project", "server", [session]).operation, "list");
+  assert.deepEqual(remoteHistoryRequest("/srv/project", "server", [session]), {
+    operation: "sync", cwd: "/srv/project", expectedServerId: "server", known: [],
+  });
+});
+
+test("history recovers from a legacy list without keeping rows absent from a full sync", async () => {
+  const row = { ...session, version: "1".repeat(64), metadataVersion: "2".repeat(64) };
+  configureBrowserBackend({
+    remoteProfiles: {
+      remoteSessions: async (_id: string, _revision: number, request: RemoteSessionsRequest) => {
+        assert.equal(request.operation, "sync");
+        assert.deepEqual(request.known, []);
+        return { ok: true, serverId: "server", changes: [row], removedIds: [] };
+      },
+    },
+  } as unknown as BackendPorts);
+  try {
+    const snapshot = await fetchRemoteHistory(profile("first"), "server", [session, { ...session, id: "gone" }]);
+    assert.deepEqual(snapshot?.records, [row]);
+  } finally {
+    resetBackendContainerForTests();
+  }
 });
 
 test("missing remote rows retain their local copy without retaining a stale write token", () => {
@@ -98,6 +119,35 @@ test("missing remote rows retain their local copy without retaining a stale writ
   assert.equal(retained.remoteMetadataVersion, undefined);
   assert.equal(retained.remoteBusy, false);
   assert.deepEqual(mergeRemoteHistory([cached], [], "other", "scope", profile("first")), []);
+});
+
+test("opening history confirms launcher support before recommending an upgrade", async () => {
+  let supported = true;
+  let attempts = 0;
+  configureBrowserBackend({
+    remoteProfiles: {
+      capabilities: async () => ({
+        supportsCapabilityQuery: true, capabilities: supported ? ["pi-remote-sessions-v1"] : [],
+      }),
+      remoteSessions: async (_id: string, _revision: number, request: RemoteSessionsRequest) => {
+        if (request.operation === "sync") return { ok: true, serverId: "server", changes: [], removedIds: [] };
+        if (++attempts !== 2) throw "remoteSessionsUnsupported";
+        return { ok: true, serverId: "server", sessions: [] };
+      },
+    },
+  } as unknown as BackendPorts);
+  try {
+    const open = () => fetchRemoteHistory(profile("first"), undefined, undefined);
+    assert.equal((await open())?.incremental, true);
+    assert.equal(attempts, 2);
+    await assert.rejects(open(), /remoteSessionsUnavailable/);
+    assert.equal(attempts, 4);
+    supported = false;
+    await assert.rejects(open(), (error) => error === "remoteSessionsUnsupported");
+    assert.equal(attempts, 5);
+  } finally {
+    resetBackendContainerForTests();
+  }
 });
 
 test("the first sync learns the server identity and only falls back for unsupported launchers", async () => {

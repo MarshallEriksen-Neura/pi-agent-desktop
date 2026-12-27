@@ -16,6 +16,7 @@ import { usePi } from "@/lib/pi/store";
 import { useSessions } from "@/lib/pi/sessions";
 import { useT, type MsgKey } from "@/lib/i18n";
 import { PiMark } from "@/components/PiMark";
+import { NotificationBell } from "./NotificationDrawer";
 
 // "Plugins" covers browsing for packages as well as managing installed ones —
 // /store/ redirects here rather than holding a rail slot of its own.
@@ -135,11 +136,13 @@ export function NavRail() {
         );
       })}
 
+      <div style={{ marginTop: "auto", marginBottom: 32 }}>
+        <NotificationBell />
+      </div>
       {/* connection dot pinned to the bottom */}
       <span
         title={t("nav.piStatus", { status: t(`status.${status}`) })}
         style={{
-          marginTop: "auto",
           width: 8,
           height: 8,
           borderRadius: 99,

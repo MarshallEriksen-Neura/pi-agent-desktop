@@ -24,6 +24,7 @@ import { useT } from "@/lib/i18n";
 import { IconButton, Kbd } from "./primitives";
 import { ProjectSwitcher } from "./ProjectSwitcher";
 import { WindowControls } from "./WindowControls";
+import { NotificationBell } from "./NotificationDrawer";
 
 /**
  * Frameless-style top bar. Acts as the Tauri window drag region.
@@ -191,6 +192,7 @@ export function TopBar() {
         </Kbd>
       </button>
 
+      {zenMode && <NotificationBell />}
       <IconButton label={t("topbar.toggleTerminal")} onClick={toggleTerminal} active={terminalOpen}>
         <SquareTerminal size={16} />
       </IconButton>

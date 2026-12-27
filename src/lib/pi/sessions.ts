@@ -729,6 +729,7 @@ async function hydrateNativeFile(meta: ChatSessionMeta, epoch: number): Promise<
 function showRemoteHistoryError(error: unknown): void {
   const code = errorText(error);
   const detail = code === "remoteSessionsTargetChanged" ? t("session.remoteHostChanged")
+    : code === "remoteSessionsUnavailable" ? t("session.remoteHistoryUnavailable")
     : code === "sessionConflict" || code === "remoteSessionProcessUnknown" ? t("session.remoteProcessConflict")
     : code === "sessionNotFound" || code === "remoteSessionTaskEnded" || code === "sessionIdentityChanged" ? t("session.remoteContextUnavailable")
     : code;
@@ -751,7 +752,7 @@ function remoteSessionRequest(
     return requestRemoteSessions(binding, { ...scope, operation });
   }
   const expectedMetadataVersion = session.remoteMetadataVersion;
-  if (!expectedMetadataVersion) throw new Error(t("session.remoteHistoryUpgrade"));
+  if (!expectedMetadataVersion) throw new Error(t("session.remoteHistoryReadOnly"));
   return requestRemoteSessions(binding, operation === "rename"
     ? { ...scope, operation, name: name ?? "", expectedMetadataVersion }
     : { ...scope, operation, expectedMetadataVersion });
@@ -1279,6 +1280,21 @@ async function mutateRemoteHistory(
       sameExecutionScope(target.executionBinding, current.executionBinding);
   };
   if (!stillCurrent()) throw new Error("remoteSessionsTargetChanged");
+  // A fresh session, a local copy and a legacy list can all lack a write
+  // version. Never replace an existing version: it guards against stale edits.
+  if (!target.remoteMetadataVersion) {
+    const epoch = catalogEpoch;
+    await refreshRemoteCatalog(true);
+    if (!stillCurrent()) throw new Error("remoteSessionsTargetChanged");
+    const row = useSessions.getState().remoteRecords?.find((item) => item.id === target.authoritySessionId);
+    if (!row) throw new Error(t("session.remoteHistoryCachedOnly"));
+    if (epoch !== catalogEpoch || !!row.trashed !== (operation === "restore") ||
+        row.name !== target.name || ("deletedAt" in target && (row.deletedAt ?? row.updatedAt) !== target.deletedAt)) {
+      throw new Error(t("session.remoteMetadataConflict"));
+    }
+    if (!row.metadataVersion) throw new Error(t("session.remoteHistoryReadOnly"));
+    target = { ...target, remoteMetadataVersion: row.metadataVersion };
+  }
   try {
     const reply = await remoteSessionRequest(target, operation, name);
     if (!stillCurrent()) throw new Error("remoteSessionsTargetChanged");

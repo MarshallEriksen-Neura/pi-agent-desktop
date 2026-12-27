@@ -52,15 +52,36 @@ export function remoteHistoryRequest(
   serverId: string | undefined,
   previous: readonly RemoteSessionSummary[] | undefined,
 ): RemoteSessionsRequest {
-  if (serverId && (!previous || previous.every((row) => row.version))) {
+  if (serverId) {
+    // A legacy list has no versions. Ask for a fresh snapshot so this connection
+    // can recover as soon as the launcher supports sync.
+    const versioned = previous && previous.every((row) => row.version && row.metadataVersion);
     return {
       operation: "sync",
       cwd,
       expectedServerId: serverId,
-      known: (previous ?? []).map(({ id, version }) => ({ id, version: version! })),
+      known: versioned ? previous.map(({ id, version }) => ({ id, version: version! })) : [],
     };
   }
   return { operation: "list", cwd, expectedServerId: serverId };
+}
+
+async function listRemoteHistory(binding: SshBinding, expectedServerId?: string) {
+  const list = () => requestRemoteSessions(binding, { operation: "list", cwd: binding.remoteCwd, expectedServerId });
+  try {
+    return await list();
+  } catch (error) {
+    if (!remoteHistoryUnsupported(error)) throw error;
+    // A mode error alone is not proof of an old installation. Confirm before
+    // prompting for an upgrade and retry the read once on a capable launcher.
+    const probe = await getPort("remoteProfiles").capabilities(binding.profileId);
+    if (probe.errorCode || !probe.supportsCapabilityQuery) throw new Error("remoteSessionsUnavailable");
+    if (!probe.capabilities.includes("pi-remote-sessions-v1")) throw error;
+    return list()?.catch((retryError) => {
+      if (remoteHistoryUnsupported(retryError)) throw new Error("remoteSessionsUnavailable");
+      throw retryError;
+    });
+  }
 }
 
 /** A legacy launcher can serve history with the original list operation. */
@@ -73,10 +94,9 @@ export async function fetchRemoteHistory(
   const request = remoteHistoryRequest(cwd, serverId, previous);
   let legacy: RemoteSessionsReply | undefined;
   if (request.operation === "list") {
-    legacy = await requestRemoteSessions(binding, request);
+    legacy = await listRemoteHistory(binding, serverId);
     if (!legacy) return;
     if (!legacy.sessions || (serverId && legacy.serverId !== serverId)) throw new Error("remoteSessionsInvalidReply");
-    if (previous) return { serverId: legacy.serverId, records: legacy.sessions, incremental: false };
   }
   const expectedServerId = serverId ?? legacy?.serverId;
   if (!expectedServerId) throw new Error("remoteSessionsInvalidReply");
@@ -85,10 +105,11 @@ export async function fetchRemoteHistory(
   try {
     const reply = await requestRemoteSessions(binding, sync);
     if (!reply || reply.serverId !== expectedServerId || reply.sessions) throw new Error("remoteSessionsInvalidReply");
-    return { serverId: reply.serverId, records: reconcileRemoteHistory(previous ?? [], reply), incremental: true };
+    const base = sync.known.length ? previous ?? [] : [];
+    return { serverId: reply.serverId, records: reconcileRemoteHistory(base, reply), incremental: true };
   } catch (error) {
     if (!remoteHistoryUnsupported(error)) throw error;
-    const fallback = legacy ?? await requestRemoteSessions(binding, { operation: "list", cwd, expectedServerId });
+    const fallback = legacy ?? await listRemoteHistory(binding, expectedServerId);
     if (!fallback || fallback.serverId !== expectedServerId || !fallback.sessions) throw new Error("remoteSessionsInvalidReply");
     return { serverId: expectedServerId, records: fallback.sessions, incremental: false };
   }

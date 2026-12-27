@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@appica/ui-react/styles.css";
+@import "./notifications.css";
 
 @source "../../node_modules/@appica/ui-react/dist";
 @source "../../node_modules/streamdown/dist/*.js";

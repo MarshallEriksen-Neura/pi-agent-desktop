@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { TooltipProvider } from "@appica/ui-react/tooltip";
 import { NavRail } from "./NavRail";
+import { NotificationDrawer } from "./NotificationDrawer";
 import { ExtensionSheet } from "./ExtensionSheet";
 import { CliUpdateToast } from "./CliUpdateToast";
 import { RestartPiToast } from "./RestartPiToast";
@@ -321,6 +322,7 @@ function MainShell({ children }: { children: React.ReactNode }) {
         <div style={{ flex: 1, minWidth: 0, height: "100%" }}>
           {!remoteMode || remoteRouteAllowed ? children : null}
         </div>
+        <NotificationDrawer />
         <ExtensionSheet />
         <CliUpdateToast />
         <RestartPiToast />
