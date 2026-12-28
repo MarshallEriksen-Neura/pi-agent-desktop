@@ -6,7 +6,7 @@
 // desktop UI can host the same login pi's `/login` hosts. No OAuth protocol
 // detail lives here.
 //
-// Invoked as: node <this> <pi-dist-index.js> <list|login|logout> [providerId] [oauth|api_key]
+// Invoked as: node <this> <pi-dist-index.js> <list|login|logout|image-models|thinking-models> [providerId] [oauth|api_key]
 //
 // stdout is strict JSONL (one message per line):
 //   {"kind":"ready"}
@@ -25,6 +25,8 @@
 // diverge from the pi RPC child that reads it whenever that variable is set.
 
 import { createInterface } from "node:readline";
+import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const [distPath, subcommand, providerId, method] = process.argv.slice(2);
@@ -183,17 +185,223 @@ async function runLogin(runtime) {
   );
 }
 
+// This one-shot helper never loads models.json, auth.json, or user extensions.
+// Pi owns version selection, ETag revalidation, freshness and the built-in overlay.
+const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const flags = ["forceAdaptiveThinking", "supportsMidConvoEffort"];
+const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const validName = (value) => typeof value === "string" && value.length > 0 && value.length <= 512 &&
+  value.trim() === value && !/[\x00-\x1f\x7f]/.test(value);
+
+function projectThinking(entries, providerId, bundledReasoning) {
+  if (!Array.isArray(entries) || entries.length > 16384) throw new Error("Invalid model catalog");
+  const models = [];
+  for (const entry of entries) {
+    if (entry?.type && entry.type !== "chat") continue;
+    if (!entry || !validName(entry.id) || !validName(entry.api) || !validName(entry.provider) ||
+        (providerId && entry.provider !== providerId)) throw new Error("Invalid catalog identity");
+    const { provider, api, id, thinkingLevelMap, compat } = entry;
+    if (entry.reasoning !== true) {
+      // A newer catalog can also disable thinking on a previously bundled model.
+      if (entry.reasoning === false && (providerId || bundledReasoning?.has(JSON.stringify([provider, api, id])))) {
+        models.push({ provider, api, id, reasoning: false });
+      }
+      continue;
+    }
+    const model = { provider, api, id, reasoning: true };
+    for (const object of [thinkingLevelMap, compat]) {
+      if (object !== undefined && (!object || typeof object !== "object" || Array.isArray(object))) {
+        throw new Error("Invalid catalog capabilities");
+      }
+    }
+    for (const key of levels) {
+      const value = thinkingLevelMap?.[key];
+      if (value === undefined) continue;
+      if (value !== null && !validName(value)) throw new Error("Invalid thinking level");
+      (model.thinkingLevelMap ??= {})[key] = value;
+    }
+    for (const key of flags) {
+      const value = compat?.[key];
+      if (value === undefined) continue;
+      if (typeof value !== "boolean") throw new Error("Invalid thinking flag");
+      (model.compat ??= {})[key] = value;
+    }
+    models.push(model);
+    if (models.length > 8192) throw new Error("Thinking catalog too large");
+  }
+  return models;
+}
+
+function cacheEntry(value, id) {
+  if (!Number.isSafeInteger(value?.lastModified) || value.lastModified < 0 ||
+      !Number.isSafeInteger(value.checkedAt) || value.checkedAt <= 0 || value.checkedAt > Date.now() + 60_000) return;
+  if (value.lastModified === 0 && Array.isArray(value.models) && value.models.length === 0) {
+    return { checkedAt: value.checkedAt, lastModified: 0, models: [] };
+  }
+  const models = projectThinking(value.models, id);
+  if (!models.length) return;
+  return { models, lastModified: value.lastModified, checkedAt: value.checkedAt,
+    ...(validName(value.etag) ? { etag: value.etag } : {}) };
+}
+
+async function readCache(file) {
+  try {
+    const stat = await lstat(file);
+    if (!stat.isFile() || stat.size > MAX_CATALOG_BYTES) return {};
+    const cache = JSON.parse(await readFile(file, "utf8"));
+    return cache && typeof cache === "object" && !Array.isArray(cache) ? cache : {};
+  } catch { return {}; }
+}
+
+async function saveCache(dir, file, cache) {
+  const body = JSON.stringify(cache);
+  if (Buffer.byteLength(body) > MAX_CATALOG_BYTES) throw new Error("Cache too large");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!(await lstat(dir)).isDirectory()) throw new Error("Invalid cache directory");
+  const temp = file + "." + process.pid + ".tmp";
+  const handle = await open(temp, "wx", 0o600);
+  try {
+    try { await handle.writeFile(body); await handle.sync(); } finally { await handle.close(); }
+    await rename(temp, file);
+  } finally { await unlink(temp).catch(() => {}); }
+}
+
+// Only Pi's public, versioned provider endpoints are allowed in this isolated process.
+// Rebuild the headers so neither ambient authorization nor provider credentials can escape.
+function catalogFetch(fetchImpl, allowed, signal) {
+  return async (input, init) => {
+    const url = new URL(input);
+    if (url.origin !== "https://pi.dev" || !allowed.has(url.pathname) || url.username || url.password ||
+        [...url.searchParams.keys()].some((key) => key !== "types")) throw new Error("Unexpected catalog endpoint");
+    const headers = new Headers({ Accept: "application/json" });
+    for (const key of ["user-agent", "if-none-match"]) {
+      const value = new Headers(init?.headers).get(key);
+      if (value) headers.set(key, value);
+    }
+    const response = await fetchImpl(url, { headers, redirect: "error", credentials: "omit",
+      signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return response;
+    }
+    if (!response.body) return response;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_CATALOG_BYTES) throw new Error("Provider catalog too large");
+        chunks.push(value);
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+    return new Response(Buffer.concat(chunks), { headers: response.headers });
+  };
+}
+
+async function thinkingModels(pi, dir, mode) {
+  const refresh = mode === "refresh";
+  const reply = (models) => exitWith({ kind: "thinking-models", models }, 0);
+  const file = dir && /^[0-9A-Za-z.-]+$/.test(pi.VERSION ?? "!") && join(dir, "thinking-v1-" + pi.VERSION + ".json");
+  if (refresh && (!file || process.env.PI_OFFLINE !== undefined)) return reply(null);
+  const readOnly = async () => { throw new Error("Read-only catalog"); };
+  const runtime = await pi.ModelRuntime.create({
+    modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
+    credentials: { read: async () => undefined, list: async () => [], modify: readOnly, delete: readOnly },
+  });
+  const snapshot = (bundledReasoning) => {
+    const rows = projectThinking(runtime.getModels(), undefined, bundledReasoning);
+    if (Buffer.byteLength(JSON.stringify(rows)) > MAX_CATALOG_BYTES - 128) throw new Error("Snapshot too large");
+    return rows;
+  };
+  const bundled = snapshot();
+  if (!file || typeof runtime.getProviders !== "function") return reply(refresh ? null : bundled);
+  const bundledReasoning = new Set(bundled.map((m) => JSON.stringify([m.provider, m.api, m.id])));
+  const saved = await readCache(file);
+  const cache = Object.create(null);
+  const providers = runtime.getProviders().filter((p) => p.refreshModelsAuth === "configured" && p.refreshModels && p.getModels().length);
+  const priority = new Set(["anthropic", "openai", "openai-codex", "google"]);
+  providers.sort((a, b) => Number(priority.has(b.id)) - Number(priority.has(a.id)));
+  const signal = AbortSignal.timeout(15_000);
+  let dirty = false;
+  const refreshProvider = async (provider, allowNetwork) => {
+    const id = provider.id;
+    const stored = cache[id];
+    let candidate;
+    await provider.refreshModels({ stored, allowNetwork, signal, publish: async ({ persist, update }) => {
+      if (signal.aborted) return false;
+      if (persist) {
+        const entry = cacheEntry(persist, id);
+        if (!entry || (stored && entry.lastModified < stored.lastModified)) return false;
+        candidate = entry;
+      }
+      update?.();
+      return true;
+    } });
+    // Pi may publish a freshness marker before throwing on a transient error.
+    if (candidate) { cache[id] = candidate; dirty = true; }
+  };
+  for (const provider of providers) {
+    try {
+      const entry = cacheEntry(saved[provider.id], provider.id);
+      if (!entry) continue;
+      cache[provider.id] = entry;
+      await refreshProvider(provider, false);
+    } catch { delete cache[provider.id]; }
+  }
+  let baseline;
+  try { baseline = snapshot(bundledReasoning); }
+  catch {
+    // Individually valid shards may still overflow the combined IPC response.
+    if (!refresh) return reply(bundled);
+    for (const provider of providers) {
+      delete cache[provider.id];
+      await refreshProvider(provider, false);
+    }
+    baseline = bundled;
+  }
+  if (!refresh) return reply(baseline);
+  const allowed = new Set(providers.map((p) => "/api/models/providers/" + encodeURIComponent(p.id)));
+  const original = globalThis.fetch;
+  globalThis.fetch = catalogFetch(original, allowed, signal);
+  try {
+    const queue = providers.values();
+    const worker = async () => {
+      for (const provider of queue) {
+        if (signal.aborted) return;
+        try { await refreshProvider(provider, true); } catch { /* Keep the last good entry for this provider. */ }
+      }
+    };
+    await Promise.all(Array.from({ length: 4 }, worker));
+  } finally { globalThis.fetch = original; }
+  if (!dirty) return reply(null);
+  const models = snapshot(bundledReasoning);
+  await saveCache(dir, file, cache);
+  return reply(JSON.stringify(models) === JSON.stringify(baseline) ? null : models);
+}
+
 async function main() {
   if (!distPath || !subcommand) {
     await exitWith({ kind: "error", message: "usage: <dist> <list|login|logout> …" }, 1);
   }
   const pi = await import(pathToFileURL(distPath).href);
+  if (subcommand === "thinking-models") return thinkingModels(pi, providerId, method);
   // `refreshOnCreate: false` keeps startup offline and fast; login needs the
   // provider's auth methods, not a fresh model catalog.
   const runtime = await pi.ModelRuntime.create({ refreshOnCreate: false });
   await emit({ kind: "ready" });
 
   switch (subcommand) {
+    case "image-models": {
+      // Static catalog only. Availability checks may run credential commands or refresh OAuth.
+      const models = runtime.getModelsOfType?.("image") ?? [];
+      const refs = models.slice(0, 2048).flatMap(({ provider, id }) =>
+        typeof provider === "string" && typeof id === "string" && provider.length + id.length <= 512
+          ? [provider + "/" + id] : []);
+      return exitWith({ kind: "image-models", refs }, 0);
+    }
     case "list":
       return runList(pi, runtime);
     case "login":

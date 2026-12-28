@@ -18,16 +18,19 @@ import {
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useT } from "@/lib/i18n";
+import { getPort } from "@/lib/backend/composition/container";
+import { useExtUi } from "@/lib/pi/ext-ui";
 import { isLongText, longTextPreview, longTextStats } from "@/lib/long-text";
 import { useMessageActions } from "@/lib/pi/message-actions";
 import { useSessions } from "@/lib/pi/sessions";
 import { useWorkspace } from "@/lib/workspace";
 import { workspaceTargetIdFor } from "@/lib/workspace-target";
 import {
+  argCommand,
   argPath,
-  mcpAuthCompleteExample,
   normPath,
   relPath,
+  shellPrompt,
   toolDetail,
   toolKind,
   toolTitle,
@@ -41,7 +44,7 @@ import { isPlanTool, summarizePlanCall, type PlanCallSummary } from "@/lib/pi/pl
 import { useFileInspector } from "@/lib/file-inspector";
 import { useSubagentRow } from "./Subagents";
 import type { ChatToolCall } from "@/lib/pi/chat";
-import { openExternal, openHtmlFile } from "@/lib/open-external";
+import { openHtmlFile } from "@/lib/open-external";
 import { ActivityLine } from "./ActivityLine";
 import { DiffStatBadge } from "./DiffStatBadge";
 import { ImageLightbox } from "./ImageLightbox";
@@ -492,9 +495,7 @@ function AssistantMessage({
               // settled, so a virtualized re-mount must not replay the whole list
               animateIn={animateIn && i === rows.length - 1}
             />
-            {row.tool.authUrl && (
-              <McpAuthHint url={row.tool.authUrl} toolName={row.tool.name} args={row.tool.args} />
-            )}
+            <ToolOutput tool={row.tool} />
           </div>
         ),
       )}
@@ -632,6 +633,30 @@ function AssistantMessage({
   );
 }
 
+function ToolOutput({ tool }: { tool: ChatToolCall }) {
+  const t = useT();
+  const [preview, setPreview] = useState<string | null>(null);
+  if (!tool.images?.length && !tool.omittedImages && tool.durationMs === undefined) return null;
+  const saveImage = tool.images?.length ? getPort("piConfiguration").saveToolImage : undefined;
+  return <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", fontSize: 12, color: "var(--text-secondary)" }}>
+    {tool.durationMs !== undefined && <span>{(tool.durationMs / 1000).toFixed(2)} s</span>}
+    {tool.images?.map((src, i) => (
+      <div key={i} style={{ display: "grid", gap: 4 }}>
+        <button type="button" aria-label={t("agent.viewImage")} onClick={() => setPreview(src)}>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={src} alt={t("agent.viewImage")} loading="lazy" decoding="async"
+            style={{ maxWidth: "min(240px, 100%)", maxHeight: 220, borderRadius: 10, cursor: "zoom-in" }} />
+        </button>
+        {saveImage ? <button type="button" onClick={() => void saveImage(src).catch(() =>
+          useExtUi.getState().pushToast(t("agent.saveImageFailed"), "error", 5000))}>{t("agent.saveImage")}</button> :
+        <a href={src} download={"pi-" + (i + 1) + "." + src.slice(11, src.indexOf(";"))}>{t("agent.saveImage")}</a>}
+      </div>
+    ))}
+    {tool.omittedImages && <span>{t("agent.outputImagesLimit")}</span>}
+    {preview && <ImageLightbox src={preview} onClose={() => setPreview(null)} />}
+  </div>;
+}
+
 /**
  * What the transcript shows for one message's tool calls.
  *
@@ -742,17 +767,27 @@ function LegacyToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boo
  * keep working and can be restored as the default without losing code.
  */
 function ToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }) {
+  const t = useT();
   if (!USE_AI_ELEMENTS_CHAT_PARTS) {
     return <LegacyToolRow tool={tool} animateIn={animateIn} />;
   }
-  const specialized = isSubagentTool(tool.name) || EDIT_TOOL.test(tool.name) || toolKind(tool.name) === "read";
+  const kind = toolKind(tool.name);
+  const specialized = isSubagentTool(tool.name) || EDIT_TOOL.test(tool.name) || kind === "read";
+  const command = kind === "bash" ? argCommand(tool.args) : undefined;
+  const detail = specialized ? undefined : toolDetail(tool.args);
   return (
-    <ElementsTool tool={tool}>
+    <ElementsTool
+      tool={tool}
+      trailing={command && (
+        <code className="ai-elements-command-preview">{shellPrompt(tool.name)} {command}</code>
+      )}
+    >
       {specialized ? (
         <LegacyToolRow tool={tool} animateIn={animateIn} />
       ) : (
         <div className="ai-elements-tool-detail">
-          {toolDetail(tool.args) || "No additional details"}
+          {command && <code className="ai-elements-command">{command}</code>}
+          {detail || (!command && t("agent.noToolDetails"))}
         </div>
       )}
     </ElementsTool>
@@ -945,45 +980,6 @@ function SubagentToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: b
       trailing={row.trailing}
       ariaLabel={row.label}
     />
-  );
-}
-
-function McpAuthHint({ url, toolName, args }: { url: string; toolName: string; args: unknown }) {
-  const t = useT();
-  const example = mcpAuthCompleteExample(toolName, args);
-  return (
-    <div
-      role="note"
-      style={{
-        display: "flex",
-        flexWrap: "wrap",
-        alignItems: "center",
-        gap: 7,
-        margin: "2px 0 5px 22px",
-        padding: "6px 8px",
-        borderLeft: "2px solid var(--accent)",
-        background: "color-mix(in srgb, var(--accent) 7%, transparent)",
-        fontSize: 11.5,
-        color: "var(--text-secondary)",
-      }}
-    >
-      <span>{t("mcp.authHint")}</span>
-      <button
-        type="button"
-        onClick={() => openExternal(url)}
-        style={{ border: 0, background: "transparent", color: "var(--accent)", cursor: "pointer", padding: 0, font: "inherit" }}
-      >
-        {t("mcp.openAuthUrl")}
-      </button>
-      <span style={{ maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontFamily: "var(--font-mono)", color: "var(--text-tertiary)" }}>
-        {url}
-      </span>
-      {example && (
-        <code style={{ flexBasis: "100%", overflowWrap: "anywhere", color: "var(--text-tertiary)", fontSize: 10.5 }}>
-          {example}
-        </code>
-      )}
-    </div>
   );
 }
 

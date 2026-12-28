@@ -144,6 +144,10 @@ export class PiClient {
     const ev = parsePiLine(line);
     if (!ev) return;
     if (ev.type === "session" && ev.id) this.lastSessionId = ev.id;
+    if (ev.type === "response" && ev.success && ev.command === "get_state") {
+      const id = (ev.data as { sessionId?: unknown } | undefined)?.sessionId;
+      if (typeof id === "string" && id) this.lastSessionId = id;
+    }
     if (ev.type === "response" && ev.id && this.pending.has(ev.id)) {
       const pending = this.pending.get(ev.id)!;
       this.pending.delete(ev.id);

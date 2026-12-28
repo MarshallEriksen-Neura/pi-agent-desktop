@@ -375,6 +375,62 @@ test("model capability overrides preserve string/null semantics and prune empty 
   reset();
 });
 
+test("chat token limits round-trip in Pi definitions and overrides without pinning defaults", async () => {
+  reset();
+  const disk = stubBackend({ stored: ["gpt-4o"], upstream: [] });
+  await usePiModels.getState().load();
+  const update = usePiModels.getState().updateModelCapabilities;
+  const limits = { contextWindow: 400000, maxTokens: 32000 };
+  await update(PROVIDER, "gpt-4o", limits);
+  await update("builtin", "chat", limits);
+  const custom = () => providerModels(disk.models().providers[PROVIDER])[0];
+  assert.deepEqual(custom(), { id: "gpt-4o", name: "gpt-4o", ...limits });
+  assert.deepEqual(disk.models().providers.builtin, { modelOverrides: { chat: limits } });
+  await update(PROVIDER, "gpt-4o", { reasoning: true });
+  assert.equal(custom().contextWindow, 400000);
+  await update(PROVIDER, "gpt-4o", { contextWindow: undefined, maxTokens: undefined });
+  assert.deepEqual(custom(), { id: "gpt-4o", name: "gpt-4o", reasoning: true });
+  await update("builtin", "chat", { contextWindow: undefined, maxTokens: undefined });
+  assert.equal(disk.models().providers.builtin, undefined);
+  reset();
+});
+
+test("clearing a higher-priority Pi override preserves the custom model's own limits", async () => {
+  reset();
+  const disk = stubBackend({ stored: [], upstream: [] });
+  await usePiModels.getState().load();
+  const definition = { id: "chat", contextWindow: 128000, maxTokens: 8192 };
+  usePiModels.setState({ data: { providers: { [PROVIDER]: {
+    models: [definition], modelOverrides: { chat: { contextWindow: 256000, compat: { store: false } } },
+  } } } });
+  const update = usePiModels.getState().updateModelCapabilities;
+  await update(PROVIDER, "chat", { contextWindow: 400000 });
+  assert.equal(disk.models().providers[PROVIDER].modelOverrides?.chat.contextWindow, 400000);
+  await update(PROVIDER, "chat", { contextWindow: undefined });
+  assert.deepEqual(disk.models().providers[PROVIDER], {
+    models: [definition], modelOverrides: { chat: { compat: { store: false } } },
+  });
+  reset();
+});
+
+test("clearing Claude flags preserves private compat fields on definitions and overrides", async () => {
+  reset();
+  const disk = stubBackend({ stored: [], upstream: [] });
+  await usePiModels.getState().load();
+  const compat = { forceAdaptiveThinking: true, supportsTemperature: false };
+  usePiModels.setState({ data: { providers: { [PROVIDER]: {
+    models: [{ id: "defined", compat }], modelOverrides: { builtin: { compat } },
+  } } } });
+  const update = usePiModels.getState().updateModelCapabilities;
+  await update(PROVIDER, "defined", { compat: undefined });
+  await update(PROVIDER, "builtin", { compat: { supportsMidConvoEffort: false } });
+  assert.deepEqual(disk.models().providers[PROVIDER], {
+    models: [{ id: "defined", compat: { supportsTemperature: false } }],
+    modelOverrides: { builtin: { compat: { supportsTemperature: false, supportsMidConvoEffort: false } } },
+  });
+  reset();
+});
+
 test("capability edits for a local model stay on the model definition", async () => {
   reset();
   const disk = stubBackend({ stored: ["gpt-4o"], upstream: [] });

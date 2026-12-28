@@ -44,7 +44,7 @@ if [ "$mode" = "--capabilities" ]; then
     printf '%s\n' 'capabilities_invalid_arguments' >&2
     exit 64
   fi
-  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":35,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
+  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":40,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
   exit 0
 fi
 
@@ -413,7 +413,7 @@ function runProviderSync() {
     hasOnlyKeys(value, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) &&
     Object.values(value).every((item) => item === null || typeof item === "string");
   const validateCost = (value, override) => {
-    if (!isObject(value) || !hasOnlyKeys(value, ["input", "output", "cacheRead", "cacheWrite", "tiers"])) return false;
+    if (!isObject(value) || !hasOnlyKeys(value, ["input", "output", "cacheRead", "cacheWrite", "imageOutput", "tiers"]) || !optional(value, "imageOutput", finiteNumber)) return false;
     const names = ["input", "output", "cacheRead", "cacheWrite"];
     if (!names.every((name) => override ? optional(value, name, finiteNumber) : finiteNumber(value[name]))) return false;
     return optional(value, "tiers", (tiers) => Array.isArray(tiers) && tiers.length <= MAX_PROVIDER_SYNC_MODELS &&
@@ -453,7 +453,7 @@ function runProviderSync() {
       "requiresReasoningContentOnAssistantMessages", "supportsOpenAIGrammarTools", "supportsStrictMode",
       "sendSessionAffinityHeaders", "supportsLongCacheRetention", "supportsAdditionalTools", "supportsToolSearch",
       "supportsEagerToolInputStreaming", "supportsCacheControlOnTools", "supportsTemperature", "forceAdaptiveThinking",
-      "allowEmptySignature", "supportsStrictTools", "supportsToolReferences"];
+      "supportsMidConvoEffort", "allowEmptySignature", "supportsStrictTools", "supportsToolReferences"];
     const keys = [...booleanKeys, "maxTokensField", "thinkingFormat", "chatTemplateKwargs", "chatTemplateArgs",
       "cacheControlFormat", "openRouterRouting", "vercelGatewayRouting", "deferredToolsMode", "sessionAffinityFormat"];
     if (!isObject(value) || !hasOnlyKeys(value, keys)) return false;
@@ -472,6 +472,10 @@ function runProviderSync() {
   };
   const validateModel = (model, override) => {
     if (!optional(model, "name", (value) => typeof value === "string") ||
+        !optional(model, "type", (v) => ["chat", "image", "classifier"].includes(v)) ||
+        !optional(model, "output", (v) => Array.isArray(v) && v.length <= 2 && v.includes("image") && v.every((m) => ["image", "text"].includes(m))) ||
+        !optional(model, "samplingParamsByThinkingLevel", (v) => isObject(v) && Object.entries(v).every(([level, params]) =>
+          ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level) && isObject(params))) ||
         (!override && (!optional(model, "api", (value) => typeof value === "string") ||
           !optional(model, "baseUrl", (value) => typeof value === "string"))) ||
         !optional(model, "reasoning", (value) => typeof value === "boolean") ||
@@ -484,19 +488,19 @@ function runProviderSync() {
     return true;
   };
   const validateDefinition = (definition) => {
-    const providerKeys = ["name", "baseUrl", "api", "oauth", "headers", "compat", "authHeader", "models", "modelOverrides"];
-    const modelKeys = ["id", "name", "api", "baseUrl", "reasoning", "thinkingLevelMap", "input", "cost",
-      "contextWindow", "maxTokens", "samplingParams", "headers", "compat"];
+    const providerKeys = ["name", "baseUrl", "api", "oauth", "headers", "compat", "authHeader", "models", "modelOverrides", "imageModelOverrides", "classifierModelOverrides"];
+    const modelKeys = ["id", "type", "name", "api", "baseUrl", "reasoning", "thinkingLevelMap", "input", "cost",
+      "contextWindow", "maxTokens", "output", "samplingParamsByThinkingLevel", "samplingParams", "headers", "compat"];
     const overrideKeys = ["name", "reasoning", "thinkingLevelMap", "input", "cost", "contextWindow",
-      "maxTokens", "samplingParams", "headers", "compat"];
+      "maxTokens", "output", "samplingParamsByThinkingLevel", "samplingParams", "headers", "compat"];
     if (!hasOnlyKeys(definition, providerKeys) || !boundedJson(definition) ||
         (definition.models !== undefined &&
           (!Array.isArray(definition.models) || definition.models.length > MAX_PROVIDER_SYNC_MODELS))) providerSyncFail("syncPayloadInvalid");
     const models = definition.models ?? [];
     const modelIds = new Set();
     for (const model of models) {
-      if (!hasOnlyKeys(model, modelKeys) || !validId(model.id) || modelIds.has(model.id) || !validateModel(model, false)) providerSyncFail("syncPayloadInvalid");
-      modelIds.add(model.id);
+      if (!hasOnlyKeys(model, modelKeys) || !validId(model.id) || modelIds.has((model.type ?? "chat") + ":" + model.id) || !validateModel(model, false)) providerSyncFail("syncPayloadInvalid");
+      modelIds.add((model.type ?? "chat") + ":" + model.id);
     }
     if (!optional(definition, "name", (value) => typeof value === "string") ||
         !optional(definition, "baseUrl", (value) => typeof value === "string") ||
@@ -505,9 +509,10 @@ function runProviderSync() {
         !optional(definition, "oauth", (value) => value === "radius") ||
         !optional(definition, "compat", validateCompat)) providerSyncFail("syncPayloadInvalid");
     inspectHeaders(definition.headers);
-    if (definition.modelOverrides !== undefined) {
-      if (!isObject(definition.modelOverrides) || Object.keys(definition.modelOverrides).length > MAX_PROVIDER_SYNC_MODELS) providerSyncFail("syncPayloadInvalid");
-      for (const [modelId, model] of Object.entries(definition.modelOverrides)) {
+    for (const overrides of [definition.modelOverrides, definition.imageModelOverrides, definition.classifierModelOverrides]) {
+      if (overrides === undefined) continue;
+      if (!isObject(overrides) || Object.keys(overrides).length > MAX_PROVIDER_SYNC_MODELS) providerSyncFail("syncPayloadInvalid");
+      for (const [modelId, model] of Object.entries(overrides)) {
         if (!validId(modelId) || !hasOnlyKeys(model, overrideKeys) || !validateModel(model, true)) providerSyncFail("syncPayloadInvalid");
       }
     }
@@ -737,6 +742,11 @@ async function runManagement() {
   const request = envelope.request;
   const operation = request.operation;
   if (operation !== "writeMcpConfig" && input.length > 64 * 1024) fail("requestTooLarge");
+  const automaticThinking = request.automaticThinking === true;
+  const modelOptions = [
+    ...(automaticThinking ? ["automaticThinking"] : []),
+    ...(Object.hasOwn(request, "expectedServerId") ? ["expectedServerId"] : []),
+  ];
   const allowedRequestKeys = {
     inspect: ["operation"],
     readSkillSource: ["operation", "sourceRef"],
@@ -749,8 +759,8 @@ async function runManagement() {
     readMcpConfig: ["operation", "scope"],
     writeMcpConfig: ["operation", "scope", "expectedState", "content"],
     discoverMcpSources: ["operation"],
-    inspectModels: ["operation", "scope"],
-    mutateModels: ["operation", "scope", "expectedState", "changes"],
+    inspectModels: ["operation", "scope", ...modelOptions],
+    mutateModels: ["operation", "scope", "expectedState", "changes", ...modelOptions],
     setEnabledModels: ["operation", "scope", "expectedState", "enabledModels"],
     fetchProviderModels: ["operation", "scope", "providerId"],
   };
@@ -769,6 +779,10 @@ async function runManagement() {
     if (envelope.remoteCwd !== null) fail("invalidRequest");
   } else if (typeof envelope.remoteCwd !== "string" || !path.isAbsolute(envelope.remoteCwd)) {
     fail("invalidRequest");
+  }
+  if (request.expectedServerId !== undefined) {
+    try { checkRemoteServerIdentity(request.expectedServerId, true); }
+    catch (error) { fail(error.message === "serverIdentityChanged" ? error.message : "invalidModelRequest"); }
   }
   const home = os.homedir();
   const spawnBounded = (command, args, timeout, maxBuffer, cwd) => spawnSync("sh", ["-c", [
@@ -808,9 +822,7 @@ async function runManagement() {
   const effectiveAgentRoot = configuredMcpRoot
     ? path.resolve(projectRoot, configuredMcpRoot === "~" ? home : configuredMcpRoot.startsWith("~/") ? path.join(home, configuredMcpRoot.slice(2)) : configuredMcpRoot)
     : agentRoot;
-  const mcpPaths = [...new Set(mcpEnvironment.PI_MCP_CONFIG_MODE?.trim().toLowerCase() === "exclusive"
-    ? [path.join(effectiveAgentRoot, "mcp.json")]
-    : [path.join(home, ".config", "mcp", "mcp.json"), path.join(home, ".agents", "mcp.json"),
+  const mcpPaths = [...new Set([path.join(home, ".config", "mcp", "mcp.json"), path.join(home, ".agents", "mcp.json"),
        path.join(home, ".agents", "mcp", "mcp.json"), path.join(effectiveAgentRoot, "mcp.json"),
        path.join(projectRoot, ".mcp.json"), path.join(projectPiRoot, "mcp.json")])];
   const assertMcpDirectory = (directory) => {
@@ -845,13 +857,17 @@ async function runManagement() {
     // Metadata only: never load extensions, execute server commands, or return raw JSON.
     const read = readMcpFile;
     const settings = [read(path.join(effectiveAgentRoot, "settings.json")), read(path.join(projectPiRoot, "settings.json"))];
-    const registered = settings.some(({ value }) => Array.isArray(value?.packages) && value.packages.some((entry) => {
-      const source = typeof entry === "string" ? entry : entry?.source;
-      return typeof source === "string" && /^npm:pi-mcp-adapter(?:@[^\s]+)?$/.test(source);
-    }));
-    const packages = [effectiveAgentRoot, projectPiRoot].map((root) => read(path.join(root, "npm", "node_modules", "pi-mcp-adapter", "package.json")));
-    const present = packages.some(({ value }) => value?.name === "pi-mcp-adapter");
-    // ponytail: inspect explicit standard JSON sources, not adapter imports/plugins/JSONC.
+    let nativeEnabled = true;
+    for (const { value, error } of settings) {
+      if (error || (value?.extensions !== undefined && !Array.isArray(value.extensions))) {
+        nativeEnabled = null;
+        break;
+      }
+      for (const extension of value?.extensions ?? []) {
+        if (extension === "-builtin:mcp") nativeEnabled = false;
+        if (extension === "+builtin:mcp" || extension === "builtin:mcp") nativeEnabled = true;
+      }
+    }
     // Per-file entries are intentionally not claimed to be the effective runtime config.
     const sources = mcpPaths.map((file) => {
       const loaded = read(file);
@@ -861,19 +877,19 @@ async function runManagement() {
         if (!isObject(loaded.value.mcpServers) || Object.keys(loaded.value.mcpServers).length > 1024) error = "unsupported";
         else for (const [name, entry] of Object.entries(loaded.value.mcpServers)) {
           if (!name || name.length > 256 || control.test(name) || !isObject(entry) ||
-              (entry.disabled !== undefined && typeof entry.disabled !== "boolean") ||
+              (entry.enabled !== undefined && typeof entry.enabled !== "boolean") ||
+              !(file === path.join(projectPiRoot, "mcp.json") && !entry.type) &&
               !((typeof entry.command === "string" && entry.command.trim()) || (typeof entry.url === "string" && entry.url.trim()))) {
             error = "unsupported"; continue;
           }
-          servers.push({ name, enabled: entry.disabled !== true });
+          servers.push({ name, enabled: entry.enabled !== false });
         }
       }
       return { path: file, exists: !loaded.missing, error, servers };
     });
     respond({ ok: true, operation, result: {
       agentDirectory: effectiveAgentRoot,
-      adapterRegistered: registered ? true : settings.some((entry) => entry.error) ? null : false,
-      adapterPackagePresent: present ? true : packages.some((entry) => entry.error) ? null : false,
+      nativeEnabled,
       sources,
       runtimeStatus: "unverified",
     } });
@@ -903,19 +919,23 @@ async function runManagement() {
         }).filter(Boolean);
       } else {
         if (!["global", "project"].includes(request.scope)) invalid();
-        // Only adapter-owned override paths; the renderer never supplies a filename.
+        // Only official Pi configuration paths; the renderer never supplies a filename.
         const file = path.join(request.scope === "global" ? effectiveAgentRoot : projectPiRoot, "mcp.json");
         if (operation === "readMcpConfig") result = snapshot(file);
         else {
-          if (request.scope === "project" && mcpEnvironment.PI_MCP_CONFIG_MODE?.trim().toLowerCase() === "exclusive") invalid("mcpProjectIgnored");
           if (typeof request.expectedState !== "string" || !/^[a-f0-9]{64}$/.test(request.expectedState) ||
               typeof request.content !== "string") invalid();
           if (Buffer.byteLength(request.content) > SETTINGS_MAX) invalid("mcpConfigTooLarge");
           let value;
           try { value = JSON.parse(request.content); } catch { invalid("invalidMcpConfiguration"); }
-          if (!isObject(value) || (value.mcpServers !== undefined && (!isObject(value.mcpServers) ||
+          const exposure = (v) => ["direct", "codemode", "deferred", "hidden", "codemode-deferred"].includes(v);
+          if (!isObject(value) || (value.autoEnableCodemode !== undefined && typeof value.autoEnableCodemode !== "boolean") ||
+              (value.mcpServers !== undefined && (!isObject(value.mcpServers) ||
               Object.keys(value.mcpServers).length > 1024 || Object.entries(value.mcpServers).some(([name, entry]) =>
                 !name || name.length > 256 || control.test(name) || !isObject(entry) ||
+                (entry.enabled !== undefined && typeof entry.enabled !== "boolean") ||
+                (entry.exposure !== undefined && !exposure(entry.exposure)) ||
+                (entry.toolExposure !== undefined && (!isObject(entry.toolExposure) || !Object.values(entry.toolExposure).every(exposure))) ||
                 (entry.disabled !== undefined && typeof entry.disabled !== "boolean"))))) invalid("invalidMcpConfiguration");
           const directory = path.dirname(file);
           assertMcpDirectory(directory);
@@ -939,7 +959,7 @@ async function runManagement() {
       }
     } catch (error) {
       const codes = ["invalidMcpRequest", "invalidMcpConfiguration", "mcpConfigUnreadable", "mcpConfigTooLarge",
-        "mcpProjectIgnored", "symlinkRejected", "configurationBusy", "configurationChanged"];
+        "symlinkRejected", "configurationBusy", "configurationChanged"];
       errorCode = codes.includes(error.message) ? error.message : "remoteMcpOperationFailed";
     } finally {
       if (temp) { try { fs.unlinkSync(temp); } catch {} }
@@ -950,8 +970,9 @@ async function runManagement() {
   }
   if (["inspectModels", "mutateModels", "setEnabledModels", "fetchProviderModels"].includes(operation)) {
     const invalid = (code = "invalidModelRequest") => { throw new Error(code); };
-    const modelKeys = ["name", "reasoning", "thinkingLevelMap", "input", "contextWindow", "maxTokens"];
-    const capabilityKeys = ["reasoning", "thinkingLevelMap"];
+    const thinkingKeys = ["forceAdaptiveThinking", "supportsMidConvoEffort"];
+    const capabilityKeys = ["reasoning", "thinkingLevelMap", "compat", "contextWindow", "maxTokens"];
+    const modelKeys = ["type", "api", "output", "samplingParamsByThinkingLevel", "name", "input", ...capabilityKeys];
     const id = (value) => typeof value === "string" && value.length > 0 && value.length <= 512 &&
       value.trim() === value && !control.test(value) && !["__proto__", "prototype", "constructor"].includes(value);
     const endpoint = (value) => {
@@ -962,18 +983,35 @@ async function runManagement() {
     const fieldsValid = (fields, keys) => isObject(fields) && Object.keys(fields).every((key) => {
       const value = fields[key];
       if (!keys.includes(key)) return false;
+      // Null clears one flag. Never accept replacement or deletion of the entire private object.
+      if (key === "compat") return isObject(value) && Object.entries(value).every(([flag, setting]) =>
+        thinkingKeys.includes(flag) && (typeof setting === "boolean" || setting === null));
       if (value === null) return true;
+      if (key === "type") return ["chat", "image", "classifier"].includes(value);
+      if (key === "api") return typeof value === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(value);
+      if (key === "output") return Array.isArray(value) && value.includes("image") && value.length <= 2 && value.every((m) => ["image", "text"].includes(m));
+      if (key === "samplingParamsByThinkingLevel") return isObject(value) && Object.entries(value).every(([level, params]) =>
+        ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level) && isObject(params) &&
+        Object.entries(params).every(([k,v]) => /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(k) && (Number.isFinite(v) || typeof v === "boolean")));
       if (key === "name") return id(value);
       if (key === "reasoning") return typeof value === "boolean";
       if (key === "input") return Array.isArray(value) && value.length > 0 && value.length <= 2 &&
         value.every((item) => ["text", "image"].includes(item));
       if (["contextWindow", "maxTokens"].includes(key)) return Number.isSafeInteger(value) && value > 0;
       if (key === "thinkingLevelMap") return isObject(value) && Object.entries(value).every(([level, mapped]) =>
-        ["off", "minimal", "low", "medium", "high", "xhigh"].includes(level) && (mapped === null || id(mapped)));
+        ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level) && (mapped === null || id(mapped)));
       return false;
     });
     const projectAgent = path.join(projectPiRoot, "agent");
-    const modelRoot = request.scope === "global" ? agentRoot : projectAgent;
+    // Match Pi's actual launch environment. Never fall back to a different agent directory.
+    const automaticScope = () => {
+      const dir = projectAgentEnvironment(projectRoot).PI_CODING_AGENT_DIR;
+      if (!dir || dir === agentRoot || dir === "~/.pi/agent") return "global";
+      if (dir === projectAgent || dir === ".pi/agent") return projectAgent === agentRoot ? "global" : "project";
+      return null;
+    };
+    const scope = automaticThinking ? automaticScope() : request.scope;
+    const modelRoot = scope === "global" ? agentRoot : projectAgent;
     const modelsPath = path.join(modelRoot, "models.json");
     const globalSettingsPath = path.join(agentRoot, "settings.json");
     const projectSettingsPath = path.join(projectPiRoot, "settings.json");
@@ -1009,9 +1047,9 @@ async function runManagement() {
       const global = read(globalSettingsPath);
       const project = read(projectSettingsPath);
       const models = read(modelsPath);
-      const projectAgentActive = projectAgent !== agentRoot &&
+      const projectAgentActive = automaticThinking ? scope === "project" : projectAgent !== agentRoot &&
         projectAgentEnvironment(projectRoot).PI_CODING_AGENT_DIR === projectAgent;
-      const projectAgentSettings = projectAgentActive || (operation === "mutateModels" && request.scope === "project")
+      const projectAgentSettings = projectAgentActive || (operation === "mutateModels" && scope === "project")
         ? enabled(read(path.join(projectAgent, "settings.json")).value)
         : null;
       if (models.value.providers === undefined) models.value.providers = {};
@@ -1021,27 +1059,44 @@ async function runManagement() {
           provider.models.some((model) => !isObject(model) || !id(model.id)))) ||
           (provider.modelOverrides !== undefined && !isObject(provider.modelOverrides))) invalid("invalidModelConfiguration");
       }
-      const stateToken = crypto.createHash("sha256").update(JSON.stringify([models.text, global.text, project.text])).digest("hex");
+      const tokenInputs = [models.text, global.text, project.text];
+      if (automaticThinking) tokenInputs.push(modelsPath, request.expectedServerId ?? "");
+      const stateToken = crypto.createHash("sha256").update(JSON.stringify(tokenInputs)).digest("hex");
       return { models: models.value, global: global.value, project: project.value, stateToken,
         projectAgent: projectAgentActive ? { enabledModels: projectAgentSettings } : null };
     };
     const publicSnapshot = (state) => {
       const providers = Object.create(null);
-      const projectFields = (model, keys) => Object.fromEntries(keys.filter((key) =>
-        model[key] !== undefined && fieldsValid({ [key]: model[key] }, keys)).map((key) => [key, model[key]]));
+      const projectFields = (model, keys) => {
+        const fields = Object.fromEntries(keys.filter((key) => key !== "compat" &&
+          model[key] !== undefined && fieldsValid({ [key]: model[key] }, keys)).map((key) => [key, model[key]]));
+        if (keys.includes("compat") && (model.type ?? "chat") === "chat" && isObject(model.compat)) {
+          const flags = thinkingKeys.filter((key) => typeof model.compat[key] === "boolean");
+          if (flags.length) fields.compat = Object.fromEntries(flags.map((key) => [key, model.compat[key]]));
+        }
+        return fields;
+      };
       for (const [providerId, provider] of Object.entries(state.models.providers)) {
         if (!id(providerId)) invalid("invalidModelConfiguration");
         providers[providerId] = { remoteManaged: true,
+          ...projectFields(provider, ["compat"]),
           ...(endpoint(provider.baseUrl) ? { baseUrl: provider.baseUrl } : {}),
           ...(typeof provider.api === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(provider.api) ? { api: provider.api } : {}),
           models: (provider.models ?? []).map((model) => ({ id: model.id, ...projectFields(model, modelKeys) })),
+          ...Object.fromEntries(["imageModelOverrides", "classifierModelOverrides"].filter((key) => provider[key] !== undefined).map((key) => {
+            if (!isObject(provider[key])) invalid("invalidModelConfiguration");
+            return [key, Object.fromEntries(Object.entries(provider[key]).map(([modelId, fields]) => {
+              if (!id(modelId) || !isObject(fields)) invalid("invalidModelConfiguration");
+              return [modelId, projectFields(fields, key === "imageModelOverrides" ? ["name", "input", "output"] : ["name", "input"])];
+            }))];
+          })),
           modelOverrides: Object.fromEntries(Object.entries(provider.modelOverrides ?? {}).map(([modelId, fields]) => {
             if (!id(modelId) || !isObject(fields)) invalid("invalidModelConfiguration");
             return [modelId, projectFields(fields, capabilityKeys)];
           })),
         };
       }
-      return { scope: request.scope, stateToken: state.stateToken, data: { providers },
+      return { scope, stateToken: state.stateToken, data: { providers },
         enabledModels: { global: enabled(state.global), project: enabled(state.project) },
         projectAgent: state.projectAgent };
     };
@@ -1062,6 +1117,9 @@ async function runManagement() {
       try {
         const fd = fs.openSync(temp, "wx", 0o600);
         try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        if (automaticThinking && (automaticScope() !== scope || readState().stateToken !== request.expectedState)) {
+          invalid("configurationChanged");
+        }
         fs.renameSync(temp, file);
       } finally { try { fs.unlinkSync(temp); } catch (error) { if (error.code !== "ENOENT") throw error; } }
     };
@@ -1070,24 +1128,39 @@ async function runManagement() {
     try {
       if (!["global", "project"].includes(request.scope)) invalid();
       const mutating = ["mutateModels", "setEnabledModels"].includes(operation);
+      if (automaticThinking) {
+        if (!mutating && request.scope !== "global") invalid();
+        if (!scope) invalid("unsupportedAgentDirectory");
+        if (mutating && request.scope !== scope) invalid("configurationChanged");
+      }
       if (mutating) {
         if (typeof request.expectedState !== "string" || !/^[a-f0-9]{64}$/.test(request.expectedState)) invalid();
         acquire(agentRoot, ".pi-desktop-management.lock");
       }
       acquire(modelRoot, ".provider-sync.lock");
+      if (automaticThinking && automaticScope() !== scope) invalid("configurationChanged");
       if (fs.existsSync(path.join(modelRoot, ".provider-sync.journal.json"))) invalid("remoteRecoveryRequired");
       const state = readState();
       if (mutating && state.stateToken !== request.expectedState) invalid("configurationChanged");
       if (operation === "inspectModels") result = publicSnapshot(state);
       if (operation === "mutateModels") {
         if (!Array.isArray(request.changes) || request.changes.length > 4096) invalid();
+        if (automaticThinking && !request.changes.length) invalid();
         for (const change of request.changes) {
           if (!isObject(change) || !id(change.providerId)) invalid();
           const shapes = { "provider.remove": ["kind", "providerId"], "provider.edit": ["kind", "providerId", "baseUrl", "api"],
             "provider.apiKey": ["kind", "providerId", "apiKey"],
-            "model.remove": ["kind", "providerId", "modelId"], "model.edit": ["kind", "providerId", "modelId", "fields"],
+            "model.remove": ["kind", "providerId", "modelId", "modelType"], "model.edit": ["kind", "providerId", "modelId", "modelType", "fields"],
+            "model.override": ["kind", "providerId", "modelId", "group", "fields"],
             "model.capabilities": ["kind", "providerId", "modelId", "fields"] };
+          // Pre-identity clients only select by ID. Reject ambiguous writes below.
+          const legacyModel = ["model.remove", "model.edit"].includes(change.kind) && !Object.hasOwn(change, "modelType");
+          if (legacyModel) shapes[change.kind] = shapes[change.kind].filter((key) => key !== "modelType");
           if (!Object.hasOwn(shapes, change.kind) || !onlyKeys(change, shapes[change.kind])) invalid();
+          if (automaticThinking && (change.kind !== "model.edit" || change.modelType !== "chat" ||
+              !Object.hasOwn(state.models.providers, change.providerId) ||
+              !fieldsValid(change.fields, ["reasoning", "thinkingLevelMap", "compat"]) ||
+              !Object.keys(change.fields).length || (change.fields.compat && !Object.keys(change.fields.compat).length))) invalid();
           if (change.kind === "provider.remove") { delete state.models.providers[change.providerId]; continue; }
           const provider = state.models.providers[change.providerId] ?? {};
           state.models.providers[change.providerId] = provider;
@@ -1101,21 +1174,51 @@ async function runManagement() {
             provider.apiKey = change.apiKey;
           } else {
             if (!id(change.modelId)) invalid();
-            if (change.kind === "model.remove") provider.models = (provider.models ?? []).filter((model) => model.id !== change.modelId);
+            const kind = legacyModel ? change.fields?.type ?? "chat" :
+              ["model.remove", "model.edit"].includes(change.kind) ? change.modelType : "chat";
+            if (legacyModel && provider.models?.some((m) => m.id === change.modelId && (m.type ?? "chat") !== kind)) invalid();
+            if (!["chat", "image", "classifier"].includes(kind)) invalid();
+            if (change.kind === "model.edit" && (change.fields?.type ?? "chat") !== kind) invalid();
+            const matches = (model) => model.id === change.modelId && (model.type ?? "chat") === kind;
+            if (change.kind === "model.remove") provider.models = (provider.models ?? []).filter((model) => !matches(model));
             else {
               const capability = change.kind === "model.capabilities";
-              if (!fieldsValid(change.fields, capability ? capabilityKeys : modelKeys)) invalid();
+              const nonChat = change.kind === "model.override";
+              const group = nonChat ? change.group : "modelOverrides";
+              if (nonChat && !["imageModelOverrides", "classifierModelOverrides"].includes(group)) invalid();
+              const keys = group === "imageModelOverrides" ? ["name", "input", "output"] : ["name", "input"];
+              if (!fieldsValid(change.fields, nonChat ? keys : capability ? capabilityKeys : modelKeys)) invalid();
               let target;
-              if (capability) {
-                provider.modelOverrides ??= {};
-                target = provider.modelOverrides[change.modelId] ??= {};
+              if (capability || nonChat) {
+                provider[group] ??= {};
+                if (!isObject(provider[group])) invalid();
+                target = provider[group][change.modelId] ??= {};
+                if (!isObject(target)) invalid();
               } else {
                 provider.models ??= [];
-                target = provider.models.find((model) => model.id === change.modelId);
+                target = provider.models.find(matches);
+                if (automaticThinking && (!target || provider.models.filter(matches).length !== 1)) invalid();
                 if (!target) { target = { id: change.modelId, name: change.modelId }; provider.models.push(target); }
               }
-              for (const [key, value] of Object.entries(change.fields)) { if (value === null) delete target[key]; else target[key] = value; }
-              if (capability && Object.keys(target).length === 0) delete provider.modelOverrides[change.modelId];
+              for (const [key, value] of Object.entries(change.fields)) {
+                // Automatic edits must not overwrite invalid values hidden from the inspected snapshot.
+                if (automaticThinking && key !== "compat" && Object.hasOwn(target, key) &&
+                    (target[key] === null || !fieldsValid({ [key]: target[key] }, modelKeys))) invalid("invalidModelConfiguration");
+                if (key === "compat") {
+                  if (kind !== "chat" || (target.compat !== undefined && !isObject(target.compat))) invalid();
+                  target.compat ??= {};
+                  for (const [flag, setting] of Object.entries(value)) {
+                    if (automaticThinking && Object.hasOwn(target.compat, flag) && typeof target.compat[flag] !== "boolean") {
+                      invalid("invalidModelConfiguration");
+                    }
+                    if (setting === null) delete target.compat[flag];
+                    else target.compat[flag] = setting;
+                  }
+                  if (!Object.keys(target.compat).length) delete target.compat;
+                } else if (value === null) delete target[key];
+                else target[key] = value;
+              }
+              if ((capability || nonChat) && Object.keys(target).length === 0) delete provider[group][change.modelId];
             }
           }
         }
@@ -1174,7 +1277,7 @@ async function runManagement() {
     } catch (error) {
       const codes = ["invalidModelRequest", "invalidModelConfiguration", "symlinkRejected", "fileTooLarge", "configurationBusy",
         "configurationChanged", "remoteRecoveryRequired", "providerEndpointUnavailable", "remoteCredentialCommandUnsupported",
-        "providerFetchFailed", "responseTooLarge", "providerModelListEmpty"];
+        "providerFetchFailed", "responseTooLarge", "providerModelListEmpty", "unsupportedAgentDirectory"];
       errorCode = codes.includes(error.message) ? error.message : "remoteModelOperationFailed";
     } finally {
       for (const lock of locks.reverse()) {
@@ -5472,7 +5575,7 @@ function runTaskMode() {
       return names.length > 0 ? baseOf(names[0]) : 1;
     };
     // Converts a sequence into (segment, byte offset) by counting newlines. One scan
-    // of one segment, bounded by SEGMENT_MAX_BYTES, paid once per attach.
+    // of one segment per attach. A single tool image record may exceed the rotation threshold.
     const locate = (target) => {
       const names = listSegments(directory);
       if (names.length === 0) return null;
@@ -5893,29 +5996,50 @@ function runTaskMode() {
       append(record);
     };
     const framer = (stream, observe = null) => {
-      let pending = Buffer.alloc(0);
+      // Keep generated image blocks intact without raising the cap for arbitrary logs.
+      // Retain chunk slices and join once, even when a line spans hundreds of reads.
+      let chunks = [];
+      let length = 0;
+      let dropping = false;
+      let limit = MAX_EVENT_BYTES;
+      const finish = () => {
+        if (!dropping) {
+          const record = Buffer.concat(chunks, length);
+          if (observe) observe(record);
+          emit(stream, record);
+        }
+        chunks = [];
+        length = 0;
+        limit = MAX_EVENT_BYTES;
+        dropping = false;
+      };
       return {
         push(chunk) {
-          pending = pending.length > 0 ? Buffer.concat([pending, chunk]) : chunk;
-          for (;;) {
-            const index = pending.indexOf(0x0a);
-            if (index === -1) break;
-            const record = pending.subarray(0, index);
-            if (observe) observe(record);
-            emit(stream, record);
-            pending = pending.subarray(index + 1);
-          }
-          if (pending.length > MAX_EVENT_BYTES) {
-            emit(stream, pending.subarray(0, MAX_EVENT_BYTES), true);
-            pending = Buffer.alloc(0);
+          let start = 0;
+          while (start < chunk.length) {
+            const end = chunk.indexOf(0x0a, start);
+            const piece = chunk.subarray(start, end < 0 ? chunk.length : end);
+            if (!dropping) {
+              if (stream === "stdout" && length <= MAX_EVENT_BYTES && length + piece.length > MAX_EVENT_BYTES) {
+                const prefix = Buffer.concat([...chunks, piece], 512).toString("utf8");
+                if (/^\s*\{\s*"type"\s*:\s*"tool_execution_end"/.test(prefix) ||
+                    prefix.includes('"type":"response","command":"get_entries"')) limit = 34 * MAX_EVENT_BYTES;
+              }
+              if (length + piece.length > limit) {
+                emit(stream, Buffer.concat([...chunks, piece], MAX_EVENT_BYTES), true);
+                chunks = [];
+                dropping = true;
+              } else {
+                chunks.push(piece);
+                length += piece.length;
+              }
+            }
+            if (end < 0) break;
+            finish();
+            start = end + 1;
           }
         },
-        flush() {
-          if (pending.length === 0) return;
-          if (observe) observe(pending);
-          emit(stream, pending);
-          pending = Buffer.alloc(0);
-        },
+        flush() { if (length || dropping) finish(); },
       };
     };
 
@@ -6001,7 +6125,8 @@ function runTaskMode() {
           commit({ ...association, ...(sessionChanged ? { sessionBaseSequence: nextSequence } : {}) }, true);
         }
       } catch { requestStop("SIGTERM"); }
-      if (event?.type === "response" && event.success === false && typeof event.id === "string") {
+      if (event?.type === "response" && typeof event.id === "string" &&
+          (event.success === false || ["handled", "queued"].includes(event.data?.disposition))) {
         if (!pendingTurns.delete(event.id)) return;
         activityEpoch += 1;
         publishBusy();
@@ -6016,7 +6141,7 @@ function runTaskMode() {
         publishBusy();
         return;
       }
-      if (event?.type === "agent_settled" || (event?.type === "agent_end" && event.willRetry !== true)) {
+      if (event?.type === "agent_settled") {
         activityEpoch += 1;
         activityActive = false;
         publishBusy();

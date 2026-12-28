@@ -17,7 +17,6 @@
 
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +32,7 @@ const SIDECAR_SOURCE: &str = include_str!("provider_auth_sidecar.mjs");
 /// backend-boundary check locks that namespace to the three pi process events.
 const EVENT_NAME: &str = "provider-auth://event";
 
-/// One-shot subcommands (`list`, `logout`) are local work.
+/// Upper bound for one-shot auth and catalog commands, including background refresh.
 const ONESHOT_TIMEOUT: Duration = Duration::from_secs(45);
 /// A login waits on a human in a browser.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -46,22 +45,19 @@ struct SidecarEvent {
 }
 
 /// Sidecar script materialized next to nothing else, removed on drop.
-struct SidecarScript(PathBuf);
+struct SidecarScript(tempfile::NamedTempFile);
 
 impl SidecarScript {
     fn write() -> Result<Self, String> {
-        // A per-process unique name keeps concurrent app instances apart.
-        let name = format!("pi-provider-auth-{}.mjs", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, SIDECAR_SOURCE)
-            .map_err(|error| format!("cannot write login helper to {}: {error}", path.display()))?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for SidecarScript {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // Catalog reads can overlap each other and a login in the same process.
+        let mut file = tempfile::Builder::new()
+            .prefix("pi-provider-auth-")
+            .suffix(".mjs")
+            .tempfile()
+            .map_err(|error| format!("cannot create login helper: {error}"))?;
+        file.write_all(SIDECAR_SOURCE.as_bytes())
+            .map_err(|error| format!("cannot write login helper: {error}"))?;
+        Ok(Self(file))
     }
 }
 
@@ -82,7 +78,7 @@ fn sidecar_command(script: &SidecarScript, args: &[&str]) -> Result<Command, Str
     let dist = runtime.dist_index()?;
     let mut command = Command::new(runtime.require_node()?);
     runtime.configure_command(&mut command);
-    command.arg(&script.0);
+    command.arg(script.0.path());
     command.arg(dist);
     command.args(args);
     command
@@ -95,8 +91,7 @@ fn sidecar_command(script: &SidecarScript, args: &[&str]) -> Result<Command, Str
 
 /// Run a subcommand to completion and return its stdout lines.
 ///
-/// Both callers (`list`, `logout`) are short and produce a single terminal
-/// message, so buffering is bounded and blocking is acceptable.
+/// Catalog and auth queries produce a single terminal message.
 fn run_oneshot(args: &[&str]) -> Result<Vec<String>, String> {
     let script = SidecarScript::write()?;
     let mut command = sidecar_command(&script, args)?;
@@ -177,6 +172,86 @@ pub async fn provider_auth_list() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(|| run_oneshot(&["list"]))
         .await
         .map_err(|error| format!("login helper task failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn pi_image_models() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let lines = run_oneshot(&["image-models"])?;
+        let result = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|item| item["kind"] == "image-models")
+            .ok_or("image catalog unavailable")?;
+        Ok(result["refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str())
+            .filter(|name| name.len() <= 512 && !name.chars().any(char::is_control))
+            .take(2048)
+            .map(str::to_owned)
+            .collect())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// A background download never holds the offline reader's lock. Skip duplicate
+// refreshes instead of queueing another request behind a slow network.
+static CATALOG_REFRESH: Mutex<()> = Mutex::new(());
+static CATALOG_READ: Mutex<()> = Mutex::new(());
+
+fn thinking_catalog(
+    cache: Option<&std::path::Path>,
+    refresh: bool,
+    run: impl FnOnce(&[&str]) -> Result<Vec<String>, String>,
+) -> Result<serde_json::Value, String> {
+    let cache_dir = cache
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.to_str())
+        .unwrap_or_default();
+    let _guard = if refresh {
+        let Ok(guard) = CATALOG_REFRESH.try_lock() else {
+            return Ok(serde_json::Value::Null);
+        };
+        if cache_dir.is_empty() || std::fs::create_dir_all(cache_dir).is_err() {
+            return Ok(serde_json::Value::Null);
+        }
+        guard
+    } else {
+        CATALOG_READ.lock().map_err(|_| "catalog reader failed")?
+    };
+    let mode = if refresh { "refresh" } else { "offline" };
+    run(&["thinking-models", cache_dir, mode])?
+        .into_iter()
+        .filter(|line| line.len() <= 4 * 1024 * 1024)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find(|item| item["kind"] == "thinking-models")
+        .and_then(|mut item| item.get_mut("models").map(serde_json::Value::take))
+        .filter(|models| models.is_array() || (refresh && models.is_null()))
+        .ok_or_else(|| "thinking catalog unavailable".to_owned())
+}
+
+#[tauri::command]
+pub async fn pi_thinking_models(
+    app: AppHandle,
+    refresh: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let refresh = refresh.unwrap_or(false);
+    if refresh && std::env::var_os("PI_OFFLINE").is_some() {
+        return Ok(serde_json::Value::Null);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = app
+            .path()
+            .app_cache_dir()
+            .ok()
+            .map(|dir| dir.join("pi-thinking-catalog"));
+        thinking_catalog(cache.as_deref(), refresh, run_oneshot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Clear a stored credential.
@@ -311,4 +386,54 @@ pub fn provider_auth_cancel(state: State<'_, ProviderAuthState>) -> Result<(), S
     }
     guard.take();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_catalog_handles_offline_and_refresh_independently() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("catalog");
+        let result = thinking_catalog(Some(&cache), true, |args| {
+            assert_eq!(
+                args,
+                ["thinking-models", cache.to_str().unwrap(), "refresh"]
+            );
+            assert!(cache.is_dir());
+            let skipped = thinking_catalog(Some(&cache), true, |_| panic!("duplicate refresh"))?;
+            assert!(skipped.is_null());
+            let offline = thinking_catalog(Some(&cache), false, |args| {
+                assert_eq!(args[2], "offline");
+                Ok(vec![r#"{"kind":"thinking-models","models":[1]}"#.into()])
+            })?;
+            assert_eq!(offline, serde_json::json!([1]));
+            Ok(vec![r#"{"kind":"thinking-models","models":null}"#.into()])
+        });
+        assert!(result.unwrap().is_null());
+        assert!(thinking_catalog(Some(&cache), true, |_| {
+            Ok(vec![r#"{"kind":"thinking-models"}"#.into()])
+        })
+        .is_err());
+        let skipped = thinking_catalog(None, true, |_| panic!("cache unavailable")).unwrap();
+        assert!(skipped.is_null());
+        let result = thinking_catalog(None, false, |args| {
+            assert_eq!(args, ["thinking-models", "", "offline"]);
+            Ok(vec![r#"{"kind":"thinking-models","models":null}"#.into()])
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn catalog_and_login_use_independent_scripts() {
+        let login = SidecarScript::write().unwrap();
+        let catalog = SidecarScript::write().unwrap();
+        assert_ne!(login.0.path(), catalog.0.path());
+        drop(catalog);
+        assert_eq!(
+            std::fs::read_to_string(login.0.path()).unwrap(),
+            SIDECAR_SOURCE
+        );
+    }
 }

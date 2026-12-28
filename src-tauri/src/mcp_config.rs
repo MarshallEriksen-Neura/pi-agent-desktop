@@ -1,9 +1,4 @@
-//! Read/write the MCP configuration files consumed by pi-mcp-adapter.
-//!
-//! The desktop client owns only the Pi override files.  The adapter still
-//! resolves other standard MCP locations inside the pi process, so this
-//! module reports those locations for an informational UI warning instead of
-//! merging or rewriting them.
+//! Read, write and discover MCP configurations. Only official Pi scopes are writable.
 
 use crate::pi_settings::{home_dir, SettingsFile};
 use serde::Serialize;
@@ -171,13 +166,6 @@ fn replace_file(temp: &Path, target: &Path, sequence: u64) -> Result<(), String>
     Ok(())
 }
 
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct McpAdapterStatus {
-    pub installed: bool,
-    pub other_config_paths: Vec<String>,
-}
-
 #[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpDiscoverySource {
@@ -332,62 +320,6 @@ fn discover_sources(root: Option<String>) -> Result<Vec<McpDiscoverySource>, Str
     Ok(sources)
 }
 
-fn package_source(value: &Value) -> Option<&str> {
-    match value {
-        Value::String(source) => Some(source.as_str()),
-        Value::Object(object) => object.get("source").and_then(Value::as_str),
-        _ => None,
-    }
-}
-
-fn adapter_installed(settings: &str) -> bool {
-    serde_json::from_str::<Value>(settings)
-        .ok()
-        .and_then(|value| value.get("packages").cloned())
-        .and_then(|packages| packages.as_array().cloned())
-        .map(|packages| {
-            packages.iter().any(|entry| {
-                package_source(entry)
-                    .map(|source| source == "npm:pi-mcp-adapter" || source == "pi-mcp-adapter")
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
-}
-
-fn existing_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<String> {
-    paths
-        .into_iter()
-        .filter(|path| path.is_file())
-        .map(|path| path.to_string_lossy().replace('\\', "/"))
-        .collect()
-}
-
-#[tauri::command]
-pub async fn mcp_adapter_check(root: Option<String>) -> Result<McpAdapterStatus, String> {
-    crate::fs_bridge::blocking(move || {
-        let home = home_dir()?;
-        let settings = home.join(".pi").join("agent").join("settings.json");
-        let settings_content = fs::read_to_string(&settings).unwrap_or_default();
-
-        let mut other_paths = vec![
-            home.join(".config").join("mcp").join("mcp.json"),
-            home.join(".agents").join("mcp.json"),
-            home.join(".agents").join("mcp").join("mcp.json"),
-        ];
-        if let Some(project) = root {
-            let project = Path::new(&project);
-            other_paths.push(project.join(".mcp.json"));
-        }
-
-        Ok(McpAdapterStatus {
-            installed: adapter_installed(&settings_content),
-            other_config_paths: existing_paths(other_paths),
-        })
-    })
-    .await
-}
-
 /// True when `entry` is the loopback MCP endpoint the removed in-app browser
 /// pane used to register for itself.
 ///
@@ -449,27 +381,9 @@ pub fn deregister_retired_browser_server() -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        adapter_installed, filter_codex_mcp_toml, is_retired_browser_entry, mcp_directory,
-    };
+    use super::{filter_codex_mcp_toml, is_retired_browser_entry, mcp_directory};
     use serde_json::json;
     use std::path::Path;
-
-    #[test]
-    fn recognizes_string_and_object_package_entries() {
-        assert!(adapter_installed(r#"{"packages":["npm:pi-mcp-adapter"]}"#));
-        assert!(adapter_installed(
-            r#"{"packages":[{"source":"npm:pi-mcp-adapter"}]}"#
-        ));
-    }
-
-    #[test]
-    fn ignores_unrelated_or_malformed_package_entries() {
-        assert!(!adapter_installed(
-            r#"{"packages":["npm:other-extension"]}"#
-        ));
-        assert!(!adapter_installed("not json"));
-    }
 
     #[test]
     fn derives_config_directories_only_from_supported_scopes() {

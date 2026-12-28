@@ -281,8 +281,9 @@ test("Stop cancels an overdue local prompt wait without a false error", async (c
     process.deferPromptResponse = true;
     const sending = chat.getState().send("wait forever");
     context.mock.timers.tick(15_001);
-    chat.getState().abort();
-    await sending;
+    const stopped = chat.getState().abort();
+    await Promise.all([sending, stopped]);
+    assert.deepEqual(process.sent.slice(-2).map((command) => command.type), ["clear_queue", "abort"]);
     assert.equal(chat.getState().streaming, false);
     assert.equal(chat.getState().messages.some((message) => message.isError), false);
     assert.equal(process.sent.filter((command) => command.type === "abort").length, 1);
@@ -386,4 +387,35 @@ test("agent_settled still wins over late content", () => {
   } finally {
     teardown();
   }
+});
+
+
+test("handled command releases the composer without waiting for an agent run", async () => {
+  const { process, chat } = setup();
+  try {
+    process.deferPromptResponse = true;
+    const sent = chat.getState().send("/extension-command");
+    const prompt = process.sent.find((c) => c.type === "prompt");
+    assert.ok(prompt);
+    process.emit({ type: "response", command: "prompt", id: prompt.id, success: true, data: { disposition: "handled" } });
+    await sent;
+    assert.equal(chat.getState().streaming, false);
+    assert.equal(chat.getState().messages.some((m) => m.isError), false);
+  } finally { teardown(); }
+});
+
+test("live codemode results attach media and duration to the matching tool only", async () => {
+  const { process, chat } = setup();
+  try {
+    await chat.getState().send("image");
+    process.emit({ type: "agent_start" });
+    for (const toolCallId of ["a", "b"]) process.emit({ type: "tool_execution_start", toolName: "codemode", toolCallId });
+    process.emit({ type: "tool_execution_end", toolName: "codemode", toolCallId: "b", durationMs: 14,
+      isError: false, result: { content: [{ type: "image", mimeType: "image/png", data: "aW1n" }] } });
+    const calls = chat.getState().messages.flatMap((m) => m.tools);
+    assert.equal(calls[0].images, undefined);
+    assert.deepEqual(calls[1].images, ["data:image/png;base64,aW1n"]);
+    assert.equal(calls[1].durationMs, 14);
+    assert.equal(calls[1].status, "done");
+  } finally { teardown(); }
 });

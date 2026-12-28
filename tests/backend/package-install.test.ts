@@ -13,14 +13,14 @@ import {
 import { cliError } from "@/lib/pi/cli-error";
 
 test("normalizePackageSource adds npm: to bare package specs", () => {
-  assert.equal(normalizePackageSource(" pi-mcp-adapter "), "npm:pi-mcp-adapter");
+  assert.equal(normalizePackageSource(" example-extension "), "npm:example-extension");
   assert.equal(normalizePackageSource("@scope/pkg"), "npm:@scope/pkg");
   assert.equal(normalizePackageSource("@scope/pkg@1.2.3"), "npm:@scope/pkg@1.2.3");
 });
 
 test("normalizePackageSource preserves explicit and local package sources", () => {
   for (const source of [
-    "npm:pi-mcp-adapter@2",
+    "npm:example-extension@2",
     "git:github.com/user/repo@v1",
     "https://github.com/user/repo",
     "ssh://git@github.com/user/repo",

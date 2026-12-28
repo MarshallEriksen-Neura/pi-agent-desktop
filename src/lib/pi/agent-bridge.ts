@@ -184,12 +184,7 @@ function bindAgentBridge(taskId: string) {
     }),
   );
   const settle = () => useUI.getState().endAgentRun();
-  bridgeUnlisteners.push(
-    client.on("agent_settled", settle),
-    client.on("agent_end", (e) => {
-      if (e.type === "agent_end" && !e.willRetry) settle();
-    }),
-  );
+  bridgeUnlisteners.push(client.on("agent_settled", settle));
 
   bridgeUnlisteners.push(client.on("tool_execution_start", (e) => {
     if (e.type !== "tool_execution_start") return;

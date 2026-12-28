@@ -16,9 +16,7 @@ import type { ExecutionBinding } from "@/lib/backend/ports/execution-target";
 import { usePiManagement } from "@/lib/pi/management";
 /**
  * MCP servers — standalone Shuimò (水墨) ink-wash page.
- * Pi has no built-in MCP; servers come from the pi-mcp-adapter extension,
- * which reads standard MCP files. This page edits the Pi override files
- * (effective agent mcp.json / project .pi/mcp.json). Restart is explicit.
+ * Local and remote targets share the built-in Pi MCP editor.
  */
 export default function McpSettingsPage() {
   const binding = useSessions((state) => state.executionBinding);

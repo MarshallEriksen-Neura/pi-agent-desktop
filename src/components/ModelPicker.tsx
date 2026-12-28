@@ -221,6 +221,7 @@ export function ModelPicker({ compact = false }: { compact?: boolean }) {
 
             {visibleModels
               .filter((m) => m.provider === p)
+              .sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity))
               .map((m) => {
                 const active =
                   currentModel?.id === m.id &&
@@ -258,7 +259,7 @@ export function ModelPicker({ compact = false }: { compact?: boolean }) {
                         fontWeight: active ? 600 : 400,
                       }}
                     >
-                      {m.name ?? m.id}
+                      {m.name ?? m.id}{m.label ? " · " + m.label : ""}
                       {ambiguousIds.has(m.id) && (
                         <span style={{ color: "var(--text-tertiary)" }}>
                           {" · "}

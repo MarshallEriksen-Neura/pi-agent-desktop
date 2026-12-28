@@ -10,6 +10,7 @@ import type {
   PiEvent,
   AssistantMessageEvent,
   PiImage,
+  InputReceipt,
 } from "./protocol";
 import { showNotification } from "../notifications";
 import { useUI } from "../store";
@@ -18,7 +19,6 @@ import { useExtUi, MODAL_METHODS } from "./ext-ui";
 import { t } from "../i18n";
 import { restoreFromTray } from "../window-close";
 import { getChatRecoveryTarget } from "../orchestration/chat-recovery";
-import { mcpAuthUrl } from "./tool-label";
 import {
   getActiveTaskId,
   useTaskContext,
@@ -26,14 +26,16 @@ import {
   focusSession,
 } from "./task-context";
 import { DEFAULT_TASK_ID } from "../backend/ports/pi-process";
+import { toolMedia } from "./tool-media";
 
 export interface ChatToolCall {
   id: string;
   name: string;
   args?: unknown;
   status: "running" | "done" | "error";
-  /** OAuth authorization URL surfaced by an MCP auth-start result. */
-  authUrl?: string;
+  images?: string[];
+  omittedImages?: boolean;
+  durationMs?: number;
   /** Exact +/- metrics preserved with restored Pi tool results. */
   diffStat?: RecordedDiffStat;
   /**
@@ -103,6 +105,9 @@ interface ChatStore {
   waiting: boolean;
   /** messages already handed to pi mid-turn and not consumed yet */
   queue: QueueEntry[];
+  stopping: boolean;
+  withdrawn: string;
+  dismissWithdrawn: () => void;
   activeRetries: Map<string, RetryState>;
 
   init: () => void;
@@ -113,7 +118,7 @@ interface ChatStore {
   steer: (text: string, images?: string[]) => Promise<void>;
   /** hand to pi's queue — it runs once the current turn ends */
   followUp: (text: string, images?: string[]) => Promise<void>;
-  abort: () => void;
+  abort: () => Promise<void>;
   clear: () => void;
   /** Re-run the last user prompt, replacing the failed turn that followed it. */
   retryLast: () => Promise<void>;
@@ -201,8 +206,8 @@ function patchLastAssistant(
 }
 
 /** stderr lines that look like a real failure rather than ordinary logging */
-const STDERR_ERROR =
-  /\b(error|exception|failed|fatal|unauthorized|forbidden|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|[45]\d\d)\b/i;
+const STARTUP_WARNING = /No models match pattern|Could not restore model|invalid models\.json/i;
+const STDERR_ERROR = /\b(error|exception|failed|fatal|unauthorized|forbidden|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|[45]\d\d)\b/i;
 
 /** last toast time per message, so a stack trace cannot flood the UI */
 const stderrToastAt = new Map<string, number>();
@@ -322,6 +327,7 @@ export function createChatStore(taskId: string) {
   const promptRequestIds = new Map<string, string>();
   let promptWait: AbortController | undefined;
   let promptActivityRevision = 0;
+  let lifecycle = 0;
   let pendingStderr = "";
 
   return create<ChatStore>()((set, get) => {
@@ -379,10 +385,10 @@ export function createChatStore(taskId: string) {
      */
     const surfaceStderrLine = (line: string) => {
       const trimmed = line.trim();
-      if (!trimmed || !STDERR_ERROR.test(trimmed)) return;
-      if (!get().streaming) return; // outside a run it is just noise
+      const oversized = trimmed === "process_output_line_too_large";
+      if (!oversized && !STARTUP_WARNING.test(trimmed) && !(get().streaming && STDERR_ERROR.test(trimmed))) return;
 
-      const message = trimmed.slice(0, 140);
+      const message = oversized ? t("agent.resultTooLarge") : trimmed.slice(0, 140);
       const now = Date.now();
       const last = stderrToastAt.get(message);
       if (last !== undefined && now - last < STDERR_TOAST_THROTTLE_MS) return;
@@ -402,14 +408,14 @@ export function createChatStore(taskId: string) {
      * turn ends. Either way **pi owns execution from here**, so the frontend must
      * not re-send the text when the run settles.
      *
-     * There is no un-queue command in the RPC protocol: once handed over, the only
-     * way to take it back is `abort`.
+     * Explicit Stop first asks Pi to return pending input via clear_queue.
      */
     const deliverMidTurn = async (
       kind: DeliveryMode,
       text: string,
       images?: string[]
     ): Promise<void> => {
+      if (get().stopping) return;
       const trimmed = text.trim();
       const piImages = (images ?? [])
         .map(dataUrlToPiImage)
@@ -455,7 +461,7 @@ export function createChatStore(taskId: string) {
       };
 
       try {
-        const res = await client.request(
+        const res = await client.request<InputReceipt>(
           kind === "steer"
             ? { type: "steer", ...payload }
             : { type: "follow_up", ...payload }
@@ -465,6 +471,8 @@ export function createChatStore(taskId: string) {
             res.error ||
               t(kind === "steer" ? "queue.steerFailed" : "queue.followUpFailed")
           );
+        } else if (res.data?.disposition === "handled") {
+          set((s) => ({ queue: s.queue.filter((q) => q.id !== entryId) }));
         }
       } catch (error) {
         reflectRequestFailure(error);
@@ -479,9 +487,8 @@ export function createChatStore(taskId: string) {
      *
      * `streamingBehavior` is the safety net for a state desync, and it is not
      * optional. Both callers gate on the local `streaming` mirror, but that mirror
-     * is cleared by paths pi does not consider terminal — `abort()` clears it
-     * optimistically while pi is still unwinding a bash child, `appendAssistantError`
-     * clears it on a model error that pi follows with compaction, and `load()` clears
+     * is cleared by paths pi does not consider terminal: appendAssistantError
+     * clears it on a model error that pi follows with compaction, and load() clears
      * it when reattaching to a detached task that is mid-turn. In every one of those
      * windows pi's own `isStreaming` is still true, and a bare `prompt` is rejected
      * outright with "Agent is already processing" — surfacing as a failed turn that
@@ -508,7 +515,7 @@ export function createChatStore(taskId: string) {
       promptWait = wait;
       const activityAtSend = promptActivityRevision;
       try {
-        const res = await client.request({
+        const res = await client.request<InputReceipt>({
           type: "prompt",
           id: requestId,
           message,
@@ -541,6 +548,14 @@ export function createChatStore(taskId: string) {
         // would describe a run that did not happen, and hide that the message
         // still needs re-sending.
         if (!res.success) set(appendAssistantError(t("agent.promptRefused"), res.error));
+        else if (res.data?.disposition === "handled" && promptActivityRevision === activityAtSend) {
+          // A command can separately start another run. Never settle that run here.
+          set({ streaming: false, waiting: false });
+        } else if (res.data?.disposition === "queued" && get().streaming) {
+          set((s) => s.queue.some((q) => q.kind === "followUp" && q.text === message) ? {} : {
+            queue: [...s.queue, { id: qid(), kind: "followUp" as const, text: message }],
+          });
+        }
       } catch (error) {
         if (wait.signal.aborted) return;
         // Only a send failure, process exit, or stop is terminal here. The ACK
@@ -559,7 +574,7 @@ export function createChatStore(taskId: string) {
     };
 
     /** Send a user-triggered control command and surface both NACKs and transport failures. */
-    const requestControl = async (cmd: PiCommand): Promise<void> => {
+    const requestControl = async (cmd: PiCommand): Promise<boolean> => {
       try {
         const response = await client.request(cmd);
         if (!response.success) {
@@ -572,9 +587,11 @@ export function createChatStore(taskId: string) {
             6000
           );
         }
+        return response.success;
       } catch (error) {
         useExtUi.getState().pushToast(piRequestErrorText(error), "error", 6000);
         reflectRequestFailure(error);
+        return false;
       }
     };
 
@@ -584,9 +601,13 @@ export function createChatStore(taskId: string) {
       initialized: false,
       waiting: false,
       queue: [],
+      stopping: false,
+      withdrawn: "",
+      dismissWithdrawn: () => set({ withdrawn: "" }),
       activeRetries: new Map(),
 
       dispose: () => {
+        lifecycle++;
         promptWait?.abort();
         unsubscribeExtUi?.();
         unsubscribeExtUi = undefined;
@@ -658,6 +679,8 @@ export function createChatStore(taskId: string) {
         });
 
         client.onExit((code, exit) => {
+          lifecycle++;
+          set({ stopping: false });
           const s = get();
           if (!s.streaming) return; // not mid-run: a normal exit, ignore
           // Read once, before any await: the same target decides the message and
@@ -895,7 +918,7 @@ export function createChatStore(taskId: string) {
                   ? {
                       ...t,
                       status: e.isError ? ("error" as const) : ("done" as const),
-                      authUrl: mcpAuthUrl(t.name, e.result, t.args),
+                      ...toolMedia(e.result, e.durationMs),
                     }
                   : t
               ),
@@ -903,17 +926,15 @@ export function createChatStore(taskId: string) {
           }));
         });
 
-        client.on("agent_settled", () => {
-          const emptyTerminal =
+        client.on("agent_settled", (e) => {
+          const aborted = e.type === "agent_settled" && e.aborted;
+          const emptyTerminal = !aborted && !get().stopping &&
             get().streaming && activeRunStarted && !activeRunHadOutput;
           set((s) => {
             const common = {
               streaming: false,
               waiting: false,
-              // pi drains steering and follow-ups before it settles, so nothing can
-              // still be pending here. Clearing unconditionally also means a pi build
-              // that never emits `queue_update` cannot leave a stuck chip behind.
-              queue: [],
+              queue: aborted || s.stopping ? s.queue : [],
               // Same for a retry pi never closed with `auto_retry_end`: the turn is
               // over, so the row must not keep spinning with a live Stop button.
               activeRetries: dropLoadingRetries(s.activeRetries),
@@ -1058,6 +1079,7 @@ export function createChatStore(taskId: string) {
       },
 
       send: async (text, images) => {
+        if (get().stopping) return;
         const trimmed = text.trim();
         const piImages = (images ?? [])
           .map(dataUrlToPiImage)
@@ -1125,7 +1147,7 @@ export function createChatStore(taskId: string) {
 
       retryLast: async () => {
         const s = get();
-        if (s.streaming) return;
+        if (s.streaming || s.stopping) return;
 
         // The prompt to re-run is the last user message; everything after it is the
         // failed turn, which this retry replaces. pi has no `regenerate` command, so
@@ -1168,12 +1190,26 @@ export function createChatStore(taskId: string) {
 
       followUp: (text, images) => deliverMidTurn("followUp", text, images),
 
-      abort: () => {
+      abort: async () => {
         const s = get();
+        if (s.stopping) return;
+        const generation = lifecycle;
+        set({ stopping: true });
         promptWait?.abort();
-
-        // The turn itself.
-        void requestControl({ type: "abort" });
+        // Do not wait indefinitely on an old CLI, or abort a different session after a switch.
+        try {
+          const result = await client.request<{ steering?: unknown[]; followUp?: unknown[] }>({ type: "clear_queue" }, 2000);
+          if (generation !== lifecycle) return;
+          if (!result.success) throw new Error(result.error || t("agent.taskFailed"));
+          const returned = [result.data?.steering, result.data?.followUp]
+            .flatMap((items) => Array.isArray(items) ? items.map(queueItemText) : []).filter(Boolean);
+          set((st) => ({ queue: st.queue.filter((q) => !s.queue.includes(q)),
+            withdrawn: [st.withdrawn, ...returned].filter(Boolean).join("\n\n") }));
+        } catch (error) {
+          if (generation !== lifecycle) return;
+          useExtUi.getState().pushToast(t("rpc.commandFailed", { command: "clear_queue", error: String(error) }), "warning", 6000);
+        }
+        const stopping = requestControl({ type: "abort" });
 
         // Two side-channels `abort` does not reach on its own: a retry waiting out
         // its backoff, and a bash tool that is already running in a child process.
@@ -1184,25 +1220,27 @@ export function createChatStore(taskId: string) {
         );
         if (bashRunning) void requestControl({ type: "abort_bash" });
 
-        // Reset UI immediately: stop the streaming spinner, drop any in-flight
-        // retries, and clear the queue view — aborting is the only way to discard
-        // messages already handed to pi, so the chip must not outlive it.
+        const stopped = await stopping;
+        if (generation !== lifecycle) return;
+        if (!stopped) { set({ stopping: false }); return; }
         set((st) => ({
+          stopping: false,
           streaming: false,
           waiting: false,
           activeRetries: dropLoadingRetries(st.activeRetries),
-          queue: [],
           messages: st.messages.map((m) => ({ ...m, streaming: false })),
         }));
       },
 
       clear: () => {
+        lifecycle++;
         promptWait?.abort();
         promptRequestIds.clear();
-        set({ messages: [], streaming: false, waiting: false, queue: [] });
+        set({ messages: [], streaming: false, stopping: false, withdrawn: "", waiting: false, queue: [] });
       },
 
       load: (messages) => {
+        lifecycle++;
         promptWait?.abort();
         promptRequestIds.clear();
         // continue the id sequence past loaded ids so new messages never collide
@@ -1212,6 +1250,7 @@ export function createChatStore(taskId: string) {
         }
         set({
           streaming: false,
+          stopping: false, withdrawn: "",
           waiting: false,
           queue: [],
           messages: messages.map((m) => ({

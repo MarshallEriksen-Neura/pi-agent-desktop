@@ -8,12 +8,10 @@ import {
   FileJson,
   FolderOpen,
   Globe,
-  Info,
   Pencil,
   Plus,
   RefreshCw,
   Search,
-  ShieldAlert,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -219,13 +217,16 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
   const { bgImage } = useAppearance();
   const mcp = store();
   const [scope, setScope] = useState<McpScope>("global");
+  const globals = mcp.global.data?.mcpServers ?? {};
+  const isOff = (name: string, server: Parameters<typeof toForm>[1]) =>
+    (server.enabled ?? (scope === "project" && !server.command && !server.url && !server.type
+      ? globals[name]?.enabled : true)) === false;
   const [editing, setEditing] = useState<ServerForm | null>(null);
   const [rawOpen, setRawOpen] = useState(false);
   const [raw, setRaw] = useState("");
   const [importOpen, setImportOpen] = useState(false);
   const file = scope === "global" ? mcp.global : mcp.project;
   const configPath = file.path || (mcp.remote ? t("mcp.remoteChecking") : scope === "global" ? "~/.pi/agent/mcp.json" : ".pi/mcp.json");
-  const otherConfigCount = mcp.adapter?.otherConfigPaths.length ?? 0;
   const servers = useMemo(() => Object.entries(file.data?.mcpServers ?? {}), [file.data]);
 
   useEffect(() => {
@@ -237,8 +238,9 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
   }, [file.data, file.migrationWarning, file.path, file.raw]);
 
   const add = () => setEditing({ ...EMPTY_FORM });
-  const startEdit = (name: string, server: unknown) =>
-    setEditing(toForm(name, server as Parameters<typeof toForm>[1]));
+  const startEdit = (name: string, server: Parameters<typeof toForm>[1]) =>
+    setEditing({ ...toForm(name, server), disabled: isOff(name, server),
+      override: scope === "project" && !server.command && !server.url && !server.type });
   const cancelEdit = () => setEditing(null);
   const saveServer = async (form: ServerForm) => {
     const originalName = editing?.preserved ? editing.name : undefined;
@@ -256,7 +258,6 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
 
   return (
     <>
-      {/* scope + adapter banner */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
         <PillSegmented
           options={["global", "project"] as const}
@@ -283,63 +284,21 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
         </button>
       </div>
 
-      {mcp.adapter?.installed === false && (
-        <div
-          style={{
-            marginTop: 14,
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            padding: "11px 14px",
-            borderRadius: 12,
-            background: paperSurface(PAPER.sunken, Boolean(bgImage)),
-          }}
-        >
-          <ShieldAlert size={16} style={{ flexShrink: 0, color: SEAL.red }} />
-          <span style={{ flex: 1, fontSize: 13, color: INK.ink700, lineHeight: 1.45 }}>
-            {t(mcp.remote ? "mcp.remoteManualSetup" : "mcp.adapterMissing")}
-          </span>
-          {!mcp.remote && (
-            <button
-              type="button"
-              onClick={() => mcp.installAdapter()}
-              disabled={mcp.busy}
-              style={{
-                flexShrink: 0,
-                border: "none",
-                borderRadius: 99,
-                padding: "6px 14px",
-                background: SEAL.muted,
-                color: INK.ink700,
-                fontFamily: SANS,
-                fontSize: 12.5,
-                fontWeight: 600,
-                cursor: mcp.busy ? "wait" : "pointer",
-              }}
-            >
-              {mcp.installingAdapter ? t("mcp.installing") : t("mcp.install")}
-            </button>
-          )}
+      {mcp.loaded && <PaperCard header={t("mcp.native")}>
+        <div style={{ padding: 12, display: "grid", gap: 10 }}>
+          {mcp.nativeEnabled === false && <div role="status">{t("mcp.nativeDisabled")}</div>}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            {t("mcp.autoCode")}
+            <InkSwitch checked={file.data?.autoEnableCodemode ?? mcp.global.data?.autoEnableCodemode ?? true}
+              onChange={(v) => mcp.setAutoCode(scope, v)} />
+          </div>
+          {scope === "project" && <label>{t("mcp.overrides")} <select value="" onChange={(e) => {
+            const name = e.target.value;
+            if (name) setEditing({ ...EMPTY_FORM, name, override: true, disabled: globals[name]?.enabled === false });
+          }}><option value="">—</option>{Object.keys(globals).filter((name) => !Object.hasOwn(file.data?.mcpServers ?? {}, name))
+            .map((name) => <option key={name}>{name}</option>)}</select></label>}
         </div>
-      )}
-
-      {otherConfigCount > 0 && (
-        <div
-          style={{
-            marginTop: 10,
-            display: "flex",
-            gap: 8,
-            alignItems: "flex-start",
-            fontSize: 12,
-            color: INK.ink500,
-            lineHeight: 1.5,
-          }}
-        >
-          <Info size={13} style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>{t("mcp.otherSources", { count: otherConfigCount })}</span>
-        </div>
-      )}
-
+      </PaperCard>}
       {/* servers card */}
       <PaperCard header={t("mcp.serverList")}>
         {file.migrationWarning && (
@@ -396,13 +355,13 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
                         lineHeight: "16px",
                       }}
                     >
-                      {server.url ? "http" : "stdio"}
+                      {server.url ? "http" : server.command ? "stdio" : t("mcp.override")}
                     </span>
-                    {server.disabled ? t("mcp.disabled") : t("mcp.enabled")}
+                    {isOff(name, server) ? t("mcp.disabled") : t("mcp.enabled")}
                   </span>
                 </span>
                 <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                  <InkSwitch checked={!server.disabled} onChange={(value) => mcp.setDisabled(scope, name, !value)} />
+                  <InkSwitch checked={!isOff(name, server)} onChange={(value) => mcp.setDisabled(scope, name, !value)} />
                   <button
                     type="button"
                     aria-label={t("mcp.edit")}
@@ -543,7 +502,7 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
           lineHeight: 1.6,
         }}
       >
-        {t(mcp.remote ? "mcp.remoteEditFootnote" : "mcp.lazyNote")}
+        {t(mcp.remote ? "mcp.remoteEditFootnote" : "mcp.nativeHint")}
       </p>
 
       {importOpen && (

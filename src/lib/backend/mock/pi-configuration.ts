@@ -1,6 +1,5 @@
 import type {
   CliResultDto,
-  McpAdapterStatusDto,
   McpDiscoverySourceDto,
   PiConfigurationPort,
   PiSkillDirectoryEntryDto,
@@ -15,8 +14,6 @@ export interface MockPiConfigurationOptions {
   settings?: Partial<Record<SettingsScope | "models", SettingsScopeFileDto>>;
   skillFiles?: Record<string, string>;
   skillDirectories?: Record<string, PiSkillDirectoryEntryDto[]>;
-  mcpAdapterInstalled?: boolean;
-  mcpOtherConfigPaths?: string[];
   mcpSources?: McpDiscoverySourceDto[];
 }
 
@@ -179,13 +176,19 @@ export function createMockPiConfigurationPort(
   ]);
   const skillFiles = new Map(Object.entries(options.skillFiles ?? {}));
   const skillDirectories = new Map(Object.entries(options.skillDirectories ?? {}));
-  const mcpAdapterStatus: McpAdapterStatusDto = {
-    installed: options.mcpAdapterInstalled ?? false,
-    otherConfigPaths: options.mcpOtherConfigPaths ?? [],
-  };
-
   return {
+    listThinkingModels: async () => [
+      { provider: "anthropic", api: "anthropic-messages", id: "claude-opus-4-8", reasoning: true,
+        thinkingLevelMap: { xhigh: "xhigh", max: "max" }, compat: { forceAdaptiveThinking: true } },
+      { provider: "openai", api: "openai-responses", id: "gpt-5.2", reasoning: true,
+        thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: null } },
+    ],
     readSettings: async (scope) => ({ ...(settings.get(scope) ?? DEFAULT_SETTINGS[scope]) }),
+    compareAndWriteModels: async (expected, content) => {
+      const current = settings.get("models")!;
+      if (current.content !== expected) throw new Error("modelConfigurationChanged");
+      settings.set("models", { ...current, content });
+    },
 
     writeSettings: async (scope, content) => {
       const current = settings.get(scope) ?? DEFAULT_SETTINGS[scope];
@@ -205,8 +208,6 @@ export function createMockPiConfigurationPort(
     },
 
     openMcpConfigDirectory: async () => {},
-
-    checkMcpAdapter: async () => ({ ...mcpAdapterStatus }),
 
     discoverMcpSources: async () => [...(options.mcpSources ?? [
       {

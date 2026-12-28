@@ -11,7 +11,7 @@ const binding: Extract<ExecutionBinding, { kind: "ssh" }> = {
   hostAlias: "remote-a", remoteCwd: "/remote/project-a", launcherProtocolVersion: 1,
 };
 const snapshot = (name: string): McpInspectionDto => ({
-  agentDirectory: "/remote/.pi/agent", adapterRegistered: true, adapterPackagePresent: true,
+  agentDirectory: "/remote/.pi/agent", nativeEnabled: true,
   runtimeStatus: "unverified", sources: [{ path: "/remote/.pi/agent/mcp.json", exists: true, error: null,
     servers: [{ name, enabled: true }] }],
 });
@@ -34,11 +34,11 @@ test("SSH MCP port binds editor operations, carries snapshot tokens and never fa
   const loaded = await port.readMcpConfig("global");
   await port.writeMcpConfig("global", '{"mcpServers":{}}', loaded.stateToken);
   assert.deepEqual(await port.discoverMcpSources(), []);
-  assert.equal((await port.checkMcpAdapter()).installed, true);
+  assert.equal("installAdapter" in port, false);
   assert.deepEqual(calls.map((call) => call.args!.request), [
     { operation: "inspectMcp" }, { operation: "readMcpConfig", scope: "global" },
     { operation: "writeMcpConfig", scope: "global", expectedState: token(1), content: '{"mcpServers":{}}' },
-    { operation: "discoverMcpSources" }, { operation: "inspectMcp" },
+    { operation: "discoverMcpSources" },
   ]);
   for (const call of calls) {
     assert.equal(call.command, "remote_pi_management_request");
@@ -48,7 +48,6 @@ test("SSH MCP port binds editor operations, carries snapshot tokens and never fa
   }
   const count = calls.length;
   await assert.rejects(() => port.writeMcpConfig("project", "{}"), /Load the remote configuration/);
-  await assert.rejects(() => port.installAdapter(), /remote host/);
   await assert.rejects(() => port.openMcpConfigDirectory("global"), /local file manager/);
   assert.equal(calls.length, count);
   await assert.rejects(() => port.writeMcpConfig("global", "{}", "conflict"), (error: Error) => {
@@ -61,6 +60,54 @@ test("SSH MCP port binds editor operations, carries snapshot tokens and never fa
   });
   await assert.rejects(() => outdated.inspectStatus!(), RemotePiManagementUnavailableError);
   await assert.rejects(() => outdated.readMcpConfig("global"), /Update the remote launcher/);
+});
+
+test("local MCP reads official extension flags with project precedence and never runs the CLI", async () => {
+  const { localMcpConfiguration } = await import("../../src/lib/backend/ports/mcp-configuration");
+  let project: string[] = [];
+  const port = localMcpConfiguration({
+    readSettings: async (scope: string) => ({ path: "settings.json", exists: true, content: JSON.stringify({
+      packages: ["npm:unrelated"], extensions: scope === "global" ? ["-builtin:mcp"] : project,
+    }) }),
+    runPiCli: async () => assert.fail("must not install or run anything"),
+  } as unknown as Parameters<typeof localMcpConfiguration>[0]);
+  assert.equal(await port.readNativeEnabled!(), false);
+  project = ["+builtin:mcp"];
+  assert.equal(await port.readNativeEnabled!(), true);
+});
+
+test("server switches only modify official enabled and preserve opaque config", async () => {
+  const store = createMcpStore({
+    readMcpConfig: async () => ({ path: "mcp.json", exists: true, content: JSON.stringify({
+      mcpServers: { a: { command: "keep", disabled: true, custom: 1 } },
+    }) }),
+    writeMcpConfig: async () => {}, discoverMcpSources: async () => [], openMcpConfigDirectory: async () => {},
+  });
+  await store.getState().load();
+  await store.getState().setDisabled("global", "a", true);
+  assert.deepEqual(store.getState().global.data?.mcpServers?.a, { command: "keep", disabled: true, custom: 1, enabled: false });
+  await store.getState().setDisabled("global", "a", false);
+  assert.deepEqual(store.getState().global.data?.mcpServers?.a, { command: "keep", disabled: true, custom: 1, enabled: true });
+});
+
+test("native MCP disable, project override and imported exclusions use native fields", async () => {
+  const store = createMcpStore({
+    readMcpConfig: async (scope) => ({ path: scope, exists: true, content: '{"mcpServers":{"a":{"command":"node","exposure":"hidden"}}}' }),
+    writeMcpConfig: async () => {},
+    discoverMcpSources: async () => [{ id: "example", label: "example", scope: "global", path: "example", format: "json", supported: true, reason: null,
+      content: '{"mcpServers":{"b":{"command":"never","enabled":false}}}' }],
+    openMcpConfigDirectory: async () => {},
+  });
+  await store.getState().load();
+  await store.getState().setDisabled("global", "a", true);
+  assert.deepEqual(store.getState().global.data?.mcpServers?.a, { command: "node", enabled: false, exposure: "hidden" });
+  await store.getState().discoverSources();
+  await store.getState().importSource("global", "example", "skip");
+  assert.deepEqual(store.getState().global.data?.mcpServers?.b, { command: "never", enabled: false });
+  await store.getState().upsertServer("project", "b", { enabled: true, toolExposure: { "delete*": "hidden" } });
+  await store.getState().setAutoCode("project", false);
+  assert.equal(store.getState().project.data?.autoEnableCodemode, false);
+  assert.equal(store.getState().project.data?.mcpServers?.b.toolExposure?.["delete*"], "hidden");
 });
 
 test("bound MCP store preserves custom fields, serializes edits and keeps tokens attached to displayed content", async () => {
@@ -98,10 +145,10 @@ test("bound MCP store preserves custom fields, serializes edits and keeps tokens
   assert.equal(store.getState().global.data!.extra, "keep");
   await store.getState().upsertServer("global", "added", { command: "node", env: { KEY: "remote-secret" } });
   await store.getState().setDisabled("global", "docs", true);
-  assert.equal(store.getState().global.data!.mcpServers!.docs.disabled, true);
+  assert.equal(store.getState().global.data!.mcpServers!.docs.enabled, false);
   assert.deepEqual(store.getState().global.data!.mcpServers!.docs.custom, { keep: true });
   await store.getState().setDisabled("global", "docs", false);
-  assert.equal(store.getState().global.data!.mcpServers!.docs.disabled, undefined);
+  assert.equal(store.getState().global.data!.mcpServers!.docs.enabled, true);
   await store.getState().upsertServer("global", "renamed-docs", { ...store.getState().global.data!.mcpServers!.docs, command: "edited" }, "docs");
   assert.equal(store.getState().global.data!.mcpServers!.docs, undefined);
   assert.equal(store.getState().global.data!.mcpServers!["renamed-docs"].command, "edited");
@@ -178,10 +225,7 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
       if (failNext) throw new Error("launcher-upgrade-required: pi-mcp-config-read-v1");
       if (request.operation === "inspectMcp") {
         const result = snapshot("remote");
-        if (target.remoteCwd.endsWith("project-b")) {
-          result.adapterRegistered = false;
-          result.adapterPackagePresent = false;
-        }
+        if (target.remoteCwd.endsWith("project-b")) result.nativeEnabled = false;
         return { ok: true, result } as T;
       }
       const name = target.remoteCwd.endsWith("project-c") ? "server-c" : target.profileId === binding.profileId ? "stale-server-a" : "server-b";
@@ -206,7 +250,7 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     await waitFor(() => assert.equal(finishOld.length, 2));
     assert.match(view.container.textContent ?? "", /remote-a/);
     assert.match(view.container.textContent ?? "", /Checking remote files/);
-    assert.equal(view.queryByText(/Install and configure pi-mcp-adapter/), null);
+    assert.doesNotMatch(view.container.textContent ?? "", /adapter/i);
     assert.equal(view.queryByRole("button", { name: "Installing…" }), null);
     const targetB = { ...binding, profileId: "host-b", hostAlias: "remote-b", remoteCwd: "/remote/project-b" };
     await act(async () => sessions.useSessions.setState({ executionBinding: targetB }));
@@ -214,16 +258,20 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     await act(async () => finishOld.forEach((finish) => finish()));
     assert.equal(view.queryByText("stale-server-a"), null);
     assert.match(view.container.textContent ?? "", /remote-b/);
-    assert.ok(view.getByText(/Install and configure pi-mcp-adapter/));
-    assert.equal(view.queryByRole("button", { name: "Install" }), null);
+    assert.ok(view.getByText("Pi built-in MCP"));
+    assert.ok(view.queryByRole("button", { name: "Install" }) === null);
+    assert.match(view.container.textContent ?? "", /-builtin:mcp/);
+    assert.doesNotMatch(view.container.textContent ?? "", /adapter/i);
     assert.deepEqual(new Set(remoteOperations), new Set(["readMcpConfig", "inspectMcp"]));
     assert.ok(view.getByRole("button", { name: "Add server" }), "the original form editor remains available");
     assert.equal((view.getByRole("button", { name: /Open config folder/ }) as HTMLButtonElement).disabled, true);
-    assert.match(view.container.textContent ?? "", /do not verify extension loading or live connections/);
+    assert.match(view.container.textContent ?? "", /Restart the remote Pi session/);
     assert.ok(view.container.querySelector("h1")?.style.fontFamily, "original page shell is retained");
     fireEvent.click(view.getByRole("button", { name: "Edit server" }));
     assert.equal((view.getByLabelText("Server name") as HTMLInputElement).value, "server-b");
     assert.equal((view.getByLabelText("Command") as HTMLInputElement).value, "node");
+    assert.ok(view.getByText("Tool exposure"));
+    assert.doesNotMatch(view.container.textContent ?? "", /Lifecycle|Tool prefix|Direct tools|adapter/i);
     fireEvent.click(view.getByRole("button", { name: "Cancel" }));
     fireEvent.click(view.getByRole("button", { name: /Edit raw JSON/ }));
     assert.equal((view.getByRole("button", { name: "Refresh" }) as HTMLButtonElement).disabled, true);
@@ -261,7 +309,7 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     assert.equal(writes[1].request.expectedState, token(2));
     await act(async () => sessions.useSessions.setState({ executionBinding: { ...targetB, remoteCwd: "/remote/project-c" } }));
     await waitFor(() => assert.ok(view.getByText("server-c")));
-    assert.equal(view.queryByText(/Install and configure pi-mcp-adapter/), null);
+    assert.doesNotMatch(view.container.textContent ?? "", /adapter/i);
     await act(async () => finishSave());
     assert.equal(view.queryByText("saved-b"), null);
     assert.equal(view.queryByRole("textbox"), null, "old raw JSON and secrets are unmounted on a target switch");

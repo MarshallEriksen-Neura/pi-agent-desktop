@@ -27,6 +27,14 @@ import { useRemoteConversations } from "@/lib/remote-conversations/store";
 import { useSubagents } from "@/lib/pi/subagents";
 import { useExtUi } from "@/lib/pi/ext-ui";
 import { useT } from "@/lib/i18n";
+import { getPort } from "@/lib/backend/composition/container";
+import { piManagementTargetKey } from "@/lib/backend/ports/pi-management";
+import { providerModels, usePiModels } from "@/lib/pi/models";
+import {
+  IMAGE_ASPECT_RATIO_PRESETS,
+  IMAGE_SIZE_PRESETS,
+  buildImageGenerationPrompt,
+} from "@/lib/pi/image-generation";
 import { composeLongTextPrompt, isLongText } from "@/lib/long-text";
 import {
   filterSlashCommands,
@@ -85,7 +93,7 @@ export function AgentPanel({ width }: { width?: number } = {}) {
 /** The local pi conversation stream. */
 function LocalAgentPanel({ width }: { width?: number }) {
   const { agentRunning, startDemo } = useUI();
-  const { messages, streaming, send, steer, followUp, abort, queue } = useChat();
+  const { messages, streaming, send, steer, followUp, abort, queue, stopping, withdrawn, dismissWithdrawn } = useChat();
   /** how ⌘⏎ delivers a message typed while a turn is already running */
   const [delivery, setDelivery] = useState<DeliveryMode>("steer");
   const retrying = useChat((s) => {
@@ -100,6 +108,29 @@ function LocalAgentPanel({ width }: { width?: number }) {
     || (detached && (piStatus === "disconnected" || piStatus === "connecting"));
   const piCommands = usePi((s) => s.commands);
   const [draft, setDraft] = useState("");
+  const stats = usePi((s) => s.stats);
+  const [draw, setDraw] = useState(false);
+  const [ratio, setRatio] = useState("");
+  const [size, setSize] = useState("");
+  const [painter, setPainter] = useState("");
+  const [catalog, setCatalog] = useState<string[]>([]);
+  const binding = useSessions((s) => s.executionBinding);
+  const target = binding.kind === "ssh" ? piManagementTargetKey(binding, null) : "local";
+  const custom = usePiModels((s) => s.targetKey === target ? s.data.providers : undefined);
+  const imageRefs = useMemo(() => Array.from(new Set([
+    ...Object.entries(custom ?? {}).flatMap(([provider, entry]) => providerModels(entry)
+      .filter((model) => model.type === "image").map((model) => provider + "/" + model.id)),
+    ...(target === "local" ? catalog : []),
+  ])), [custom, target, catalog]);
+  useEffect(() => { setDraw(false); setPainter(""); setCatalog([]); }, [taskId, target]);
+  useEffect(() => {
+    if (!draw || target !== "local") return;
+    let cancelled = false;
+    void getPort("piConfiguration").listImageModels?.().then((refs) => {
+      if (!cancelled) setCatalog(refs);
+    }).catch(() => { /* Manual entry and automatic discovery remain available. */ });
+    return () => { cancelled = true; };
+  }, [draw, target]);
   const [longTextDraft, setLongTextDraft] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [isAtTop, setIsAtTop] = useState(true);
@@ -281,8 +312,17 @@ function LocalAgentPanel({ width }: { width?: number }) {
      them locally when `streaming` flipped false is what used to double-send. */
 
   const submit = (alt = false) => {
-    if (remoteReadOnly) return;
-    const text = composeLongTextPrompt(longTextDraft, draft);
+    if (remoteReadOnly || stopping) return;
+    const prompt = composeLongTextPrompt(longTextDraft, draft);
+    if (draw && !prompt && !attachments.length) return;
+    const text = draw
+      ? buildImageGenerationPrompt(prompt, { model: painter, aspectRatio: ratio, size }, attachments.map((data) => ({
+          type: "image" as const,
+          data: data.split(",", 2)[1] ?? "",
+          mimeType: data.match(/^data:([^;]+);/)?.[1] ?? "image/png",
+        })))
+      : prompt;
+    setDraw(false);
     const images = attachments;
     if (!text && images.length === 0) return;
     setDraft("");
@@ -655,6 +695,32 @@ function LocalAgentPanel({ width }: { width?: number }) {
         {/* inline retry status — lives in the panel, not a bottom-fixed toast */}
         <div style={{ padding: "0 12px" }}>
           <RetryBanner />
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)" }}>
+            <button type="button" disabled={remoteReadOnly || stopping} aria-pressed={draw} onClick={() => setDraw(!draw)}
+              style={{ color: draw ? "var(--ink-accent)" : "inherit", fontWeight: draw ? 600 : 400 }}>
+              {draw ? "✓ " : "+ "}{t("agent.draw")}
+            </button>
+            {stats && <span style={{ marginLeft: "auto" }} title={t("agent.usageDetail", {
+              input: stats.tokens.input, output: stats.tokens.output, read: stats.tokens.cacheRead, write: stats.tokens.cacheWrite,
+            })}>{t("agent.usageTotal", { tokens: stats.tokens.total.toLocaleString(), cost: stats.cost.toFixed(4),
+              context: typeof stats.contextUsage?.percent === "number" ? stats.contextUsage.percent.toFixed(1) + "%" : "—" })}</span>}
+            {draw && <>
+              <span style={{ width: "100%" }}>{t("agent.drawHelp")}</span>
+              <input list="pi-image-models" value={painter} onChange={(e) => setPainter(e.target.value)} style={{ minWidth: 120, flex: 1 }}
+                aria-label={t("agent.drawModel")} placeholder={t("agent.drawModel")} />
+              <datalist id="pi-image-models">{imageRefs.map((ref) => <option key={ref} value={ref} />)}</datalist>
+              <input list="pi-image-ratios" value={ratio} onChange={(e) => setRatio(e.target.value)}
+                aria-label={t("agent.drawRatio")} placeholder={t("agent.drawRatio")} />
+              <datalist id="pi-image-ratios">{IMAGE_ASPECT_RATIO_PRESETS.map((v) => <option key={v} value={v} />)}</datalist>
+              <input list="pi-image-sizes" value={size} onChange={(e) => setSize(e.target.value)}
+                aria-label={t("agent.drawSize")} placeholder={t("agent.drawSize")} />
+              <datalist id="pi-image-sizes">{IMAGE_SIZE_PRESETS.map((v) => <option key={v} value={v} />)}</datalist>
+            </>}
+          </div>
+          {withdrawn && <button type="button" disabled={remoteReadOnly} onClick={() => {
+            setDraft((current) => [current, withdrawn].filter(Boolean).join("\n\n"));
+            dismissWithdrawn();
+          }}>{t("agent.recoverQueue")}</button>}
           {/* extension widgets pinned above the editor */}
           <ExtWidgets placement="aboveEditor" />
         </div>

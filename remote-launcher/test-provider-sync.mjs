@@ -136,6 +136,21 @@ test("provider-sync inspect and apply preserve remote state and redact output", 
     assert.equal(serializedOutput.includes("SECRET"), false);
   });
 });
+test("provider-sync accepts Pi image models, classifiers and thinking-level sampling", () => {
+  withHome((home, agentDir) => {
+    const definition = { api: "openai-completions", models: [
+      { id: "chat", api: "openrouter-images", type: "image", output: ["image"] },
+      { id: "c", api: "system-one", type: "classifier" },
+      { id: "chat", samplingParamsByThinkingLevel: { high: { top_p: 0.8 } } },
+      { id: "adaptive", api: "anthropic-messages", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+        compat: { forceAdaptiveThinking: true, supportsMidConvoEffort: true } },
+    ], imageModelOverrides: { art: { name: "Art" } }, classifierModelOverrides: { score: { input: ["text"] } } };
+    const result = runProviderSync(home, { providerSyncProtocolVersion: 1, action: "apply", providers: [{ providerId: "mixed", definition }] });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8")).providers.mixed, definition);
+  });
+});
+
 test("provider-sync accepts credential-only and modelOverrides-only providers", () => {
   withHome((home, agentDir) => {
     const applied = runProviderSync(home, {

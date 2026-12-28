@@ -1,4 +1,5 @@
 import { getPort } from "../backend/composition/container";
+import { ensureThinkingDefaults } from "./auto-thinking";
 import type { ExecutionBinding } from "../backend/ports/execution-target";
 import type { RemotePiProfilePort } from "../backend/ports/remote-profiles";
 
@@ -124,6 +125,7 @@ export async function prepareRemoteBinding(
     throw new Error("detached task start requires a durable write-ahead binding");
   }
 
+  await ensureThinkingDefaults(binding);
   let handle = await profilesPort.ensureTask({
     profileId: binding.profileId,
     profileRevision: binding.profileRevision,

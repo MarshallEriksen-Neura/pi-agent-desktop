@@ -39,7 +39,7 @@ export interface BuiltinSlashCommand {
   /** i18n key for the one-line description shown in the menu. */
   descKey: string;
   /** Local action executed on submit; commands without one are sent to pi. */
-  run?: () => void;
+  run?: (args: string) => void;
 }
 
 export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
@@ -51,7 +51,7 @@ export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
   {
     name: "compact",
     descKey: "cmd.compact",
-    run: () => void runRpcCommand({ type: "compact" }),
+    run: (args) => void runRpcCommand(args ? { type: "compact", customInstructions: args } : { type: "compact" }),
   },
   {
     name: "model",
@@ -130,6 +130,6 @@ export function runBuiltinCommand(text: string): boolean {
   const name = text.slice(1).split(/\s+/)[0]?.toLowerCase();
   const builtin = BUILTIN_COMMANDS.find((c) => c.name === name);
   if (!builtin?.run) return false;
-  builtin.run();
+  builtin.run(text.slice(1 + name.length).trim());
   return true;
 }

@@ -232,7 +232,13 @@ impl PiActivity {
                 state.active = busy;
             }
             Some("response")
-                if event.get("success").and_then(serde_json::Value::as_bool) == Some(false) =>
+                if event.get("success").and_then(serde_json::Value::as_bool) == Some(false)
+                    || matches!(
+                        event
+                            .pointer("/data/disposition")
+                            .and_then(serde_json::Value::as_str),
+                        Some("handled" | "queued")
+                    ) =>
             {
                 let Some(id) = event.get("id").and_then(serde_json::Value::as_str) else {
                     return;
@@ -249,12 +255,6 @@ impl PiActivity {
                 }
             }
             Some("agent_settled") => {
-                state.epoch = state.epoch.wrapping_add(1);
-                state.active = false;
-            }
-            Some("agent_end")
-                if event.get("willRetry").and_then(serde_json::Value::as_bool) != Some(true) =>
-            {
                 state.epoch = state.epoch.wrapping_add(1);
                 state.active = false;
             }
@@ -568,7 +568,11 @@ pub fn pi_start(
         PiProcess::spawn(
             generation,
             &spec,
-            ProcessLimits::default(),
+            ProcessLimits {
+                // Up to 32 MiB of inline images plus RPC and detached SSH framing.
+                max_tool_result_bytes: 36 * 1024 * 1024,
+                ..ProcessLimits::default()
+            },
             move |event| match event {
                 ProcessEvent::Stdout(line) => {
                     update_busy_from_line(&activity_for_sink, &line);
@@ -605,6 +609,14 @@ pub fn pi_start(
                     );
                 }
                 ProcessEvent::Diagnostic(diagnostic) => {
+                    if diagnostic.code == "process_output_line_too_large" {
+                        let _ = app.emit("pi://stderr", PiLineEvent {
+                            task_id: task_for_sink.clone(),
+                            generation,
+                            target_id: target_for_sink.clone(),
+                            line: diagnostic.code.to_string(),
+                        });
+                    }
                     eprintln!("[pi-process:{}] {}", diagnostic.code, diagnostic.detail);
                 }
             },
@@ -1552,6 +1564,27 @@ mod tests {
         );
         assert!(!activity.is_busy());
     }
+    #[test]
+    fn pi_activity_accepted_without_new_run_releases_only_matching_request() {
+        let activity = PiActivity::default();
+        activity.reserve_turn(Some("command"), None).unwrap();
+        update_busy_from_line(
+            &activity,
+            r#"{"type":"response","id":"command","success":true,"data":{"disposition":"handled"}}"#,
+        );
+        assert!(!activity.is_busy());
+        update_busy_from_line(&activity, r#"{"type":"agent_start"}"#);
+        activity.reserve_turn(Some("next"), None).unwrap();
+        update_busy_from_line(
+            &activity,
+            r#"{"type":"response","id":"next","success":true,"data":{"disposition":"queued"}}"#,
+        );
+        update_busy_from_line(&activity, r#"{"type":"agent_end"}"#);
+        assert!(activity.is_busy());
+        update_busy_from_line(&activity, r#"{"type":"agent_settled","aborted":true}"#);
+        assert!(!activity.is_busy());
+    }
+
     #[test]
     fn pi_activity_tracks_raw_and_detached_events() {
         let activity = PiActivity::default();

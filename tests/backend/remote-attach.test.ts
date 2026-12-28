@@ -49,6 +49,16 @@ test("a failure reply is distinguished from a frame by the absence of a type", (
   assert.equal(parseAttachFrame('{"ok":false}'), null);
 });
 
+test("truncated output advances the cursor without leaking partial JSON or replaying it", () => {
+  const cursor = createAttachCursor();
+  const truncated = JSON.stringify({ type: "event", sequence: 1, stream: "stdout", data: "partial-private", truncated: true });
+  const result = cursor.accept(truncated);
+  assert.deepEqual(result.lines, []);
+  assert.deepEqual(result.diagnostics, ["process_output_line_too_large"]);
+  assert.deepEqual(cursor.accept(truncated).diagnostics, []);
+  assert.deepEqual(cursor.accept(event(2, "next")).lines, ["next"]);
+});
+
 test("the cursor yields pi lines and advances only forward", () => {
   const cursor = createAttachCursor();
   assert.deepEqual(cursor.accept(handshake()).lines, []);

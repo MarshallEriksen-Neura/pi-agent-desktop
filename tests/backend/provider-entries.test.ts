@@ -74,7 +74,7 @@ test("own definitions win over pi's catalog, and only they are editable", () => 
     "the live merged catalog stays visible while local definitions overlay matching ids"
   );
   assert.equal(anthropic.allModels[0]?.name, "Opus (tuned)", "the local definition is shown");
-  assert.deepEqual([...anthropic.localIds], ["claude-opus-5"], "and it is editable");
+  assert.deepEqual([...anthropic.localIds], ["chat:claude-opus-5"], "and it is editable");
 });
 
 test("a modelOverrides-only entry is treated the same way", () => {
@@ -115,4 +115,14 @@ test("a provider with no models anywhere still gets a card via its id", () => {
   const proxy = entryFor(entries, "my-proxy");
   assert.deepEqual(proxy.allModels, [], "nothing to show yet");
   assert.equal(proxy.providerMatch, true, "but the empty search matches its id, so it renders");
+});
+
+
+test("same ID in three model catalogs keeps inherited chat and editable image separate", () => {
+  const [entry] = buildProviderEntries({ p: { models: [
+    { id: "same", type: "image" }, { id: "same", type: "classifier" },
+  ] } }, { p: [{ id: "same", name: "Chat" }] }, "");
+  assert.deepEqual(entry.allModels.map((m) => m.type ?? "chat"), ["chat", "image", "classifier"]);
+  assert.equal(entry.localIds.has("chat:same"), false);
+  assert.equal(entry.localIds.size, 2);
 });

@@ -87,6 +87,8 @@ impl LaunchSpec {
 pub struct ProcessLimits {
     pub max_input_bytes: usize,
     pub max_output_line_bytes: usize,
+    /// Optional larger stdout limit for Pi tool results, including SSH envelopes.
+    pub max_tool_result_bytes: usize,
     pub command_capacity: usize,
     pub event_capacity: usize,
     pub write_timeout: Duration,
@@ -98,6 +100,7 @@ impl Default for ProcessLimits {
         Self {
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
             max_output_line_bytes: DEFAULT_MAX_OUTPUT_LINE_BYTES,
+            max_tool_result_bytes: 0,
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
@@ -276,6 +279,7 @@ impl PiProcess {
             generation,
             OutputStream::Stdout,
             limits.max_output_line_bytes,
+            limits.max_tool_result_bytes,
             event_tx.clone(),
             Arc::clone(&dropped_events),
         );
@@ -284,6 +288,7 @@ impl PiProcess {
             generation,
             OutputStream::Stderr,
             limits.max_output_line_bytes,
+            0,
             event_tx.clone(),
             Arc::clone(&dropped_events),
         );
@@ -651,6 +656,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     generation: u64,
     stream: OutputStream,
     max_line_bytes: usize,
+    max_tool_result_bytes: usize,
     events: SyncSender<ProcessEvent>,
     dropped_events: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
@@ -664,6 +670,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
             let result = read_bounded_lines(
                 BufReader::new(reader),
                 max_line_bytes,
+                max_tool_result_bytes,
                 |line| {
                     let event = match stream {
                         OutputStream::Stdout => ProcessEvent::Stdout(line),
@@ -722,11 +729,13 @@ struct LineReadError {
 fn read_bounded_lines<R: BufRead>(
     mut reader: R,
     max_line_bytes: usize,
+    max_tool_result_bytes: usize,
     mut on_line: impl FnMut(String),
     mut on_rejected_line: impl FnMut(LineReadError),
 ) -> Result<(), LineReadError> {
     let mut line = Vec::with_capacity(max_line_bytes.min(8 * 1024));
     let mut oversized = false;
+    let mut limit = max_line_bytes;
     loop {
         let available = reader.fill_buf().map_err(|error| LineReadError {
             code: "process_output_read_failed",
@@ -736,7 +745,7 @@ fn read_bounded_lines<R: BufRead>(
             if oversized {
                 on_rejected_line(LineReadError {
                     code: "process_output_line_too_large",
-                    detail: format!("output line exceeded {max_line_bytes} bytes"),
+                    detail: format!("output line exceeded {limit} bytes"),
                 });
             }
             if !line.is_empty() {
@@ -751,7 +760,33 @@ fn read_bounded_lines<R: BufRead>(
         let take = newline.map_or(available.len(), |index| index + 1);
         let content_len = newline.unwrap_or(take);
         if !oversized {
-            if line.len().saturating_add(content_len) > max_line_bytes {
+            let size = line.len().saturating_add(content_len);
+            if size > max_line_bytes
+                && line.len() <= max_line_bytes
+                && max_tool_result_bytes > max_line_bytes
+            {
+                let prefix: Vec<_> = line
+                    .iter()
+                    .chain(&available[..content_len])
+                    .take(512)
+                    .copied()
+                    .collect();
+                let prefix = String::from_utf8_lossy(&prefix);
+                // get_entries is the fallback for transcripts too large for an archive snapshot.
+                let history = prefix.contains(r#""type":"response","command":"get_entries""#)
+                    || (prefix.starts_with(r#"{"type":"event""#)
+                        && prefix.contains(r#""stream":"stdout""#)
+                        && prefix.contains(r#"\"type\":\"response\",\"command\":\"get_entries\""#));
+                if history
+                    || prefix.starts_with(r#"{"type":"tool_execution_end""#)
+                    || (prefix.starts_with(r#"{"type":"event""#)
+                        && prefix.contains(r#""stream":"stdout""#)
+                        && prefix.contains(r#""data":"{\"type\":\"tool_execution_end\""#))
+                {
+                    limit = max_tool_result_bytes;
+                }
+            }
+            if size > limit {
                 oversized = true;
                 line.clear();
             } else {
@@ -764,11 +799,13 @@ fn read_bounded_lines<R: BufRead>(
             if oversized {
                 on_rejected_line(LineReadError {
                     code: "process_output_line_too_large",
-                    detail: format!("output line exceeded {max_line_bytes} bytes"),
+                    detail: format!("output line exceeded {limit} bytes"),
                 });
                 oversized = false;
+                limit = max_line_bytes;
                 continue;
             }
+            limit = max_line_bytes;
             if let Err(error) = emit_decoded_line(&mut line, &mut on_line) {
                 on_rejected_line(error);
             }
@@ -951,6 +988,32 @@ mod tests {
     }
 
     #[test]
+    fn desktop_tool_results_use_a_separate_bounded_limit() {
+        let large = "x".repeat(512);
+        let direct = format!(r#"{{"type":"tool_execution_end","result":"{large}"}}"#);
+        let remote = format!(
+            r#"{{"type":"event","sequence":2,"stream":"stdout","data":{}}}"#,
+            serde_json::to_string(&direct).unwrap()
+        );
+        let input = format!("{direct}\n{large}\n{remote}\n{direct}{large}\nnext\n");
+        let history =
+            format!(r#"{{"id":"req","type":"response","command":"get_entries","data":"{large}"}}"#);
+        let input = format!("{input}{history}\n");
+        let mut lines = Vec::new();
+        let mut errors = Vec::new();
+        read_bounded_lines(
+            BufReader::with_capacity(17, input.as_bytes()),
+            128,
+            1024,
+            |line| lines.push(line),
+            |error| errors.push(error.code),
+        )
+        .unwrap();
+        assert_eq!(lines, [direct, remote, "next".into(), history]);
+        assert_eq!(errors, ["process_output_line_too_large"; 2]);
+    }
+
+    #[test]
     fn drains_after_rejecting_oversized_output() {
         let input = b"0123456789\nvalid\n";
         let mut lines = Vec::new();
@@ -958,6 +1021,7 @@ mod tests {
         read_bounded_lines(
             BufReader::new(&input[..]),
             5,
+            0,
             |line| lines.push(line),
             |error| errors.push(error.code),
         )

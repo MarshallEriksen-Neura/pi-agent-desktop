@@ -3,6 +3,7 @@ import { getBackendKind, getPort } from "@/lib/backend/composition/container";
 import type { ExecutionBinding } from "@/lib/backend/ports/execution-target";
 import { t } from "@/lib/i18n";
 import { useSessions } from "./sessions";
+import { invalidateThinkingCatalog, refreshThinkingCatalog } from "./thinking-catalog";
 
 const LEGACY_SKIP_KEY = "pi-cli-skip-version";
 const SKIP_KEY_PREFIX = "pi-cli-skip-version:";
@@ -109,6 +110,11 @@ export const useCliUpdate = create<CliUpdateState>((set, get) => ({
     set({ phase: "updating", error: null, generation });
     try {
       await getPort("piConfiguration").applyPiCliUpdate(binding);
+      if (binding.kind === "local") {
+        const port = getPort("piConfiguration");
+        invalidateThinkingCatalog(port);
+        void refreshThinkingCatalog(port);
+      }
       const current = get();
       if (current.generation === generation && current.targetStamp === stamp) {
         set({ phase: "updated" });

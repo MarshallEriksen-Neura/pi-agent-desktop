@@ -194,6 +194,10 @@ export function createAttachCursor(initialSequence = 0) {
       // possible, and rewinding would resend everything after it a second time.
       if (frame.sequence <= applied) return EMPTY_STEP;
       applied = frame.sequence;
+      // A truncated JSON prefix is never a valid RPC event. Do not echo its payload.
+      if (frame.truncated && frame.stream === "stdout") {
+        return { ...EMPTY_STEP, diagnostics: ["process_output_line_too_large"] };
+      }
       if (frame.stream === "stdout" && typeof frame.data === "string") {
         return { ...EMPTY_STEP, lines: [frame.data] };
       }

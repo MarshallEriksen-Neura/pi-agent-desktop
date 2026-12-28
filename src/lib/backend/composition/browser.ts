@@ -58,7 +58,7 @@ export function createBrowserBackendPorts(): BackendPorts {
       if (binding.kind === "local") return localMcpConfiguration(piConfiguration, root);
       const unsupported = async (): Promise<never> => { throw new Error("remote-mcp-unavailable-in-preview"); };
       return { inspectStatus: unsupported, readMcpConfig: unsupported, writeMcpConfig: unsupported,
-        checkMcpAdapter: unsupported, discoverMcpSources: unsupported, openMcpConfigDirectory: unsupported, installAdapter: unsupported };
+        discoverMcpSources: unsupported, openMcpConfigDirectory: unsupported };
     },
     createModelConfiguration: (binding) => {
       if (binding.kind === "local") return { kind: "local", port: piConfiguration };

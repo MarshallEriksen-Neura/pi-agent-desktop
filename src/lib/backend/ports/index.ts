@@ -76,7 +76,6 @@ export type {
   CliResultDto,
   PiSkillDirectoryEntryDto,
   SkillCatalogHitDto,
-  McpAdapterStatusDto,
   McpDiscoverySourceDto,
 } from "./pi-configuration";
 export type { McpConfigurationPort, McpConfigurationPortFactory } from "./mcp-configuration";

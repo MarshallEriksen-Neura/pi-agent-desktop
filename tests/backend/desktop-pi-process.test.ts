@@ -76,6 +76,31 @@ const REMOTE_BINDING: ExecutionBinding = {
   launcherProtocolVersion: 1,
 };
 
+test("Pi startup waits for automatic thinking settings and skips preparation on reattach", async () => {
+  const backend = new FakeDesktopBackend();
+  const gate = deferred<boolean>();
+  const started = deferred<void>();
+  let count = 0;
+  const dependencies = { ...backend.dependencies, prepareThinking: () => {
+    count++;
+    started.resolve();
+    return gate.promise;
+  } };
+  const port = new DesktopPiProcessPort("auto", undefined, dependencies);
+  const start = port.start();
+  await started.promise;
+  assert.equal(backend.calls.length, 0);
+  gate.resolve(true);
+  await start;
+  assert.equal(backend.calls[0].command, "pi_start");
+  await port.stop();
+  backend.startResult = Promise.resolve({ generation: 2, targetId: "ssh:work" });
+  const remote = new DesktopPiProcessPort("reattach", { ...REMOTE_BINDING, kind: "ssh", remoteTaskId: "task" }, dependencies);
+  await remote.start();
+  await remote.stop();
+  assert.equal(count, 1);
+});
+
 test("desktop Pi process buffers startup events and filters stale identities", async () => {
   const backend = new FakeDesktopBackend();
   const started = deferred<{ generation: number; targetId: string }>();

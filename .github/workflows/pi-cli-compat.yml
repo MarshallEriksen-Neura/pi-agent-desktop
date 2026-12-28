@@ -1,0 +1,33 @@
+name: Pi CLI compatibility
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
+  pull_request:
+    paths:
+      - 'src/lib/pi/protocol.ts'
+      - 'src/lib/pi/compatibility.ts'
+      - 'scripts/check-pi-compat.mjs'
+      - 'scripts/pi-cli-contracts.json'
+      - '.github/workflows/pi-cli-compat.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare published RPC and configuration contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          archive=$(npm pack --silent --ignore-scripts --pack-destination "$work" @earendil-works/pi-coding-agent@latest)
+          tar -xzf "$work/$archive" -C "$work" package/package.json package/dist/modes/rpc/rpc-types.d.ts package/docs/json.md package/docs/rpc-extension-ui.md package/schemas
+          node scripts/check-pi-compat.mjs "$work/package"

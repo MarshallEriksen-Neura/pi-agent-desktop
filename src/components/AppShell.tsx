@@ -9,6 +9,8 @@ import { ExtensionSheet } from "./ExtensionSheet";
 import { CliUpdateToast } from "./CliUpdateToast";
 import { RestartPiToast } from "./RestartPiToast";
 import { cliUpdateTargetStamp, useCliUpdate } from "@/lib/pi/cli-update";
+import { refreshThinkingCatalog } from "@/lib/pi/thinking-catalog";
+import { ensureThinkingDefaults } from "@/lib/pi/auto-thinking";
 import { usePi } from "@/lib/pi/store";
 import {
   configureSessionProjectRootResolver,
@@ -203,6 +205,38 @@ function MainShell({ children }: { children: React.ReactNode }) {
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("contextmenu", preventDefaultCtx);
       destroyAgentBridge();
+    };
+  }, []);
+
+  // Keep the online refresh independent of workspace startup and Pi session recovery.
+  useEffect(() => {
+    if (getBackendKind() !== "desktop-tauri") return;
+    let disposed = false;
+    let running = false;
+    let timer: number | undefined;
+    const run = async () => {
+      if (disposed || running) return;
+      running = true;
+      window.clearTimeout(timer);
+      try {
+        const changed = await refreshThinkingCatalog(getPort("piConfiguration"));
+        // Leave an open model editor's snapshot intact. The next Pi start or
+        // model page load will reconcile it without disrupting a running session.
+        if (changed && !disposed && !window.location.pathname.startsWith("/models")) {
+          await ensureThinkingDefaults(useSessions.getState().executionBinding);
+        }
+      } finally {
+        running = false;
+        if (!disposed) timer = window.setTimeout(run, 4 * 60 * 60 * 1000);
+      }
+    };
+    const cancelIdle = runWhenIdle(run);
+    window.addEventListener("online", run);
+    return () => {
+      disposed = true;
+      cancelIdle();
+      window.clearTimeout(timer);
+      window.removeEventListener("online", run);
     };
   }, []);
 

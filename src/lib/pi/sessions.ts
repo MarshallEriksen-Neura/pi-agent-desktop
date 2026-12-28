@@ -1026,14 +1026,23 @@ async function ensureTaskStarted(
 
   liveTasks.add(taskId);
 
-  // Re-sync sessionPath on every `session` announcement. This covers both a
-  // slow first boot (the initial call can land before pi answers get_state) and
-  // every later move to a different session file — restart-without-resume,
-  // fork, clone. The client outlives process restarts, so this stays attached.
+  // Current RPC sends no session header. Re-pin after successful session changes.
   if (!syncListenerHooked.has(taskId)) {
     syncListenerHooked.add(taskId);
     getPiClient(taskId).on("session", () => {
       void syncSessionPath(taskId);
+    });
+    const client = getPiClient(taskId);
+    client.on("response", (e) => {
+      if (e.type !== "response" || !e.success || !["fork", "clone", "new_session", "switch_session"].includes(e.command)) return;
+      if ((e.data as { cancelled?: boolean } | undefined)?.cancelled) return;
+      void syncSessionPath(taskId);
+    });
+    client.on("session_info_changed", (e) => {
+      if (e.type !== "session_info_changed" || typeof e.name !== "string" || !e.name.trim()) return;
+      const name = e.name.trim();
+      setSessionTitle(taskId, name);
+      useSessions.setState((s) => ({ sessions: s.sessions.map((x) => x.id === taskId ? { ...x, name } : x) }));
     });
   }
   void syncSessionPath(taskId);

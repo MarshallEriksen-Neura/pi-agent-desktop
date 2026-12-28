@@ -30,24 +30,34 @@ import {
 } from "./remote-provider-auto-sync";
 
 import type { ExecutionBinding } from "../backend/ports/execution-target";
-import { remoteModelChanges, type ModelConfigurationChange, type RemoteModelConfigurationPort, type RemoteModelSnapshot } from "../backend/ports/model-configuration";
+import { CHAT_CAPABILITY_KEYS, modelKey, remoteModelChanges, type ChatCapabilities, type ModelConfigurationChange, type RemoteModelConfigurationPort, type RemoteModelSnapshot } from "../backend/ports/model-configuration";
 import { usePiManagement, type ManagementContext } from "./management";
 import { piManagementTargetKey } from "../backend/ports/pi-management";
 import type { SettingsScope } from "./settings";
 import type { ThinkingLevel } from "./protocol";
+import { completeProviderThinking, THINKING_FLAGS, type ThinkingCatalog, type ThinkingCompat } from "./thinking-catalog";
+import { ensureThinkingDefaults } from "./auto-thinking";
 
 export type ThinkingLevelMap = Partial<Record<ThinkingLevel, string | null>>;
-export interface ModelCapabilityOverride {
-  reasoning?: boolean;
-  thinkingLevelMap?: ThinkingLevelMap;
+export interface ModelCapabilityOverride extends ChatCapabilities {
   [key: string]: unknown;
 }
 
+export type ModelKind = "chat" | "image" | "classifier";
+export type AuxiliaryOverrides = Record<string, { name?: string; input?: ("text" | "image")[]; output?: ("text" | "image")[] }>;
+
 export interface CustomModelDef {
+  type?: ModelKind;
+  api?: string;
+  label?: string;
+  rank?: number;
+  output?: ("text" | "image")[];
+  samplingParamsByThinkingLevel?: Partial<Record<ThinkingLevel, Record<string, number | boolean>>>;
   id: string;
   name?: string;
   reasoning?: boolean;
   thinkingLevelMap?: ThinkingLevelMap;
+  compat?: ThinkingCompat & Record<string, unknown>;
   input?: ("text" | "image")[];
   contextWindow?: number;
   maxTokens?: number;
@@ -65,11 +75,14 @@ export interface CustomModelDef {
  * top of pi's built-in catalog, not in place of it.
  */
 export interface CustomProvider {
+  compat?: ThinkingCompat & Record<string, unknown>;
   baseUrl?: string;
   api?: string;
   apiKey?: string;
   models?: CustomModelDef[];
   modelOverrides?: Record<string, ModelCapabilityOverride>;
+  imageModelOverrides?: AuxiliaryOverrides;
+  classifierModelOverrides?: AuxiliaryOverrides;
   [key: string]: unknown;
 }
 
@@ -89,6 +102,8 @@ export interface ProviderConfig {
   baseUrl: string;
   api: string;
   apiKey?: string;
+  imageModelOverrides?: AuxiliaryOverrides;
+  classifierModelOverrides?: AuxiliaryOverrides;
 }
 
 interface PiModelsStore {
@@ -111,6 +126,7 @@ interface PiModelsStore {
   setRemoteEnabledModels: (scope: SettingsScope, models: string[] | null) => Promise<void>;
 
   load: (binding?: ExecutionBinding, scope?: SettingsScope) => Promise<void>;
+  fillProviderThinking: (providerId: string, catalog: ThinkingCatalog) => Promise<void>;
   /**
    * Add (or replace, same provider+id) a model. If the provider already
    * exists, non-empty cfg fields update it and other models are kept.
@@ -149,7 +165,7 @@ interface PiModelsStore {
   /** Remove a whole provider (and all its models). */
   removeProvider: (providerId: string) => Promise<void>;
   /** Remove a model; drop only an otherwise-empty provider. */
-  removeModel: (providerId: string, modelId: string) => Promise<void>;
+  removeModel: (providerId: string, modelId: string, modelType?: ModelKind) => Promise<void>;
   /**
    * Edit an existing model. Handles provider/model ID renames atomically:
    * removes from the old location and upserts at the new one in a single save.
@@ -165,7 +181,7 @@ interface PiModelsStore {
   updateModelCapabilities: (
     providerId: string,
     modelId: string,
-    capabilities: Pick<ModelCapabilityOverride, "reasoning" | "thinkingLevelMap">
+    capabilities: ChatCapabilities
   ) => Promise<void>;
 }
 
@@ -253,12 +269,17 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
         if (target.kind !== "ssh") throw new Error("remote-model-configuration-target-mismatch");
         const managementContext: ManagementContext = { binding, projectRoot: null, targetKey,
           port: getPort("createPiManagement")(binding, null) };
+        // The launcher selects the active agent directory. Never auto-edit a shadowed scope.
+        await ensureThinkingDefaults(binding);
+        if (get().generation !== generation) return;
         const snapshot = await target.port.read(scope);
         if (get().generation !== generation) return;
         set({ loaded: true, mock: false, data: snapshot.data, remoteSnapshot: snapshot,
           remotePort: target.port, managementContext });
         return;
       }
+      await ensureThinkingDefaults(binding);
+      if (get().generation !== generation) return;
       const raw = await getPort("piConfiguration").readSettings("models");
       if (get().generation !== generation) return;
       const data = !raw.exists || !raw.content.trim() ? structuredClone(EMPTY) : normalize(JSON.parse(raw.content));
@@ -317,6 +338,14 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
     return write.done;
   },
 
+  fillProviderThinking: async (providerId, catalog) => {
+    const { data, parseError } = get();
+    const provider = data.providers[providerId];
+    if (parseError || !provider) return;
+    const { count, models } = completeProviderThinking(providerId, provider, catalog);
+    if (count) await save({ ...data, providers: { ...data.providers, [providerId]: { ...provider, models } } }, set, get);
+  },
+
   addModel: async (providerId, cfg, model) => {
     const st = get();
     if (st.parseError) return; // never overwrite a file we couldn't parse
@@ -331,7 +360,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
       models: [...providerModels(existing)],
     };
     const models = provider.models!;
-    const idx = models.findIndex((m) => m.id === model.id);
+    const idx = models.findIndex((m) => modelKey(m) === modelKey(model));
     if (idx >= 0) models[idx] = model;
     else models.push(model);
     data.providers[providerId] = provider;
@@ -360,10 +389,10 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
       models: [...providerModels(existing)],
     };
     const next = provider.models!;
-    const seen = new Set(next.map((m) => m.id));
+    const seen = new Set(next.map(modelKey));
     for (const m of clean) {
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
+      if (seen.has(modelKey(m))) continue;
+      seen.add(modelKey(m));
       next.push(m);
     }
     data.providers[providerId] = provider;
@@ -383,13 +412,13 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
     const provider: CustomProvider = {
       ...existing,
       ...endpointFields(cfg),
-      models: providerModels(existing).filter((m) => !drop.has(m.id)),
+      models: providerModels(existing).filter((m) => (m.type ?? "chat") !== "chat" || !drop.has(m.id)),
     };
     const models = provider.models!;
-    const seen = new Set(models.map((m) => m.id));
+    const seen = new Set(models.map(modelKey));
     for (const m of clean) {
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
+      if (seen.has(modelKey(m))) continue;
+      seen.add(modelKey(m));
       models.push(m);
     }
     data.providers[providerId] = provider;
@@ -407,6 +436,11 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
     // field there means "clear the override", not "leave it alone".
     if (!cfg.baseUrl) delete provider.baseUrl;
     if (!cfg.api) delete provider.api;
+    for (const group of ["imageModelOverrides", "classifierModelOverrides"] as const) {
+      if (!Object.hasOwn(cfg, group)) continue;
+      if (cfg[group] && Object.keys(cfg[group]).length) provider[group] = cfg[group];
+      else delete provider[group];
+    }
     data.providers[providerId] = provider;
     await save(data, set, get, remote && cfg.apiKey?.trim()
       ? [{ kind: "provider.apiKey", providerId, apiKey: cfg.apiKey.trim() }]
@@ -421,13 +455,13 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
     await save(data, set, get);
   },
 
-  removeModel: async (providerId, modelId) => {
+  removeModel: async (providerId, modelId, modelType = "chat") => {
     const st = get();
     if (st.parseError) return;
     const data = structuredClone(st.data);
     const provider = data.providers[providerId];
     if (!provider) return;
-    provider.models = providerModels(provider).filter((m) => m.id !== modelId);
+    provider.models = providerModels(provider).filter((m) => m.id !== modelId || (m.type ?? "chat") !== modelType);
     if (provider.models.length === 0) delete provider.models;
     if (Object.keys(provider).length === 0) delete data.providers[providerId];
     await save(data, set, get);
@@ -448,7 +482,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
     // Remove old entry; drop the provider if it becomes empty
     const oldProvider = data.providers[oldProviderId];
     if (oldProvider) {
-      oldProvider.models = providerModels(oldProvider).filter((m) => m.id !== oldModelId);
+      oldProvider.models = providerModels(oldProvider).filter((m) => m.id !== oldModelId || (m.type ?? "chat") !== (model.type ?? "chat"));
       if (oldProvider.models.length === 0) delete oldProvider.models;
       if (Object.keys(oldProvider).length === 0) delete data.providers[oldProviderId];
     }
@@ -473,7 +507,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
       models: [...providerModels(existing)],
     };
     const models = provider.models!;
-    const idx = models.findIndex((m) => m.id === model.id);
+    const idx = models.findIndex((m) => modelKey(m) === modelKey(model));
     if (idx >= 0) models[idx] = model;
     else models.push(model);
     data.providers[newProviderId] = provider;
@@ -486,17 +520,30 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
     if (st.parseError || !providerId.trim() || !modelId.trim()) return;
     const data = structuredClone(st.data);
     const existingProvider = data.providers[providerId];
-    const localIndex = providerModels(existingProvider).findIndex((model) => model.id === modelId);
+    const localIndex = providerModels(existingProvider).findIndex((model) => model.id === modelId && (model.type ?? "chat") === "chat");
 
-    if (existingProvider && localIndex >= 0) {
-      const models = [...providerModels(existingProvider)];
-      const model = { ...models[localIndex] };
-      if (capabilities.reasoning === undefined) delete model.reasoning;
-      else model.reasoning = capabilities.reasoning;
-      if (capabilities.thinkingLevelMap === undefined) delete model.thinkingLevelMap;
-      else model.thinkingLevelMap = capabilities.thinkingLevelMap;
-      models[localIndex] = model;
-      data.providers[providerId] = { ...existingProvider, models };
+    // Pi applies an existing modelOverrides entry after the model definition.
+    const apply = (target: ModelCapabilityOverride) => {
+      for (const key of CHAT_CAPABILITY_KEYS) {
+        if (!Object.hasOwn(capabilities, key)) continue;
+        if (key === "compat") {
+          // The editor owns only these flags. Other provider options stay private.
+          const next = { ...target.compat };
+          for (const flag of THINKING_FLAGS) {
+            const value = capabilities.compat?.[flag];
+            if (value === undefined) delete next[flag];
+            else next[flag] = value;
+          }
+          if (Object.keys(next).length) target.compat = next;
+          else delete target.compat;
+          continue;
+        }
+        if (capabilities[key] === undefined) delete target[key];
+        else Object.assign(target, { [key]: capabilities[key] });
+      }
+    };
+    if (existingProvider && localIndex >= 0 && !existingProvider.modelOverrides?.[modelId]) {
+      apply(providerModels(existingProvider)[localIndex]);
     } else {
       const provider: CustomProvider = { ...(existingProvider ?? {}) };
       const sourceOverrides =
@@ -505,10 +552,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
           : {};
       const overrides = { ...sourceOverrides };
       const override = { ...(overrides[modelId] ?? {}) };
-      if (capabilities.reasoning === undefined) delete override.reasoning;
-      else override.reasoning = capabilities.reasoning;
-      if (capabilities.thinkingLevelMap === undefined) delete override.thinkingLevelMap;
-      else override.thinkingLevelMap = capabilities.thinkingLevelMap;
+      apply(override);
 
       if (Object.keys(override).length > 0) overrides[modelId] = override;
       else delete overrides[modelId];

@@ -17,6 +17,18 @@ function entry(
   return { type: "message", id, parentId, timestamp, message };
 }
 
+test("restores bounded raster image results without trusting file paths or active content", () => {
+  const img = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" };
+  const messages = sessionEntriesToChatMessages({ leafId: "res", entries: [
+    entry("call", null, { role: "assistant", content: [{ type: "toolCall", name: "codemode", id: "i", arguments: {} }] }),
+    entry("res", "call", { role: "toolResult", toolCallId: "i", content: [
+      { type: "text", text: "[Image saved to /private/file]" }, img, { ...img, mimeType: "image/svg+xml" },
+      { ...img, data: "file:///private/file" }, img,
+    ] }),
+  ] });
+  assert.deepEqual(messages[0].tools[0].images, Array(2).fill("data:image/png;base64," + img.data));
+});
+
 test("follows leafId through the active branch instead of flattening siblings", () => {
   const snapshot: PiEntriesSnapshot = {
     entries: [

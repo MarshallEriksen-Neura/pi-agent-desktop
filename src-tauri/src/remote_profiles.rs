@@ -291,7 +291,7 @@ struct CapabilitiesReply {
 
 /// This build's embedded launcher revision. Must equal `launcherRevision` in
 /// `remote-launcher/pi-desktop-launcher`; a test pins the two together.
-const LAUNCHER_REVISION: u32 = 35;
+const LAUNCHER_REVISION: u32 = 40;
 /// The task-state version this build's launcher reads and writes.
 const LAUNCHER_STATUS_VERSION: u32 = 1;
 
@@ -3738,6 +3738,52 @@ pub async fn remote_pi_management_request(
             let probe = probe_launcher_capabilities(&profile.ssh_host, &profile.launcher_path)?;
             if let Some(error) = probe.error {
                 return Err(error);
+            }
+            if (object.contains_key("automaticThinking") || object.contains_key("expectedServerId"))
+                && !probe.capabilities.iter().any(|c| c == "pi-models-auto-thinking-v1")
+            {
+                return Err("launcher-upgrade-required: pi-models-auto-thinking-v1".into());
+            }
+            if operation == "mutateModels"
+                && request["changes"].as_array().is_some_and(|changes| {
+                    changes.iter().any(|change| change.get("modelType").is_some())
+                })
+                && !probe.capabilities.iter().any(|c| c == "pi-models-identity-v1")
+            {
+                return Err("launcher-upgrade-required: pi-models-identity-v1".into());
+            }
+            let edits_thinking = operation == "mutateModels"
+                && request["changes"].as_array().is_some_and(|changes| {
+                    changes
+                        .iter()
+                        .any(|change| change["fields"].get("compat").is_some())
+                });
+            if edits_thinking && !probe.capabilities.iter().any(|c| c == "pi-models-thinking-v1") {
+                return Err("launcher-upgrade-required: pi-models-thinking-v1".into());
+            }
+            let edits_chat_limits = operation == "mutateModels"
+                && request["changes"].as_array().is_some_and(|changes| {
+                    changes.iter().any(|change| {
+                        change["kind"] == "model.capabilities"
+                            && ["contextWindow", "maxTokens"]
+                                .iter()
+                                .any(|key| change["fields"].get(*key).is_some())
+                    })
+                });
+            if edits_chat_limits && !probe.capabilities.iter().any(|c| c == "pi-models-limits-v1") {
+                return Err("launcher-upgrade-required: pi-models-limits-v1".into());
+            }
+            let typed_models = operation == "mutateModels"
+                && request["changes"].as_array().is_some_and(|changes| {
+                    changes.iter().any(|change| {
+                        change["kind"] == "model.override"
+                            || ["type", "api", "output", "samplingParamsByThinkingLevel"]
+                                .iter()
+                                .any(|key| change["fields"].get(*key).is_some())
+                    })
+                });
+            if typed_models && !probe.capabilities.iter().any(|c| c == "pi-models-types-v1") {
+                return Err("launcher-upgrade-required: pi-models-types-v1".into());
             }
             if !probe
                 .capabilities

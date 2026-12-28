@@ -330,10 +330,15 @@ fn validate_model_definitions(
         "authHeader",
         "models",
         "modelOverrides",
+        "imageModelOverrides",
+        "classifierModelOverrides",
     ];
     const MODEL_KEYS: &[&str] = &[
         "id",
         "name",
+        "type",
+        "output",
+        "samplingParamsByThinkingLevel",
         "api",
         "baseUrl",
         "reasoning",
@@ -343,6 +348,8 @@ fn validate_model_definitions(
         "contextWindow",
         "maxTokens",
         "samplingParams",
+        "output",
+        "samplingParamsByThinkingLevel",
         "headers",
         "compat",
     ];
@@ -411,15 +418,30 @@ fn validate_model_definitions(
         let id_valid = model
             .get("id")
             .and_then(Value::as_str)
-            .is_some_and(|id| valid_provider_id(id) && model_ids.insert(id));
-        if !has_only_keys(model, MODEL_KEYS) || !id_valid {
+            .is_some_and(|id| {
+                let kind = model.get("type").and_then(Value::as_str).unwrap_or("chat");
+                valid_provider_id(id) && model_ids.insert((kind, id))
+            });
+        if !has_only_keys(model, MODEL_KEYS)
+            || !id_valid
+            || model
+                .get("type")
+                .is_some_and(|v| !matches!(v.as_str(), Some("chat" | "image" | "classifier")))
+        {
             *syncable = false;
             *blocked_reason = Some("invalidProviderDefinition");
         }
         inspect_headers(model.get("headers"), syncable, blocked_reason, warnings);
     }
 
-    if let Some(overrides) = definition.get("modelOverrides") {
+    for overrides in [
+        "modelOverrides",
+        "imageModelOverrides",
+        "classifierModelOverrides",
+    ]
+    .iter()
+    .filter_map(|key| definition.get(*key))
+    {
         let Some(overrides) = overrides.as_object() else {
             *syncable = false;
             *blocked_reason = Some("invalidProviderDefinition");
@@ -1205,6 +1227,24 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "host-alias"));
         assert!(!args.join(" ").contains("providerId"));
         assert!(!args.join(" ").contains("secret"));
+    }
+
+    #[test]
+    fn image_and_classifier_provider_is_syncable() {
+        let root = json!({"providers": {"fixture": {
+            "api": "openai-completions",
+            "models": [
+                {"id":"chat", "type":"image", "api":"openrouter-images", "output":["image"]},
+                {"id":"judge", "type":"classifier", "api":"system-one"},
+                {"id":"chat", "samplingParamsByThinkingLevel":{"high":{"top_p":0.9}}}
+            ],
+            "imageModelOverrides":{"art":{"name":"Art"}},
+            "classifierModelOverrides":{"test":{"name":"Test"}}
+        }}});
+        let providers =
+            classify_provider_roots(root.as_object().unwrap().clone(), Map::new()).unwrap();
+        assert!(providers[0].syncable);
+        assert_eq!(providers[0].model_count, 3);
     }
 
     #[test]

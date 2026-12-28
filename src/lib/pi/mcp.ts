@@ -6,7 +6,6 @@ import {
   getPort,
 } from "../backend/composition/container";
 import type {
-  McpAdapterStatusDto,
   McpDiscoverySourceDto,
 } from "../backend/ports/pi-configuration";
 import { localMcpConfiguration, type McpConfigurationPort, type McpConfigScopeDto } from "../backend/ports/mcp-configuration";
@@ -23,26 +22,16 @@ export interface McpServerConfig {
   cwd?: string;
   url?: string;
   headers?: Record<string, string>;
-  auth?: "bearer" | "oauth";
-  bearerTokenEnv?: string;
-  lifecycle?: "lazy" | "eager" | "keep-alive" | "lazy-keep-alive";
-  idleTimeout?: number;
-  directTools?: boolean | string[];
-  includeTools?: string[];
-  excludeTools?: string[];
-  toolPrefix?: "server" | "short" | "none" | "mcp";
-  disabled?: boolean;
+  type?: string;
+  enabled?: boolean;
+  exposure?: string;
+  toolExposure?: Record<string, string>;
   [key: string]: unknown;
 }
 
 export interface McpConfigFile {
   mcpServers?: Record<string, McpServerConfig>;
-  settings?: {
-    toolPrefix?: McpServerConfig["toolPrefix"];
-    idleTimeout?: number;
-    approveTools?: boolean | string[];
-    [key: string]: unknown;
-  };
+  autoEnableCodemode?: boolean;
   [key: string]: unknown;
 }
 
@@ -120,8 +109,9 @@ function normalizeImportedServer(value: unknown, name: string): McpServerConfig 
     normalized.env = value.environment as Record<string, string>;
     delete normalized.environment;
   }
-  if (value.enabled === false) normalized.disabled = true;
-  delete normalized.enabled;
+  if (value.enabled === undefined && value.disabled === true) normalized.enabled = false;
+  delete normalized.disabled;
+  if (normalized.type === "remote" || normalized.type === "local") delete normalized.type;
   return normalized;
 }
 
@@ -221,8 +211,8 @@ function parseCodexMcpToml(content: string): Record<string, McpServerConfig> {
     } else if (key === "args") {
       server.args = parseTomlArray(value);
     } else if (key === "enabled") {
-      if (value === "false") server.disabled = true;
-      else if (value !== "true") throw new Error(`Server ${current.name} enabled must be a boolean`);
+      if (value !== "true" && value !== "false") throw new Error(`Server ${current.name} enabled must be a boolean`);
+      server.enabled = value === "true";
     }
   }
   return servers;
@@ -242,20 +232,18 @@ interface McpStore {
   remote: boolean;
   loaded: boolean;
   busy: boolean;
-  installingAdapter: boolean;
   dirtyRestart: boolean;
   lastError: string | null;
-  adapter: McpAdapterStatusDto | null;
+  nativeEnabled: boolean | null;
+  setAutoCode: (scope: McpScope, value: boolean) => Promise<void>;
   sources: McpDiscoverySourceDto[];
   global: McpScopeFile;
   project: McpScopeFile;
 
   load: () => Promise<void>;
-  refreshAdapter: () => Promise<void>;
   discoverSources: () => Promise<void>;
   openConfigDirectory: (scope: McpScope) => Promise<void>;
   importSource: (scope: McpScope, sourceId: string, mode: McpImportConflictMode, selectedNames?: string[]) => Promise<void>;
-  installAdapter: () => Promise<void>;
   upsertServer: (
     scope: McpScope,
     name: string,
@@ -297,7 +285,7 @@ function parseScope(raw: McpConfigScopeDto): McpScopeFile {
       Object.keys(object).length > 0 &&
       Object.values(object).every((entry) => {
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
-        return ["command", "url", "socket", "args", "env", "headers", "lifecycle", "directTools"].some(
+        return ["command", "url", "args", "env", "headers", "enabled", "exposure", "toolExposure"].some(
           (key) => key in (entry as Record<string, unknown>)
         );
       });
@@ -413,10 +401,12 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
     remote: Boolean(boundPort),
     loaded: false,
     busy: false,
-    installingAdapter: false,
     dirtyRestart: false,
     lastError: null,
-    adapter: null,
+    nativeEnabled: null,
+    setAutoCode: async (scope, value) => {
+      await writeScope(scope, { ...cloneConfig(get()[scope]), autoEnableCodemode: value });
+    },
     sources: [],
     global: EMPTY_SCOPE,
     project: EMPTY_SCOPE,
@@ -426,30 +416,22 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
       set({ busy: true });
       try {
         const port = configuration();
-        const [global, project, adapter] = await Promise.all([
-          port.readMcpConfig("global"), port.readMcpConfig("project"), port.checkMcpAdapter(),
+        const [global, project, nativeEnabled] = await Promise.all([
+          port.readMcpConfig("global"), port.readMcpConfig("project"),
+          port.readNativeEnabled?.().catch(() => null) ?? null,
         ]);
         set({
           mock: !boundPort && getBackendKind() === "browser-preview",
           loaded: true,
           global: parseScope(global),
           project: parseScope(project),
-          adapter,
+          nativeEnabled,
           lastError: null,
         });
       } catch (error) {
         set({ loaded: boundPort ? get().loaded : true, lastError: error instanceof Error ? error.message : String(error) });
       } finally {
         set({ busy: false });
-      }
-    },
-
-    refreshAdapter: async () => {
-      try {
-        const adapter = await configuration().checkMcpAdapter();
-        set({ adapter, lastError: null });
-      } catch (error) {
-        set({ lastError: error instanceof Error ? error.message : String(error) });
       }
     },
 
@@ -502,20 +484,6 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
       await writeScope(scope, next);
     },
 
-    installAdapter: async () => {
-      if (get().busy) return;
-      set({ busy: true, installingAdapter: true, lastError: null });
-      try {
-        await configuration().installAdapter();
-        await get().refreshAdapter();
-        set({ dirtyRestart: true });
-      } catch (error) {
-        set({ lastError: error instanceof Error ? error.message : String(error) });
-      } finally {
-        set({ busy: false, installingAdapter: false });
-      }
-    },
-
     upsertServer: async (scope, name, config, previousName) => {
       const normalized = name.trim();
       if (!normalized) {
@@ -546,11 +514,7 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
       const current = serverMap(get()[scope].data ?? {});
       const server = current[name];
       if (!Object.hasOwn(current, name)) return;
-      const next = { ...server };
-      if (disabled) next.disabled = true;
-      else if (scope === "project") next.disabled = false;
-      else delete next.disabled;
-      await get().upsertServer(scope, name, next, name);
+      await get().upsertServer(scope, name, { ...server, enabled: !disabled }, name);
     },
 
     setRaw: async (scope, content) => {

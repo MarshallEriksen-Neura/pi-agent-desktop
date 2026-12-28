@@ -7,16 +7,18 @@ import type { ChatToolCall } from "@/lib/pi/chat";
 
 export function Tool({
   tool,
+  trailing,
   children,
   defaultOpen = false,
 }: {
   tool: ChatToolCall;
+  trailing?: ReactNode;
   children?: ReactNode;
   defaultOpen?: boolean;
 }) {
   return (
     <Collapsible defaultOpen={defaultOpen} className="ai-elements-tool">
-      <ToolHeader tool={tool} />
+      <ToolHeader tool={tool} trailing={trailing} />
       <CollapsibleContent className="ai-elements-tool-content">{children}</CollapsibleContent>
     </Collapsible>
   );

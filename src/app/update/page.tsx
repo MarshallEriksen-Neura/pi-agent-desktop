@@ -17,6 +17,7 @@ import {
   type UpdatePhase,
 } from "@/lib/update";
 import { cliUpdateTargetStamp, useCliUpdate } from "@/lib/pi/cli-update";
+import { cliCompatibility, REVIEWED_PI } from "@/lib/pi/compatibility";
 import { usePi } from "@/lib/pi/store";
 import { useSessions } from "@/lib/pi/sessions";
 import { useI18n, useT } from "@/lib/i18n";
@@ -399,6 +400,8 @@ export default function UpdatePage() {
             </span>
           }
         />
+        {sameCliTarget && cli.info?.installed && <GroupRow title={t("cliUpdate.compat")}
+          detail={t(cliCompatibility(cli.info.installed), { version: cli.info.installed, baseline: REVIEWED_PI })} />}
         <GroupRow
           title={t("cliUpdate.latest")}
           detail={

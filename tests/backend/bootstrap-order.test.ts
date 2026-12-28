@@ -48,6 +48,12 @@ test("locks AppShell synchronous setup and async desktop startup order", () => {
     "void useWorkspace",
     ".then(() => useSessions.getState().init(useWorkspace.getState().root ?? \"\"))",
     "void useCliUpdate.getState().checkOnLaunch(useSessions.getState().executionBinding);",
+    'await refreshThinkingCatalog(getPort("piConfiguration"))',
+    "const cancelIdle = runWhenIdle(run)",
+    'window.addEventListener("online", run)',
+    "cancelIdle();",
+    "window.clearTimeout(timer);",
+    'window.removeEventListener("online", run)',
   ]);
 });
 
@@ -137,6 +143,11 @@ test("locks Pi activity hooks to one registration across restarts", () => {
     "activityHooked = true",
     'client.on("agent_start"',
     'client.on("agent_settled"',
-    'client.on("agent_end"',
+    'client.on("thinking_level_changed"',
   ]);
+  // agent_end may precede a retry. Only agent_settled marks the session idle.
+  for (const event of ["agent_start", "agent_settled", "thinking_level_changed"]) {
+    assert.equal(source.split('client.on("' + event + '"').length - 1, 1);
+  }
+  assert.ok(!source.includes('client.on("agent_end"'));
 });

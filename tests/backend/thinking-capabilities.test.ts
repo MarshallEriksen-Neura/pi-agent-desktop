@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { DEFAULT_TASK_ID } from "../../src/lib/backend/ports/pi-process";
+import { MockPiProcessPort } from "../../src/lib/backend/mock/pi-process";
 import type {
   PiProcessExit,
   PiProcessPort,
@@ -60,6 +61,11 @@ class ThinkingProcess implements PiProcessPort {
 
   private levels(): ThinkingLevel[] {
     return this.currentModel.id === "plain" ? ["off"] : ["off", "low", "medium", "high"];
+  }
+
+  changeLevel(level: ThinkingLevel) {
+    this.thinkingLevel = level;
+    this.line?.(JSON.stringify({ type: "thinking_level_changed", level }));
   }
 
   private respond(command: PiCommand & { id?: string }, data?: unknown): void {
@@ -185,12 +191,16 @@ function installMemoryStorage(): { values: Map<string, string>; restore: () => v
 
 test("thinking controls serialize writes and adopt Pi's effective model capabilities", { timeout: 3000 }, async () => {
   const storage = installMemoryStorage();
+  storage.values.set("pi-desktop.thinkingLevel", "max");
   const process = new ThinkingProcess();
   configurePiClientForTests(process);
 
   try {
     const store = getPiStore(TASK);
     await store.getState().connect();
+
+    assert.deepEqual(process.controlLog, [], "a legacy preference must not overwrite Pi's session default");
+    assert.equal(store.getState().thinkingLevel, "medium");
 
     assert.deepEqual(store.getState().availableThinkingLevels, ["off", "low", "medium", "high"]);
     assert.equal(store.getState().thinkingLevelsModelKey, "test/reasoning");
@@ -254,7 +264,7 @@ test("thinking controls serialize writes and adopt Pi's effective model capabili
 
     await store.getState().setThinking("max");
     assert.equal(store.getState().thinkingLevel, "off", "the store adopts Pi's clamped level");
-    assert.equal(storage.values.get("pi-desktop.thinkingLevel"), "off");
+    assert.equal(storage.values.get("pi-desktop.thinkingLevel"), "max");
 
     await store.getState().setModel(MODELS[0]);
     const low = store.getState().setThinking("low");
@@ -264,11 +274,85 @@ test("thinking controls serialize writes and adopt Pi's effective model capabili
     assert.equal(process.maxConcurrentControlWrites, 1);
     assert.equal(process.thinkingLevel, "high", "the latest unsupported intent is clamped by Pi");
     assert.equal(store.getState().thinkingLevel, "high");
-    assert.equal(storage.values.get("pi-desktop.thinkingLevel"), "high");
+    assert.equal(storage.values.get("pi-desktop.thinkingLevel"), "max");
     assert.deepEqual(process.controlLog.slice(-2), ["thinking:low", "thinking:max"]);
   } finally {
     resetPiStoreForTests();
     resetPiClientForTests();
     storage.restore();
+  }
+});
+
+test("live Pi changes and session switches survive delayed thinking reads", { timeout: 3000 }, async () => {
+  const process = new ThinkingProcess();
+  const client = configurePiClientForTests(process);
+  const store = getPiStore(TASK);
+  const holdLevels = () => {
+    const start = deferredSignal();
+    const release = deferredSignal();
+    process.holdNextLevels = { started: start.resolve, release: release.promise };
+    return { started: start.promise, release: release.resolve };
+  };
+  try {
+    await store.getState().connect({ resumePath: "saved.jsonl" });
+    const delayed = holdLevels();
+    const refresh = store.getState().refresh();
+    await delayed.started;
+    process.changeLevel("low");
+    delayed.release();
+    await refresh;
+    assert.equal(store.getState().thinkingLevel, "low", "new events win over a previous get_state");
+
+    const readback = holdLevels();
+    const write = store.getState().setThinking("high");
+    await readback.started;
+    await store.getState().refresh();
+    readback.release();
+    await write;
+    assert.equal(store.getState().thinkingLevel, "high", "background refresh cannot cancel the write readback");
+
+    const oldSession = holdLevels();
+    const pending = store.getState().setThinking("medium");
+    await oldSession.started;
+    process.currentModel = MODELS[1];
+    process.thinkingLevel = "off";
+    const newSession = holdLevels();
+    await client.request({ type: "switch_session", sessionPath: "other.jsonl" });
+    await newSession.started;
+    assert.deepEqual(store.getState().availableThinkingLevels, []);
+    newSession.release();
+    oldSession.release();
+    await pending;
+    assert.equal(store.getState().thinkingLevelsModelKey, "test/plain");
+    assert.deepEqual(store.getState().availableThinkingLevels, ["off"]);
+    assert.equal(store.getState().thinkingLevel, "off");
+    assert.deepEqual(process.controlLog, ["thinking:high", "thinking:medium"]);
+  } finally {
+    resetPiStoreForTests();
+    resetPiClientForTests();
+  }
+});
+
+test("browser Pi exposes model-specific levels and keeps effective xhigh and max", async () => {
+  const client = configurePiClientForTests(new MockPiProcessPort(TASK));
+  try {
+    const store = getPiStore(TASK);
+    await store.getState().connect();
+    await store.getState().refresh();
+    assert.equal(store.getState().currentModel?.id, "claude-opus-4-8");
+    assert.deepEqual(store.getState().availableThinkingLevels.slice(-2), ["xhigh", "max"]);
+    await store.getState().setThinking("xhigh");
+    assert.equal(store.getState().thinkingLevel, "xhigh");
+    await client.request({ type: "cycle_thinking_level" });
+    assert.equal(store.getState().thinkingLevel, "max");
+    await store.getState().refresh();
+    assert.equal(store.getState().thinkingLevel, "max");
+    await store.getState().setModel(store.getState().models.find((model) => model.id === "gpt-5.2")!);
+    assert.equal(store.getState().availableThinkingLevels.at(-1), "xhigh");
+    await store.getState().setThinking("max");
+    assert.equal(store.getState().thinkingLevel, "xhigh");
+  } finally {
+    resetPiStoreForTests();
+    resetPiClientForTests();
   }
 });

@@ -14,7 +14,6 @@ function configuration(runPiCli: PiConfigurationPort["runPiCli"]): PiConfigurati
     readMcpConfig: async () => ({ path: "", exists: false, content: "{}" }),
     writeMcpConfig: async () => {},
     openMcpConfigDirectory: async () => {},
-    checkMcpAdapter: async () => ({ installed: false, otherConfigPaths: [] }),
     discoverMcpSources: async () => [],
     fetchModels: async () => [],
     runPiCli,

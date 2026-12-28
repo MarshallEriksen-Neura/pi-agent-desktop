@@ -16,7 +16,7 @@ export function createDesktopRemoteMcpConfiguration(
       if (error instanceof RemotePiManagementUnavailableError) throw new Error(t("mcp.remoteUpgrade"));
       const keys: Record<string, string> = {
         configurationChanged: "mcp.remoteConfigurationChanged", configurationBusy: "mcp.remoteConfigurationBusy",
-        mcpProjectIgnored: "mcp.remoteProjectIgnored", invalidMcpConfiguration: "mcp.invalidJson",
+        invalidMcpConfiguration: "mcp.invalidJson",
         mcpConfigTooLarge: "mcp.remoteConfigTooLarge", mcpConfigUnreadable: "mcp.remoteUnreadable",
         symlinkRejected: "mcp.remoteUnreadable",
       };
@@ -31,15 +31,9 @@ export function createDesktopRemoteMcpConfiguration(
       if (!expectedState) throw new Error(t("mcp.remoteReloadBeforeSave"));
       return request<RemoteMcpFile>({ operation: "writeMcpConfig", scope, expectedState, content });
     },
-    checkMcpAdapter: async () => {
-      const status = await inspect();
-      const owned = new Set([`${status.agentDirectory}/mcp.json`, `${binding.remoteCwd}/.pi/mcp.json`]);
-      return { installed: status.adapterRegistered === true || status.adapterPackagePresent === true,
-        otherConfigPaths: status.sources.filter((source) => source.exists && !owned.has(source.path)).map((source) => source.path) };
-    },
+    readNativeEnabled: async () => (await inspect()).nativeEnabled ?? null,
     discoverMcpSources: () => request<McpDiscoverySourceDto[]>({ operation: "discoverMcpSources" }),
-    // A remote directory/installer must never be routed to the local OS or Pi.
+    // A remote directory must never be routed to the local OS.
     openMcpConfigDirectory: async () => { throw new Error(t("mcp.remoteDirectoryUnavailable")); },
-    installAdapter: async () => { throw new Error(t("mcp.remoteManualSetup")); },
   };
 }

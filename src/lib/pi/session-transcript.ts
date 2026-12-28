@@ -1,6 +1,6 @@
 import type { ChatMessage, ChatToolCall } from "./chat";
-import { mcpAuthUrl } from "./tool-label";
 import { diffStatFromResult } from "./diff-stat";
+import { toolMedia } from "./tool-media";
 
 /**
  * Structural subset of Pi 0.84's exported SessionEntry types used at the RPC
@@ -187,7 +187,7 @@ function assistantParts(message: UnknownRecord): {
  */
 export function sessionEntriesToChatMessages(snapshot: PiEntriesSnapshot): ChatMessage[] {
   const messages: ChatMessage[] = [];
-  const tools = new Map<string, { call: ChatToolCall; args?: unknown }>();
+  const tools = new Map<string, ChatToolCall>();
 
   for (const entry of activeSessionBranch(snapshot)) {
     if (entry.type !== "message") continue;
@@ -228,7 +228,7 @@ export function sessionEntriesToChatMessages(snapshot: PiEntriesSnapshot): ChatM
       };
       messages.push(chatMessage);
       for (const call of parts.tools ?? []) {
-        tools.set(call.id, { call, args: call.args });
+        tools.set(call.id, call);
       }
       continue;
     }
@@ -244,12 +244,12 @@ export function sessionEntriesToChatMessages(snapshot: PiEntriesSnapshot): ChatM
           `Pi tool result entry ${entry.id} references missing tool call ${toolCallId}`
         );
       }
-      pending.call.status = message.isError === true ? "error" : "done";
-      pending.call.authUrl = mcpAuthUrl(pending.call.name, message, pending.args);
+      pending.status = message.isError === true ? "error" : "done";
+      Object.assign(pending, toolMedia(message, message.durationMs));
       const stat = diffStatFromResult(message);
       if (stat) {
         // Restored rows are already settled; zero prevents replaying the arrival animation.
-        pending.call.diffStat = { ...stat, at: 0 };
+        pending.diffStat = { ...stat, at: 0 };
       }
       continue;
     }

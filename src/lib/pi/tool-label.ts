@@ -96,7 +96,8 @@ export function argPath(args: Record<string, unknown>): string | undefined {
   return typeof p === "string" && p.length > 0 ? p : undefined;
 }
 
-export function argCommand(args: Record<string, unknown>): string | undefined {
+export function argCommand(rawArgs: unknown): string | undefined {
+  const args = asRecord(rawArgs);
   const c = args.command ?? args.cmd ?? args.script;
   return typeof c === "string" && c.length > 0 ? c : undefined;
 }
@@ -134,14 +135,6 @@ export function shellPrompt(toolName: string): string {
 export function toolTitle(toolName: string, rawArgs: unknown, fallbackPath?: string): string {
   const args = asRecord(rawArgs);
   if (isMcpTool(toolName)) {
-    const action = typeof args.action === "string" ? args.action : undefined;
-    const server = typeof args.server === "string" ? args.server : undefined;
-    const target = typeof args.tool === "string" ? args.tool : undefined;
-    if (toolName.toLowerCase() === "mcp") {
-      return ["MCP", action, server && target ? `${server}/${target}` : server || target]
-        .filter(Boolean)
-        .join(" · ");
-    }
     const parts = toolName.split(/__|:|\//).filter(Boolean);
     return ["MCP", parts.slice(1).join("/") || parts[0]].filter(Boolean).join(" · ");
   }
@@ -152,47 +145,6 @@ export function toolTitle(toolName: string, rawArgs: unknown, fallbackPath?: str
   const p = argPath(args) ?? fallbackPath;
   const name = toolName.charAt(0).toUpperCase() + toolName.slice(1);
   return p ? `${name} ${relPath(normPath(p))}` : name;
-}
-
-function resultText(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(resultText).filter(Boolean).join("\n");
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return [record.text, record.content, record.message, record.result]
-      .map(resultText)
-      .filter(Boolean)
-      .join("\n") || JSON.stringify(value);
-  }
-  return "";
-}
-
-/** Extract a short-lived OAuth authorization URL from an MCP auth-start result. */
-export function mcpAuthUrl(toolName: string, value: unknown, rawArgs?: unknown): string | undefined {
-  if (!isMcpTool(toolName)) return undefined;
-  const args = asRecord(rawArgs);
-  const action = typeof args.action === "string" ? args.action.toLowerCase() : undefined;
-  if (action && action !== "auth-start") return undefined;
-
-  // pi-mcp-adapter exposes this as a structured detail. Prefer it over text so
-  // a normal MCP result containing an OAuth-looking link cannot trigger the UI.
-  const result = asRecord(value);
-  const details = asRecord(result.details);
-  const structuredUrl = details.authorizationUrl;
-  if (typeof structuredUrl === "string" && /^https?:\/\//i.test(structuredUrl)) return structuredUrl;
-
-  const text = resultText(value);
-  if (!/(?:auth[-_ ]?start|oauth|authorize|authorization)/i.test(text)) return undefined;
-  return text.match(/https?:\/\/[^\s<>"']+/i)?.[0]?.replace(/[),.;]+$/, "");
-}
-
-/** Stable adapter syntax shown after a browser OAuth redirect. */
-export function mcpAuthCompleteExample(toolName: string, rawArgs: unknown): string | undefined {
-  if (!isMcpTool(toolName)) return undefined;
-  const server = asRecord(rawArgs).server;
-  if (typeof server !== "string" || server.trim().length === 0) return undefined;
-  const escaped = server.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  return `mcp({ action: "auth-complete", server: "${escaped}", args: { code: "PASTE_CODE_HERE" } })`;
 }
 
 /** the dimmed trailing half of a row: the args that the title didn't cover */

@@ -20,6 +20,7 @@
  * hiding a provider the user is signed in to.
  */
 
+import { modelKey } from "../backend/ports/model-configuration";
 import { type CustomModelDef, type CustomProvider, providerModels } from "./models";
 
 /**
@@ -37,7 +38,7 @@ export interface ProviderEntry {
   provider: CustomProvider;
   /** Pi's merged catalog overlaid with local definitions awaiting restart. */
   allModels: CustomModelDef[];
-  /** Ids in `allModels` that models.json defines — the editable/deletable ones. */
+  /** Type-qualified keys for editable models defined in models.json. */
   localIds: Set<string>;
   /** `allModels` narrowed by the page-wide search term. */
   matchedModels: CustomModelDef[];
@@ -48,13 +49,15 @@ export interface ProviderEntry {
 
 /** pi's reported models grouped by provider — its merged catalog. */
 export function groupPiModels(
-  models: readonly { provider: string; id: string; name?: string; reasoning?: boolean; contextWindow?: number }[]
+  models: readonly { provider: string; id: string; name?: string; label?: string; rank?: number; reasoning?: boolean; contextWindow?: number }[]
 ): Record<string, CustomModelDef[]> {
   const out: Record<string, CustomModelDef[]> = {};
   for (const model of models) {
     (out[model.provider] ??= []).push({
       id: model.id,
       name: model.name,
+      ...(model.label ? { label: model.label } : {}),
+      ...(model.rank !== undefined ? { rank: model.rank } : {}),
       reasoning: model.reasoning,
       contextWindow: model.contextWindow,
     });
@@ -103,11 +106,11 @@ export function buildProviderEntries(
       // Pi reports the effective merged catalog. Overlay local definitions so newly
       // saved models are visible before the restart that makes Pi load models.json.
       const allModels = [...(piProviderModels[providerId] ?? [])];
-      const positions = new Map(allModels.map((model, index) => [model.id, index]));
+      const positions = new Map(allModels.map((model, index) => [modelKey(model), index]));
       for (const model of own) {
-        const index = positions.get(model.id);
+        const index = positions.get(modelKey(model));
         if (index === undefined) {
-          positions.set(model.id, allModels.length);
+          positions.set(modelKey(model), allModels.length);
           allModels.push(model);
         } else {
           allModels[index] = { ...allModels[index], ...model };
@@ -121,11 +124,13 @@ export function buildProviderEntries(
         providerId,
         provider,
         allModels,
-        localIds: new Set(own.map((m) => m.id)),
+        localIds: new Set(own.map(modelKey)),
         matchedModels: allModels.filter(
           (m) =>
             providerMatch ||
             m.id.toLowerCase().includes(term) ||
+            m.label?.toLowerCase().includes(term) ||
+            m.type?.includes(term) ||
             (m.name && m.name.toLowerCase().includes(term))
         ),
         providerMatch,

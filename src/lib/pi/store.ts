@@ -25,7 +25,14 @@ export interface PiCommandInfo {
   source?: string; // "extension:<name>" for extension-provided commands
 }
 
+interface SessionStats {
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+  cost: number;
+  contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null };
+}
+
 interface PiStore {
+  stats?: SessionStats;
   status: PiStatus;
   mock: boolean;
   models: PiModel[];
@@ -73,49 +80,12 @@ export const THINKING_LEVELS: ThinkingLevel[] = [
   "max",
 ];
 
-const THINKING_STORAGE_KEY = "pi-desktop.thinkingLevel";
-
 function isThinkingLevel(v: unknown): v is ThinkingLevel {
   return typeof v === "string" && (THINKING_LEVELS as string[]).includes(v);
 }
 
 function thinkingModelKey(model: Pick<PiModel, "provider" | "id"> | null | undefined): string | null {
   return model ? `${model.provider}/${model.id}` : null;
-}
-
-/**
- * The level the user last picked — one value shared by every task, persisted
- * across launches.
- *
- * A pi process has no memory of it: each one boots at the `defaultThinkingLevel`
- * from settings.json, so without this the composer's choice silently reverted on
- * every relaunch *and* on every new conversation (a new task spawns its own pi).
- * `refresh` restores it once per process; see the note there for why only once.
- */
-function readRememberedThinking(): ThinkingLevel | null {
-  try {
-    const raw = localStorage.getItem(THINKING_STORAGE_KEY);
-    return isThinkingLevel(raw) ? raw : null;
-  } catch {
-    return null; // storage unavailable (private mode) or prerender — use pi's default
-  }
-}
-
-function rememberThinking(level: ThinkingLevel): void {
-  try {
-    localStorage.setItem(THINKING_STORAGE_KEY, level);
-  } catch {
-    // storage unavailable — the level still holds for this session
-  }
-}
-
-/** Forget the remembered level, letting settings.json's default win again. */
-export function clearRememberedThinking(): void {
-  try {
-    localStorage.removeItem(THINKING_STORAGE_KEY);
-  } catch {
-    // nothing to clear
-  }
 }
 
 /**
@@ -151,13 +121,30 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
   let controlChangeSeq = 0;
   let thinkingSnapshotSeq = 0;
   let controlQueue: Promise<void> = Promise.resolve();
-  /** false until the remembered level has been pushed into the current process */
-  let appliedRemembered = false;
-  /** >0 while a model/thinking control transaction is queued or running. */
-  let controlInFlight = 0;
+  // Session changes invalidate queued writes and pending reads from the old session.
+  let sessionRevision = 0;
+  let levelRevision = 0;
+  let pendingControl: number | null = null;
+
+  const invalidateSession = () => {
+    ++sessionRevision;
+    ++controlChangeSeq;
+    ++thinkingSnapshotSeq;
+    pendingControl = null;
+  };
 
   return create<PiStore>()((set, get) => {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let statsRevision = 0;
+    const refreshStats = async () => {
+      const revision = ++statsRevision;
+      try {
+        const { data, success } = await client.request<SessionStats>({ type: "get_session_stats" }, 5000);
+        if (revision === statsRevision && success && Number.isFinite(data?.tokens?.total) && Number.isFinite(data?.cost)) {
+          set({ stats: data });
+        }
+      } catch { /* Stats are optional on older hosts. */ }
+    };
 
     const enqueueControl = <T,>(operation: () => Promise<T>): Promise<T> => {
       const request = controlQueue.then(operation);
@@ -171,8 +158,9 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
     const refreshThinkingSnapshot = async (expectedModel?: {
       provider: string;
       id: string;
-    }): Promise<ThinkingLevel | null> => {
+    }): Promise<void> => {
       const snapshotSeq = ++thinkingSnapshotSeq;
+      const levelAtStart = levelRevision;
       const [levels, state] = await Promise.allSettled([
         client.request<{ levels: ThinkingLevel[] }>(
           { type: "get_available_thinking_levels" },
@@ -180,22 +168,16 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         ),
         client.request<PiState>({ type: "get_state" }, REFRESH_TIMEOUT_MS),
       ]);
-      if (snapshotSeq !== thinkingSnapshotSeq) return null;
+      if (snapshotSeq !== thinkingSnapshotSeq) return;
 
       const patch: Partial<PiStore> = {};
-      let actualLevel: ThinkingLevel | null = null;
       if (state.status !== "fulfilled" || !state.value.success) {
-        if (expectedModel) {
-          patch.thinkingLevelsStatus = "error";
-          patch.thinkingLevelsError =
-            state.status === "rejected"
-              ? state.reason instanceof Error
-                ? state.reason.message
-                : String(state.reason)
-              : state.value.error ?? "get_state failed";
-          set(patch);
-        }
-        return null;
+        patch.thinkingLevelsStatus = "error";
+        patch.thinkingLevelsError = state.status === "rejected"
+          ? state.reason instanceof Error ? state.reason.message : String(state.reason)
+          : state.value.error ?? "get_state failed";
+        set(patch);
+        return;
       }
 
       const piState = state.value.data;
@@ -209,10 +191,9 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         return refreshThinkingSnapshot();
       }
 
-      if (piState?.model !== undefined) patch.currentModel = actualModel;
-      if (isThinkingLevel(piState?.thinkingLevel)) {
-        actualLevel = piState.thinkingLevel;
-        patch.thinkingLevel = actualLevel;
+      patch.currentModel = actualModel;
+      if (levelAtStart === levelRevision && isThinkingLevel(piState?.thinkingLevel)) {
+        patch.thinkingLevel = piState.thinkingLevel;
       }
 
       const actualModelKey = thinkingModelKey(actualModel);
@@ -236,7 +217,6 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
       }
 
       set(patch);
-      return actualLevel;
     };
     /**
      * Keep asking for the model list while it is still empty. A single refresh at
@@ -263,9 +243,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
       mock: isMockBackend(),
       models: [],
       currentModel: null,
-      // Seeded, not hardcoded: the chip animates on change, so starting at
-      // "medium" made every launch visibly roll to the restored level.
-      thinkingLevel: readRememberedThinking() ?? "medium",
+      thinkingLevel: "medium",
       availableThinkingLevels: [],
       thinkingLevelsModelKey: null,
       thinkingLevelsStatus: "idle",
@@ -280,9 +258,8 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         remoteTaskConnected = binding?.kind === "ssh" && !!binding.remoteTaskId;
         set({ status: "connecting", modelsError: null, lastError: null, detachReason: undefined });
         try {
-          // Subscribe BEFORE start(): pi announces itself with a `session` event as
-          // soon as its RPC loop is up, which is the only reliable "ready for
-          // requests" signal. Attaching after start() can miss it on a fast boot.
+          // Older transports and the browser preview may send a header. Current
+          // Pi RPC uses the explicit post-start get_state request below.
           if (!sessionHooked) {
             sessionHooked = true;
             client.on("session", () => void get().refresh());
@@ -292,11 +269,30 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
           if (!activityHooked) {
             activityHooked = true;
             client.on("agent_start", () => set({ status: "running" }));
-            client.on("agent_settled", () => set({ status: "ready" }));
-            client.on("agent_end", () => {
-              if (get().status === "running") set({ status: "ready" });
+            client.on("agent_settled", () => {
+              set({ status: "ready" });
+              void refreshStats();
+            });
+            client.on("compaction_end", () => void refreshStats());
+            client.on("response", (e) => {
+              if (e.type === "response" && e.success && ["new_session", "clone", "fork", "switch_session"].includes(e.command)) {
+                if ((e.data as { cancelled?: boolean } | undefined)?.cancelled) return;
+                invalidateSession();
+                set({ stats: undefined, availableThinkingLevels: [], thinkingLevelsStatus: "loading" });
+                void get().refresh();
+                void refreshStats();
+              }
+            });
+            client.on("thinking_level_changed", (e) => {
+              if (e.type === "thinking_level_changed" && isThinkingLevel(e.level)) {
+                ++levelRevision;
+                set({ thinkingLevel: e.level });
+              }
             });
             client.onExit((_code, exit) => {
+              invalidateSession();
+              statsRevision++;
+              set({ stats: undefined });
               if (remoteTaskConnected) set({ status: "disconnected", detachReason: exit.detachReason });
             });
           }
@@ -308,10 +304,6 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
             executionBinding: opts?.executionBinding,
             attachAfter: opts?.attachAfter,
           });
-          // A new process boots at settings.json's default, so the remembered
-          // level has to be re-applied to this one.
-          appliedRemembered = false;
-
           if (get().status !== "disconnected") {
             set((state) => ({
               status: state.status === "connecting" ? "ready" : state.status,
@@ -319,6 +311,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
             }));
           }
           await get().refresh();
+          void refreshStats();
           scheduleRetry(0); // catch up if pi was still booting
         } catch (e) {
           set({
@@ -341,6 +334,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         const recoveryTarget = getChatRecoveryTarget(taskId);
         const resume =
           resumePath?.trim() || recoveryTarget?.resumePath || undefined;
+        invalidateSession();
         try {
           await client.stop();
         } catch (error) {
@@ -360,7 +354,10 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
       },
 
       refresh: async () => {
-        const snapshotSeq = ++thinkingSnapshotSeq;
+        // A background refresh must not supersede a control's authoritative readback.
+        const session = sessionRevision;
+        const snapshotSeq = pendingControl === null ? ++thinkingSnapshotSeq : null;
+        const levelAtStart = levelRevision;
         // allSettled, not all: these are independent queries, and
         // `get_commands` is the slowest (it waits on extension registration). Under
         // Promise.all a single slow reply discarded the model list and the current
@@ -382,6 +379,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
           ),
         ]);
 
+        if (session !== sessionRevision) return;
         const patch: Partial<PiStore> = {};
         const errors: string[] = [];
         let modelsError: string | null = null;
@@ -408,54 +406,20 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         }
         const stateFailure = failure("get_state", state);
         let stateModelKey: string | null | undefined;
-        const canCommitThinkingSnapshot =
-          snapshotSeq === thinkingSnapshotSeq && controlInFlight === 0;
-        if (stateFailure) errors.push(stateFailure);
-        else if (state.status === "fulfilled" && canCommitThinkingSnapshot) {
+        const canCommitThinkingSnapshot = snapshotSeq === thinkingSnapshotSeq;
+        if (stateFailure) {
+          errors.push(stateFailure);
+          if (canCommitThinkingSnapshot && get().thinkingLevelsStatus !== "ready") {
+            patch.thinkingLevelsStatus = "error";
+            patch.thinkingLevelsError = stateFailure;
+          }
+        } else if (state.status === "fulfilled" && canCommitThinkingSnapshot) {
           const piState = state.value.data;
           const stateModel = piState?.model ?? null;
           stateModelKey = thinkingModelKey(stateModel);
           patch.currentModel = stateModel;
-          const piLevel = piState?.thinkingLevel;
-
-          if (isThinkingLevel(piLevel)) {
-            patch.thinkingLevel = piLevel;
-            if (!appliedRemembered) {
-              appliedRemembered = true;
-              const remembered = readRememberedThinking();
-              if (!remoteTaskConnected && remembered && remembered !== piLevel) {
-                const expectedModel = stateModel
-                  ? { provider: stateModel.provider, id: stateModel.id }
-                  : undefined;
-                const restoreSeq = ++controlChangeSeq;
-                ++thinkingSnapshotSeq;
-                controlInFlight++;
-                void enqueueControl(async () => {
-                  const response = await client.request({
-                    type: "set_thinking_level",
-                    level: remembered,
-                  });
-                  if (restoreSeq !== controlChangeSeq) return;
-                  if (!response.success) {
-                    set({ lastError: response.error ?? t("agent.taskFailed") });
-                    return;
-                  }
-                  const actual = await refreshThinkingSnapshot(expectedModel);
-                  if (restoreSeq === controlChangeSeq && actual) rememberThinking(actual);
-                })
-                  .catch((error) => {
-                    if (restoreSeq === controlChangeSeq) {
-                      set({ lastError: piRequestErrorText(error) });
-                    }
-                  })
-                  .finally(() => {
-                    controlInFlight--;
-                  });
-              }
-            } else {
-              // Past startup pi owns the level, including changes made by /thinking.
-              rememberThinking(piLevel);
-            }
+          if (levelAtStart === levelRevision && isThinkingLevel(piState?.thinkingLevel)) {
+            patch.thinkingLevel = piState.thinkingLevel;
           }
         }
         const commandsFailure = failure("get_commands", commands);
@@ -465,11 +429,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         }
         const levelsFailure = failure("get_available_thinking_levels", thinkingLevels);
         if (levelsFailure) errors.push(levelsFailure);
-        if (
-          stateModelKey !== undefined &&
-          snapshotSeq === thinkingSnapshotSeq &&
-          controlInFlight === 0
-        ) {
+        if (stateModelKey !== undefined && canCommitThinkingSnapshot) {
           if (thinkingLevels.status === "fulfilled" && !levelsFailure) {
             patch.availableThinkingLevels = thinkingLevels.value.data?.levels ?? [];
             patch.thinkingLevelsModelKey = stateModelKey;
@@ -498,7 +458,8 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         const controlSeq = ++controlChangeSeq;
         // Invalidate model-specific reads as soon as this selection becomes the latest intent.
         ++thinkingSnapshotSeq;
-        controlInFlight++;
+        const session = sessionRevision;
+        pendingControl = controlSeq;
         set({
           currentModel: m,
           availableThinkingLevels: [],
@@ -508,12 +469,11 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
           lastError: null,
         });
         try {
-          const response = await enqueueControl(() => client.request({
-            type: "set_model",
-            provider: m.provider,
-            modelId: m.id,
-          }));
-          if (controlSeq !== controlChangeSeq) return;
+          const response = await enqueueControl(async () => {
+            if (session !== sessionRevision) return;
+            return client.request({ type: "set_model", provider: m.provider, modelId: m.id });
+          });
+          if (!response || controlSeq !== controlChangeSeq) return;
           // Reads reconcile the UI, but the next control can start after the write ACK.
           await refreshThinkingSnapshot(response.success ? { provider: m.provider, id: m.id } : undefined);
           if (response.success || requestSeq !== modelChangeSeq || controlSeq !== controlChangeSeq) return;
@@ -528,7 +488,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
           set({ lastError: detail });
           surfaceSettingFailure("modelPicker.switchFailed", detail);
         } finally {
-          controlInFlight--;
+          if (pendingControl === controlSeq) pendingControl = null;
         }
       },
 
@@ -538,21 +498,18 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         const model = get().currentModel;
         const expectedModel = model ? { provider: model.provider, id: model.id } : undefined;
         ++thinkingSnapshotSeq;
-        controlInFlight++;
+        const session = sessionRevision;
+        pendingControl = controlSeq;
         set({ lastError: null });
         try {
-          const error = await enqueueControl(async () => {
-            const response = await client.request({ type: "set_thinking_level", level });
-            if (controlSeq !== controlChangeSeq) return null;
-            if (response.success) {
-              const actual = await refreshThinkingSnapshot(expectedModel);
-              if (controlSeq === controlChangeSeq && actual) rememberThinking(actual);
-              return null;
-            }
-            await refreshThinkingSnapshot(expectedModel);
-            return response.error || t("agent.taskFailed");
+          const response = await enqueueControl(async () => {
+            if (session !== sessionRevision) return;
+            return client.request({ type: "set_thinking_level", level });
           });
-          if (!error || requestSeq !== thinkingChangeSeq || controlSeq !== controlChangeSeq) return;
+          if (!response || controlSeq !== controlChangeSeq) return;
+          await refreshThinkingSnapshot(expectedModel);
+          if (response.success || requestSeq !== thinkingChangeSeq || controlSeq !== controlChangeSeq) return;
+          const error = response.error || t("agent.taskFailed");
           set({ lastError: error });
           surfaceSettingFailure("thinking.switchFailed", error);
         } catch (error) {
@@ -563,7 +520,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
           set({ lastError: detail });
           surfaceSettingFailure("thinking.switchFailed", detail);
         } finally {
-          controlInFlight--;
+          if (pendingControl === controlSeq) pendingControl = null;
         }
       },
 
@@ -625,5 +582,4 @@ export const usePi = Object.assign(usePiHook, {
 
 export function resetPiStoreForTests(): void {
   piStores.clear();
-  clearRememberedThinking(); // persisted level would otherwise leak between tests
 }

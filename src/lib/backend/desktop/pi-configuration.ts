@@ -4,7 +4,6 @@ import type {
   PiSkillDirectoryEntryDto,
   SettingsScopeFileDto,
   SkillCatalogHitDto,
-  McpAdapterStatusDto,
   McpDiscoverySourceDto,
 } from "../ports";
 import type { ProviderConfig } from "../../pi/models";
@@ -14,7 +13,13 @@ import type { ExecutionBinding } from "../ports/execution-target";
 import { desktopInvoke } from "./invoke";
 
 export const desktopPiConfigurationPort: PiConfigurationPort = {
-  readSettings: (scope: SettingsScope, root?: string | null) =>
+  saveToolImage: (dataUrl) => desktopInvoke<void>("save_tool_image", { dataUrl }),
+  listImageModels: () => desktopInvoke<string[]>("pi_image_models"),
+  listThinkingModels: () => desktopInvoke("pi_thinking_models"),
+  refreshThinkingModels: () => desktopInvoke("pi_thinking_models", { refresh: true }),
+  compareAndWriteModels: (expectedContent, content) =>
+    desktopInvoke<void>("pi_settings_write", { scope: "models", root: null, expectedContent, content }),
+  readSettings: (scope: SettingsScope | "models", root?: string | null) =>
     desktopInvoke<SettingsScopeFileDto>("pi_settings_read", {
       scope,
       root: root ?? null,
@@ -46,8 +51,6 @@ export const desktopPiConfigurationPort: PiConfigurationPort = {
       root: root ?? null,
     }),
 
-  checkMcpAdapter: (root?: string | null) =>
-    desktopInvoke<McpAdapterStatusDto>("mcp_adapter_check", { root: root ?? null }),
 
   discoverMcpSources: (root?: string | null) =>
     desktopInvoke<McpDiscoverySourceDto[]>("mcp_config_discover", { root: root ?? null }),

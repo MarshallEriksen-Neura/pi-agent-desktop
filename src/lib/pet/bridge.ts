@@ -75,19 +75,9 @@ function bindPetPi(taskId: string) {
     syncStateToWindow();
   }));
 
-  piUnlisteners.push(client.on("agent_settled", () => {
-    sessionManager.updateSession(sessionKey(), "review", "Task complete");
-    syncStateToWindow();
-  }));
-
-  piUnlisteners.push(client.on("agent_end", (e) => {
-    if (e.type !== "agent_end" || e.willRetry) return;
-    const hasMessages = Array.isArray(e.messages) && e.messages.length > 0;
-    if (hasMessages) {
-      sessionManager.updateSession(sessionKey(), "review", "Ready for review");
-    } else {
-      sessionManager.removeSession(sessionKey());
-    }
+  piUnlisteners.push(client.on("agent_settled", (e) => {
+    if (e.type === "agent_settled" && e.aborted) sessionManager.removeSession(sessionKey());
+    else sessionManager.updateSession(sessionKey(), "review", "Task complete");
     syncStateToWindow();
   }));
 

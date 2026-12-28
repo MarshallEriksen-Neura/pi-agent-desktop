@@ -108,6 +108,27 @@ function inspect(home, project, options) {
   return reply.result;
 }
 
+test("detached framing keeps large tool images and never interprets a truncated tail as an event", () => {
+  const source = readFileSync(launcher, "utf8");
+  const start = source.indexOf("const framer = (stream, observe = null)");
+  const end = source.indexOf("const abort = (errorCode", start);
+  assert.ok(start >= 0 && end > start);
+  const emitted = [];
+  const cap = 1024 * 1024;
+  const framer = runInNewContext(source.slice(start, end) + "\nframer;", {
+    Buffer, MAX_EVENT_BYTES: cap, emit: (_, bytes, truncated) => emitted.push([bytes.length, truncated]),
+  });
+  const observed = [];
+  const reader = framer("stdout", (line) => observed.push(JSON.parse(line).type));
+  const tool = JSON.stringify({ type: "tool_execution_end", result: { content: [{ type: "image", data: "a".repeat(13 * cap) }] } });
+  for (let n = 0; n < tool.length; n += 16384) reader.push(Buffer.from(tool.slice(n, n + 16384)));
+  reader.push(Buffer.from("\n" + "x".repeat(cap + 1)));
+  reader.push(Buffer.from('{"type":"agent_start"}\n{"type":"agent_settled"}\n'));
+  reader.flush();
+  assert.deepEqual(emitted.slice(0, 2), [[tool.length, undefined], [cap, true]]);
+  assert.deepEqual(observed, ["tool_execution_end", "agent_settled"]);
+});
+
 test("mutation self-inspection preserves the required configured Pi executable", () => {
   withScratch(({ home, project }) => {
     const source = readFileSync(launcher, "utf8");
@@ -144,7 +165,7 @@ test("mutation self-inspection preserves the required configured Pi executable",
 
 test("MCP configuration uses scoped CAS snapshots, private atomic writes and never executes servers", () => {
   withScratch(({ home, project }) => {
-    const options = { environment: { PI_CODING_AGENT_DIR: "", PI_MCP_CONFIG_MODE: "", PI_PACKAGE_DIR: "" } };
+    const options = { environment: { PI_CODING_AGENT_DIR: "", PI_PACKAGE_DIR: "" } };
     const read = (scope) => manage(home, project, { operation: "readMcpConfig", scope }, options);
     const global = read("global");
     const projectFile = read("project");
@@ -201,14 +222,13 @@ test("MCP configuration uses scoped CAS snapshots, private atomic writes and nev
   });
 });
 
-test("MCP configuration follows the effective agent environment and rejects ignored project writes", () => {
+test("native MCP follows the effective agent root and supports project writes", () => {
   withScratch(({ home, project }) => {
-    const options = { environment: { PI_CODING_AGENT_DIR: "custom-agent", PI_MCP_CONFIG_MODE: "exclusive", PI_PACKAGE_DIR: "" } };
+    const options = { environment: { PI_CODING_AGENT_DIR: "custom-agent", PI_PACKAGE_DIR: "" } };
     const global = manage(home, project, { operation: "readMcpConfig", scope: "global" }, options);
     assert.equal(global.result.path, join(project, "custom-agent", "mcp.json"));
     const file = manage(home, project, { operation: "readMcpConfig", scope: "project" }, options);
-    assert.equal(manage(home, project, { operation: "writeMcpConfig", scope: "project", expectedState: file.result.stateToken, content: "{}" }, options).errorCode, "mcpProjectIgnored");
-    assert.equal(existsSync(join(project, ".pi")), false);
+    assert.equal(manage(home, project, { operation: "writeMcpConfig", scope: "project", expectedState: file.result.stateToken, content: "{}" }, options).ok, true);
     mkdirSync(join(project, ".pi", "agent"), { recursive: true });
     writeFileSync(join(project, ".pi", "agent", "models.json"), "{}");
     const isolated = manage(home, project, { operation: "readMcpConfig", scope: "global" }, options);
@@ -221,7 +241,7 @@ test("MCP configuration follows the effective agent environment and rejects igno
 
 test("MCP configuration rejects symlink directories, non-files and oversized reads without exposing secrets", () => {
   withScratch(({ base, home, project }) => {
-    const options = { environment: { PI_CODING_AGENT_DIR: "", PI_MCP_CONFIG_MODE: "", PI_PACKAGE_DIR: "" } };
+    const options = { environment: { PI_CODING_AGENT_DIR: "", PI_PACKAGE_DIR: "" } };
     const read = () => manage(home, project, { operation: "readMcpConfig", scope: "project" }, options);
     const empty = read().result;
     const outside = join(base, "outside");
@@ -253,28 +273,28 @@ test("MCP configuration rejects symlink directories, non-files and oversized rea
 test("MCP inspection is read-only, bounded, scoped and credential-free", () => {
   withScratch(({ home, project }) => {
     const agent = join(home, ".pi", "agent");
-    const packageRoot = join(agent, "npm", "node_modules", "pi-mcp-adapter");
-    mkdirSync(packageRoot, { recursive: true });
+    mkdirSync(agent, { recursive: true });
     mkdirSync(join(project, ".pi"), { recursive: true });
-    const settings = JSON.stringify({ packages: [{ source: "npm:pi-mcp-adapter@1.2.3", extensions: [] }], apiKey: "settings-secret" });
+    const settings = JSON.stringify({ extensions: ["+builtin:mcp"], apiKey: "settings-secret" });
     const config = JSON.stringify({ mcpServers: {
       enabled: { command: "touch", args: [join(home, "must-not-execute")], env: { API_KEY: "config-secret" } },
       disabled: { url: "https://user:url-secret@example.test", headers: { Authorization: "header-secret" }, disabled: true },
     } });
     writeFileSync(join(agent, "settings.json"), settings);
-    writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "pi-mcp-adapter", version: "1.2.3" }));
     writeFileSync(join(project, ".pi", "mcp.json"), config);
-    const options = { environment: { PI_CODING_AGENT_DIR: "", PI_MCP_CONFIG_MODE: "", PI_PACKAGE_DIR: "" } };
+    const options = { environment: { PI_CODING_AGENT_DIR: "", PI_PACKAGE_DIR: "" } };
     const inspect = () => manage(home, project, { operation: "inspectMcp" }, options);
     let reply = inspect();
     assert.equal(reply.ok, true, JSON.stringify(reply));
-    assert.equal(reply.result.adapterRegistered, true);
-    assert.equal(reply.result.adapterPackagePresent, true);
+    assert.equal(reply.result.nativeEnabled, true);
     assert.equal(reply.result.runtimeStatus, "unverified");
     assert.equal(reply.result.agentDirectory, agent);
     assert.equal(reply.result.sources.length, 6);
     const source = reply.result.sources.find((entry) => entry.path === join(project, ".pi", "mcp.json"));
-    assert.deepEqual(source.servers, [{ name: "enabled", enabled: true }, { name: "disabled", enabled: false }]);
+    assert.deepEqual(source.servers, [{ name: "enabled", enabled: true }, { name: "disabled", enabled: true }]);
+    writeFileSync(join(project, ".pi", "settings.json"), JSON.stringify({ extensions: ["-builtin:mcp"] }));
+    assert.equal(inspect().result.nativeEnabled, false);
+    rmSync(join(project, ".pi", "settings.json"));
     for (const secret of ["settings-secret", "config-secret", "url-secret", "header-secret", "must-not-execute"]) {
       assert.ok(!JSON.stringify(reply).includes(secret), secret);
     }
@@ -287,31 +307,26 @@ test("MCP inspection is read-only, bounded, scoped and credential-free", () => {
     writeFileSync(join(agent, "mcp.json"), '{ // parse-secret\n "mcpServers": {} }');
     mkdirSync(join(home, ".agents"), { recursive: true });
     writeFileSync(join(home, ".agents", "mcp.json"), "x".repeat(600 * 1024));
-    writeFileSync(join(project, ".mcp.json"), JSON.stringify({ mcpServers: { invalid: { url: "https://example.test", disabled: "true" } } }));
+    writeFileSync(join(project, ".mcp.json"), JSON.stringify({ mcpServers: { invalid: { url: "https://example.test", enabled: "true" } } }));
     reply = inspect();
     assert.equal(reply.result.sources.find((entry) => entry.path === join(agent, "mcp.json")).error, "unsupported");
     assert.equal(reply.result.sources.find((entry) => entry.path === join(home, ".agents", "mcp.json")).error, "unreadable");
     assert.equal(reply.result.sources.find((entry) => entry.path === join(project, ".mcp.json")).error, "unsupported");
     assert.ok(!JSON.stringify(reply).includes("parse-secret"));
     writeFileSync(join(agent, "settings.json"), '{ "packages": [secret-input');
-    assert.equal(inspect().result.adapterRegistered, null);
-    writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "another-package" }));
-    assert.equal(inspect().result.adapterPackagePresent, false);
+    assert.equal(inspect().result.nativeEnabled, null);
 
     // Project isolation must match the environment used for real Pi RPC launches.
     const isolated = join(project, ".pi", "agent");
     mkdirSync(isolated, { recursive: true });
     writeFileSync(join(isolated, "models.json"), "{}");
-    writeFileSync(join(isolated, "settings.json"), JSON.stringify({ packages: ["npm:pi-mcp-adapter"] }));
+    writeFileSync(join(isolated, "settings.json"), JSON.stringify({ extensions: ["-builtin:mcp"] }));
     writeFileSync(join(isolated, "mcp.json"), JSON.stringify({ mcpServers: { isolated: { command: "never-run" } } }));
     reply = inspect();
     assert.equal(reply.result.agentDirectory, isolated);
-    assert.equal(reply.result.adapterRegistered, true);
-    assert.equal(reply.result.adapterPackagePresent, false);
+    assert.equal(reply.result.nativeEnabled, false);
     assert.ok(reply.result.sources.some((entry) => entry.path === join(isolated, "mcp.json") && entry.servers[0]?.name === "isolated"));
     assert.ok(!reply.result.sources.some((entry) => entry.path === join(agent, "mcp.json")));
-    const exclusive = manage(home, project, { operation: "inspectMcp" }, { environment: { ...options.environment, PI_MCP_CONFIG_MODE: "exclusive" } });
-    assert.deepEqual(exclusive.result.sources.map((entry) => entry.path), [join(isolated, "mcp.json")]);
 
     rmSync(join(isolated, "models.json"));
     const custom = manage(home, project, { operation: "inspectMcp" }, { environment: { ...options.environment, PI_CODING_AGENT_DIR: ".pi/agent" } });
@@ -337,7 +352,7 @@ test("capabilities advertise independently gated read and mutation support", () 
     });
     assert.equal(result.status, 0, result.stderr);
     const reply = JSON.parse(result.stdout.trim());
-    assert.equal(reply.launcherRevision, 35);
+    assert.equal(reply.launcherRevision, 40);
     for (const capability of [
       "pi-packages-read-v1",
       "pi-packages-mutate-v1",
@@ -351,6 +366,11 @@ test("capabilities advertise independently gated read and mutation support", () 
       "pi-models-read-v1",
       "pi-models-mutate-v1",
       "pi-models-credentials-v1",
+      "pi-models-types-v1",
+      "pi-models-identity-v1",
+      "pi-models-limits-v1",
+      "pi-models-thinking-v1",
+      "pi-models-auto-thinking-v1",
       "pi-session-fork-v1",
       "pi-task-control-v1",
       "pi-remote-session-pin-v1",
@@ -817,6 +837,153 @@ test("model fetch uses remote OAuth and provider headers", () => {
   });
 });
 
+test("automatic thinking pins server identity, effective scope and the inspected model state", () => {
+  withScratch(({ home, project }) => {
+    const catalog = join(home, ".pi-desktop", "session-catalog");
+    const serverId = "a7f75376-20a2-4cf4-8354-b3176e0ad662";
+    const wrong = "09ea364d-b499-4927-8aae-2c20d61a5478";
+    const globalFile = join(home, ".pi", "agent", "models.json");
+    const projectAgent = join(project, ".pi", "agent");
+    const projectFile = join(projectAgent, "models.json");
+    const original = JSON.stringify({ providers: { p: { models: [
+      { id: "m", api: "anthropic-messages", compat: { private: "hidden" }, headers: { authorization: "hidden" } },
+      { id: "m", type: "image" },
+    ] } } });
+    const run = (request, dir = "") => manage(home, project, {
+      automaticThinking: true, expectedServerId: serverId, ...request,
+    }, { environment: { PI_CODING_AGENT_DIR: dir } });
+    const inspect = { operation: "inspectModels", scope: "global" };
+    assert.equal(run(inspect).errorCode, "serverIdentityChanged");
+    assert.equal(existsSync(catalog), false);
+    mkdirSync(catalog, { recursive: true });
+    writeFileSync(join(catalog, "identity.json"), JSON.stringify({ version: 1, serverId }));
+    writeFileSync(globalFile, original);
+    assert.equal(run({ ...inspect, expectedServerId: wrong }).errorCode, "serverIdentityChanged");
+    assert.equal(run({ ...inspect, scope: "project" }).ok, false);
+    assert.equal(run(inspect, "custom-agent").errorCode, "unsupportedAgentDirectory");
+    const global = run(inspect).result;
+    assert.equal(global.scope, "global");
+    const fields = { reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: "max" },
+      compat: { forceAdaptiveThinking: true } };
+    const edit = { kind: "model.edit", modelType: "chat", providerId: "p", modelId: "m", fields };
+    const mutation = (snapshot, values = fields) => ({ operation: "mutateModels", scope: snapshot.scope,
+      expectedState: snapshot.stateToken, changes: [{ ...edit, fields: values }] });
+    assert.equal(run(mutation(global), "custom-agent").errorCode, "unsupportedAgentDirectory");
+    assert.equal(run({ ...mutation(global), expectedServerId: wrong }).errorCode, "serverIdentityChanged");
+    mkdirSync(projectAgent, { recursive: true });
+    assert.equal(run(inspect).result.scope, "global");
+    writeFileSync(projectFile, original);
+    assert.equal(run(mutation(global)).errorCode, "configurationChanged");
+    const active = run(inspect).result;
+    assert.equal(active.scope, "project");
+    assert.notEqual(active.stateToken, global.stateToken);
+    const saved = run(mutation(active)).result;
+    assert.equal(saved.scope, "project");
+    assert.doesNotMatch(JSON.stringify(saved), /hidden/);
+    assert.deepEqual(saved.data.providers.p.models[0], { id: "m", api: "anthropic-messages", ...fields });
+    assert.equal(run(mutation(active)).errorCode, "configurationChanged");
+    assert.equal(readFileSync(globalFile, "utf8"), original);
+    const cleared = run(mutation(saved, { reasoning: null, thinkingLevelMap: null, compat: { forceAdaptiveThinking: null } }));
+    assert.equal(cleared.ok, true);
+    assert.deepEqual(JSON.parse(readFileSync(projectFile, "utf8")), JSON.parse(original));
+  });
+});
+
+test("automatic thinking refuses creation, non-chat edits, hidden invalid values and unrelated fields", () => {
+  withScratch(({ home, project }) => {
+    const file = join(home, ".pi", "agent", "models.json");
+    const original = JSON.stringify({ providers: { p: { models: [
+      { id: "chat" }, { id: "img", type: "image" }, { id: "duplicate" }, { id: "duplicate", type: "chat" },
+      { id: "bad", thinkingLevelMap: { extra: "private" }, compat: { supportsMidConvoEffort: 1 } },
+    ] } } });
+    writeFileSync(file, original);
+    const run = (request) => manage(home, project, { scope: "global", automaticThinking: true, ...request },
+      { environment: { PI_CODING_AGENT_DIR: "" } });
+    const expectedState = run({ operation: "inspectModels" }).result.stateToken;
+    const edit = { kind: "model.edit", modelType: "chat", providerId: "p", modelId: "chat", fields: { reasoning: true } };
+    const update = (changes) => run({ operation: "mutateModels", expectedState, changes });
+    for (const invalid of [
+      { ...edit, modelId: "missing" }, { ...edit, modelId: "img" }, { ...edit, modelId: "duplicate" },
+      { ...edit, modelType: "image", modelId: "img" }, { ...edit, fields: { maxTokens: 10 } },
+      { ...edit, modelId: "bad", fields: { thinkingLevelMap: null } },
+      { ...edit, modelId: "bad", fields: { compat: { supportsMidConvoEffort: true } } },
+      { kind: "model.capabilities", providerId: "p", modelId: "chat", fields: { reasoning: false } },
+      { kind: "provider.remove", providerId: "p" },
+    ]) {
+      assert.equal(update([edit, invalid]).ok, false, JSON.stringify(invalid));
+      assert.equal(readFileSync(file, "utf8"), original);
+    }
+    assert.equal(update([edit]).result.data.providers.p.models[0].reasoning, true);
+  });
+});
+
+test("chat thinking flags are projected and patched individually on definitions and overrides", () => {
+  withScratch(({ home, project }) => {
+    const file = join(home, ".pi", "agent", "models.json");
+    const hidden = { supportsTemperature: false, private: "private-metadata" };
+    const providerCompat = { ...hidden, forceAdaptiveThinking: true, supportsMidConvoEffort: "private-value" };
+    const original = JSON.stringify({ providers: { p: {
+      compat: providerCompat,
+      models: [{ id: "m", compat: { ...hidden, forceAdaptiveThinking: false } }],
+      modelOverrides: { n: { compat: { supportsMidConvoEffort: true } } },
+    } } });
+    writeFileSync(file, original);
+    const read = manage(home, project, { operation: "inspectModels", scope: "global" }).result;
+    assert.deepEqual(read.data.providers.p.compat, { forceAdaptiveThinking: true });
+    assert.deepEqual(read.data.providers.p.models[0].compat, { forceAdaptiveThinking: false });
+    assert.deepEqual(read.data.providers.p.modelOverrides.n.compat, { supportsMidConvoEffort: true });
+    assert.doesNotMatch(JSON.stringify(read), /private-metadata|supportsTemperature/);
+    const edit = (compat) => ({ kind: "model.edit", providerId: "p", modelId: "m", modelType: "chat", fields: { compat } });
+    const override = (compat) => ({ kind: "model.capabilities", providerId: "p", modelId: "n", fields: { compat } });
+    const update = (expectedState, ...changes) => manage(home, project, {
+      operation: "mutateModels", scope: "global", expectedState, changes,
+    });
+    for (const bad of [edit(null), edit({ forceAdaptiveThinking: "true" }), override({ private: null }),
+      { kind: "provider.edit", providerId: "p", api: null, baseUrl: null, compat: { forceAdaptiveThinking: false } },
+      { ...edit({}), modelType: "image", fields: { type: "image", compat: { forceAdaptiveThinking: true } } }]) {
+      assert.equal(update(read.stateToken, bad).ok, false);
+      assert.equal(readFileSync(file, "utf8"), original);
+    }
+    const changed = update(read.stateToken, edit({ forceAdaptiveThinking: true, supportsMidConvoEffort: false }),
+      override({ forceAdaptiveThinking: true })).result;
+    assert.deepEqual(changed.data.providers.p.models[0].compat, { forceAdaptiveThinking: true, supportsMidConvoEffort: false });
+    assert.deepEqual(changed.data.providers.p.modelOverrides.n.compat, { forceAdaptiveThinking: true, supportsMidConvoEffort: true });
+    const cleared = update(changed.stateToken, edit({ forceAdaptiveThinking: null }),
+      override({ forceAdaptiveThinking: null, supportsMidConvoEffort: null })).result;
+    assert.deepEqual(cleared.data.providers.p.models[0].compat, { supportsMidConvoEffort: false });
+    assert.equal(cleared.data.providers.p.modelOverrides.n, undefined);
+    assert.doesNotMatch(JSON.stringify([changed, cleared]), /private-metadata|private-value|supportsTemperature/);
+    const stored = JSON.parse(readFileSync(file, "utf8")).providers.p;
+    assert.deepEqual(stored.models[0].compat, { ...hidden, supportsMidConvoEffort: false });
+    assert.deepEqual(stored.compat, providerCompat);
+  });
+});
+
+test("chat limit overrides round-trip and clear without exposing private model fields", () => {
+  withScratch(({ home, project }) => {
+    const file = join(home, ".pi", "agent", "models.json");
+    const hidden = { headers: { Authorization: "private-header" }, extra: "private-metadata" };
+    writeFileSync(file, JSON.stringify({ providers: { p: {
+      modelOverrides: { m: { ...hidden, contextWindow: 128000, reasoning: true } },
+    } } }));
+    const read = manage(home, project, { operation: "inspectModels", scope: "global" });
+    assert.deepEqual(read.result.data.providers.p.modelOverrides.m, { contextWindow: 128000, reasoning: true });
+    const update = (expectedState, fields) => manage(home, project, {
+      operation: "mutateModels", scope: "global", expectedState,
+      changes: [{ kind: "model.capabilities", providerId: "p", modelId: "m", fields }],
+    });
+    for (const invalid of [{ contextWindow: 0 }, { maxTokens: 1.5 }]) {
+      assert.equal(update(read.result.stateToken, invalid).ok, false);
+    }
+    const limits = { contextWindow: 400000, maxTokens: 32000 };
+    const changed = update(read.result.stateToken, limits);
+    assert.deepEqual(changed.result.data.providers.p.modelOverrides.m, { ...limits, reasoning: true });
+    const cleared = update(changed.result.stateToken, { contextWindow: null, maxTokens: null });
+    assert.deepEqual(cleared.result.data.providers.p.modelOverrides.m, { reasoning: true });
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).providers.p.modelOverrides.m, { ...hidden, reasoning: true });
+  });
+});
+
 test("model management keeps scopes, credentials, and enabled-model settings isolated", () => {
   withScratch(({ home, project }) => {
     const globalAgent = join(home, ".pi", "agent");
@@ -878,14 +1045,29 @@ test("model management keeps scopes, credentials, and enabled-model settings iso
       changes: [
         { kind: "provider.edit", providerId: "global-provider", baseUrl: "https://global.example/v2", api: "openai" },
         { kind: "model.edit", providerId: "global-provider", modelId: "global-model", fields: { name: "Renamed", maxTokens: 4096 } },
+        { kind: "model.edit", providerId: "global-provider", modelId: "global-model", modelType: "image", fields: { type: "image", api: "openrouter-images", output: ["image"] } },
+        { kind: "model.override", providerId: "global-provider", modelId: "judge", group: "classifierModelOverrides", fields: { name: "Judge" } },
       ],
     });
     assert.equal(changed.ok, true, JSON.stringify(changed));
     assert.equal(changed.result.data.providers["global-provider"].baseUrl, "https://global.example/v2");
+    assert.equal(changed.result.data.providers["global-provider"].models[1].type, "image");
+    assert.equal(changed.result.data.providers["global-provider"].classifierModelOverrides.judge.name, "Judge");
     const savedGlobal = JSON.parse(readFileSync(join(globalAgent, "models.json"), "utf8"));
     assert.equal(savedGlobal.providers["global-provider"].apiKey, "embedded-secret");
     assert.equal(savedGlobal.providers["global-provider"].headers.Authorization, "Bearer hidden");
     assert.equal(savedGlobal.providers["global-provider"].models[0].maxTokens, 4096);
+    const ambiguous = manage(home, project, {
+      operation: "mutateModels", scope: "global", expectedState: changed.result.stateToken,
+      changes: [{ kind: "model.remove", providerId: "global-provider", modelId: "global-model" }],
+    });
+    assert.equal(ambiguous.errorCode, "invalidModelRequest");
+    const removed = manage(home, project, {
+      operation: "mutateModels", scope: "global", expectedState: changed.result.stateToken,
+      changes: [{ kind: "model.remove", providerId: "global-provider", modelId: "global-model", modelType: "image" }],
+    });
+    assert.equal(removed.ok, true, JSON.stringify(removed));
+    assert.deepEqual(removed.result.data.providers["global-provider"].models, [{ id: "global-model", name: "Renamed", maxTokens: 4096 }]);
 
     const enabled = manage(home, project, {
       operation: "setEnabledModels", scope: "project", expectedState: projectSnapshot.result.stateToken,

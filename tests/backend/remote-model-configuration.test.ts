@@ -28,11 +28,34 @@ test("remoteModelChanges emits only editable provider and model fields", () => {
 
   assert.deepEqual(remoteModelChanges(before, after), [
     { kind: "provider.edit", providerId: "openai", baseUrl: "https://new.example/v1", api: "openai-responses" },
-    { kind: "model.remove", providerId: "openai", modelId: "old" },
-    { kind: "model.edit", providerId: "openai", modelId: "new", fields: {
+    { kind: "model.remove", providerId: "openai", modelId: "old", modelType: "chat" },
+    { kind: "model.edit", providerId: "openai", modelId: "new", modelType: "chat", fields: {
       name: "New", reasoning: null, thinkingLevelMap: null, input: null, contextWindow: null, maxTokens: 2048,
     } },
   ]);
+});
+
+test("SSH chat overrides send only changed fields, using null to restore Pi limits", () => {
+  const current = { providers: { p: { modelOverrides: { m: {
+    reasoning: true, contextWindow: 128000, headers: { key: "private" },
+  } } } } };
+  const changed = { providers: { p: { modelOverrides: { m: { reasoning: true, maxTokens: 32768 } } } } };
+  assert.deepEqual(remoteModelChanges(current, changed), [{
+    kind: "model.capabilities", providerId: "p", modelId: "m",
+    fields: { contextWindow: null, maxTokens: 32768 },
+  }]);
+});
+
+test("SSH model diffs keep typed metadata and omit credentials", () => {
+  const changes = remoteModelChanges({ providers: {} }, { providers: { custom: {
+    models: [{ id: "paint", api: "openrouter-images", type: "image", output: ["image"], headers: { secret: "hidden" } },
+      { id: "judge", api: "system-one", type: "classifier" }],
+    imageModelOverrides: { art: { name: "Art" } },
+    classifierModelOverrides: { score: { input: ["text", "image"] } },
+  } } });
+  assert.equal(changes.filter((c) => c.kind === "model.override").length, 2);
+  assert.ok(changes.some((c) => c.kind === "model.edit" && c.fields.type === "image" && c.fields.api === "openrouter-images"));
+  assert.doesNotMatch(JSON.stringify(changes), /secret|hidden/);
 });
 
 test("remote chat selection follows project settings and the active agent directory", () => {
@@ -111,5 +134,17 @@ test("SSH model selections update immediately, coalesce and roll back to the las
     usePiModels.setState(previousModels, true);
     usePiManagement.setState(previousManagement, true);
     resetBackendContainerForTests();
+  }
+});
+
+
+test("remote mutations distinguish identical chat, image and classifier IDs in either order", () => {
+  const chat = { id: "same", name: "A" };
+  const image = { id: "same", type: "image" as const, api: "openrouter-images" };
+  const judge = { id: "same", type: "classifier" as const, api: "typesafe-system-one" };
+  for (const models of [[chat, image, judge], [judge, image, chat]]) {
+    const before = { providers: { p: { models } } };
+    const changes = remoteModelChanges(before, { providers: { p: { models: [judge, { ...chat, name: "B" }] } } });
+    assert.deepEqual(changes.map((c) => [c.kind, "modelType" in c && c.modelType]), [["model.remove", "image"], ["model.edit", "chat"]]);
   }
 });

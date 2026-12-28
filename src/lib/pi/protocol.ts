@@ -28,6 +28,7 @@ export type PiCommand =
   | { type: "steer"; message: string; images?: PiImage[] }
   | { type: "follow_up"; message: string; images?: PiImage[] }
   | { type: "abort" }
+  | { type: "clear_queue" }
   | { type: "new_session"; parentSession?: string }
   /* state */
   | { type: "get_state" }
@@ -87,11 +88,19 @@ export interface PiResponse<T = unknown> {
 
 /* ── Data shapes we rely on ── */
 
+export interface InputReceipt {
+  disposition?: "started" | "queued" | "handled";
+}
+
 export interface PiModel {
+  api?: string;
+  label?: string;
+  rank?: number;
   provider: string;
   id: string;
   name?: string;
   contextWindow?: number;
+  maxTokens?: number;
   reasoning?: boolean;
   input?: number; // $/Mtok
   output?: number;
@@ -164,7 +173,10 @@ export type PiEvent =
   | { type: "session"; version: number; id: string; timestamp: string; cwd: string }
   | { type: "agent_start" }
   | { type: "agent_end"; messages?: unknown[]; willRetry?: boolean }
-  | { type: "agent_settled" }
+  | { type: "agent_settled"; aborted?: boolean }
+  | { type: "entry_appended"; entry: unknown }
+  | { type: "session_info_changed"; name?: string }
+  | { type: "thinking_level_changed"; level: ThinkingLevel }
   | { type: "turn_start" }
   | { type: "turn_end"; message?: unknown; toolResults?: unknown[] }
   | { type: "message_start"; message?: unknown }
@@ -192,6 +204,7 @@ export type PiEvent =
       toolName?: string;
       args?: unknown;
       result?: unknown;
+      durationMs?: number;
       isError?: boolean;
     }
   | { type: "queue_update"; steering?: unknown[]; followUp?: unknown[] }

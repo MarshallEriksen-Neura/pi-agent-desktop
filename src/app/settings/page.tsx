@@ -36,7 +36,9 @@ import {
 } from "lucide-react";
 import { APP_VERSION } from "@/lib/update";
 import { usePiSettings, type SettingsScope, type PiSettings } from "@/lib/pi/settings";
-import { usePi, THINKING_LEVELS, clearRememberedThinking } from "@/lib/pi/store";
+import { activeTools, CORE_TOOLS, editTools, parseSetting } from "@/lib/pi/tool-settings";
+import { useExtUi } from "@/lib/pi/ext-ui";
+import { usePi, THINKING_LEVELS } from "@/lib/pi/store";
 import { useSessions } from "@/lib/pi/sessions";
 import { getBackendKind, getPort } from "@/lib/backend/composition/container";
 import { useWorkspace } from "@/lib/workspace";
@@ -100,9 +102,9 @@ const BUILTIN_TOOL_OPTIONS = [
   "grep",
   "find",
   "ls",
+  "codemode",
+  "tool_search",
 ] as const;
-/** pi's own startup set when `defaultTools` is absent (core/sdk.js). */
-const PI_DEFAULT_TOOLS = ["read", "bash", "edit", "write"] as const;
 /** thinkingBudgets levels with pi's built-in defaults (docs/settings.md) */
 const THINKING_BUDGET_DEFAULTS = {
   minimal: 1024,
@@ -328,8 +330,8 @@ export default function PiSettingsPage() {
   // effective() deep-merges global+project on every call; only recompute when
   // the underlying data actually changes (already subscribed via `s`).
   const effective = useMemo(
-    () => s.effective(),
-    [s.global.data, s.project.data]
+    () => scope === "global" ? own : s.effective(),
+    [scope, own, s.global.data, s.project.data]
   );
 
   /** where a displayed value comes from: this scope's file, or inherited (dotted paths OK) */
@@ -345,6 +347,10 @@ export default function PiSettingsPage() {
   const num = (key: string) => getPath(effective, key) as number | undefined;
   const str = (key: string) => getPath(effective, key) as string | undefined;
 
+  const commitJson = (path: string, text?: string) => {
+    try { void s.setPath(scope, path, parseSetting(path, text)); }
+    catch { useExtUi.getState().pushToast(t("settings.invalidValue"), "error", 5000); }
+  };
   const compaction = (effective.compaction ?? {}) as { enabled?: boolean };
   const retry = (effective.retry ?? {}) as { enabled?: boolean };
 
@@ -726,29 +732,24 @@ export default function PiSettingsPage() {
               <Segmented
                 options={THINKING_LEVELS}
                 value={(effective.defaultThinkingLevel as ThinkingLevel) ?? "medium"}
-                onChange={(v) => {
-                  // The composer chip remembers the last level the user picked and
-                  // re-applies it to every new pi process. Leaving that in place
-                  // would make this control look inert, so the newer intent —
-                  // setting the default here — clears it.
-                  clearRememberedThinking();
-                  void s.setKey(scope, "defaultThinkingLevel", v);
-                }}
+                onChange={(v) => void s.setKey(scope, "defaultThinkingLevel", v)}
               />
             </div>
-            <div style={dim("showCacheMissNotices")}>
-              <GroupRow
-                icon={<Activity size={15} />}
-                title={t("settings.cacheMissNotices")}
-                detail={t("settings.cacheMissNoticesDetail")}
-                trailing={
-                  <IOSSwitch
-                    checked={effective.showCacheMissNotices === true}
-                    onChange={(v) => s.setKey(scope, "showCacheMissNotices", v)}
-                  />
-                }
-              />
-            </div>
+            <TextRow label={t("settings.modelThinkingLevels")} value={JSON.stringify(own.modelThinkingLevels)}
+              placeholder={'{"provider/model":"high"}'} onCommit={(v) => {
+                commitJson("modelThinkingLevels", v);
+              }} />
+            {(["cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"] as const).map((key) => (
+              <div key={key} style={dim("notices." + key)}>
+                <GroupRow icon={<Activity size={15} />} title={t(`settings.notices.${key}`)}
+                  trailing={<IOSSwitch checked={effective.notices?.[key] ?? effective.showCacheMissNotices ?? false}
+                    onChange={(v) => s.setPath(scope, "notices." + key, v)} />} />
+              </div>
+            ))}
+            {scope === "global" && <GroupRow title={t("settings.cacheWarming")} detail={t("settings.cacheWarmingHelp")}
+              trailing={<Segmented options={["off", "streaming", "idle"] as const} value={own.cacheWarming ?? "idle"}
+                labelOf={(v) => t(v === "off" ? "settings.offMode" : v === "streaming" ? "settings.activeMode" : "settings.idleMode")}
+                onChange={(v) => s.setKey(scope, "cacheWarming", v)} />} />}
           </InsetGroup>
 
           {/* thinking budgets — token budget per thinking level */}
@@ -872,6 +873,7 @@ export default function PiSettingsPage() {
               label={t("settings.reserveTokens")}
               detail={t("settings.reserveTokensDetail")}
               value={num("compaction.reserveTokens")}
+              integer
               placeholder="16384"
               min={0}
               dimmed={inherited("compaction.reserveTokens")}
@@ -881,11 +883,14 @@ export default function PiSettingsPage() {
               label={t("settings.keepRecentTokens")}
               detail={t("settings.keepRecentTokensDetail")}
               value={num("compaction.keepRecentTokens")}
+              integer
               placeholder="20000"
               min={0}
               dimmed={inherited("compaction.keepRecentTokens")}
               onCommit={(v) => s.setPath(scope, "compaction.keepRecentTokens", v)}
             />
+            <TextRow label={t("settings.compactionOverrides")} value={JSON.stringify(own.compaction?.modelOverrides)}
+              placeholder={'{"provider/model":{"reserveTokens":16384}}'} onCommit={(v) => commitJson("compaction.modelOverrides", v)} />
             <div style={dim("retry")}>
               <GroupRow
                 icon={<RotateCw size={15} />}
@@ -915,6 +920,8 @@ export default function PiSettingsPage() {
               dimmed={inherited("retry.baseDelayMs")}
               onCommit={(v) => s.setPath(scope, "retry.baseDelayMs", v)}
             />
+            <NumberRow label={t("settings.retryAgentDelay")} value={num("retry.maxAgentDelayMs")} placeholder="60000" min={0}
+              onCommit={(v) => s.setPath(scope, "retry.maxAgentDelayMs", v)} />
           </InsetGroup>
 
           {/* provider-level retry — advanced */}
@@ -1200,13 +1207,9 @@ export default function PiSettingsPage() {
               const ownTools = Array.isArray(own.defaultTools)
                 ? (own.defaultTools as string[])
                 : undefined;
-              const effectiveTools = Array.isArray(effective.defaultTools)
-                ? (effective.defaultTools as string[])
-                : undefined;
               const customized = ownTools !== undefined;
-              // What pi would actually start with right now — the inherited
-              // array when this scope defines none, else pi's built-in default.
-              const shown = ownTools ?? effectiveTools ?? [...PI_DEFAULT_TOOLS];
+              const base = scope === "global" ? CORE_TOOLS : activeTools(s.global.data?.defaultTools);
+              const shown = activeTools(ownTools, base);
               return (
                 <>
                   <div style={dim("defaultTools")}>
@@ -1245,14 +1248,21 @@ export default function PiSettingsPage() {
                   </div>
                   {customized && (
                     <ChipMultiSelect
-                      options={BUILTIN_TOOL_OPTIONS}
+                      options={Array.from(new Set([...BUILTIN_TOOL_OPTIONS, ...shown]))}
                       value={shown}
-                      onChange={(next) => s.setKey(scope, "defaultTools", next)}
+                      onChange={(next) => s.setKey(scope, "defaultTools", editTools(ownTools, shown, next))}
                     />
                   )}
                 </>
               );
             })()}
+            <TextRow label={t("settings.toolNames")} value={JSON.stringify(own.defaultTools)}
+              placeholder={'["+codemode"]'} onCommit={(v) => commitJson("defaultTools", v)} />
+            <GroupRow title={t("settings.codeMode")} trailing={<Segmented options={["on", "only"] as const}
+              value={effective.codemode?.mode ?? "on"} labelOf={(v) => t(v === "on" ? "settings.codeOn" : "settings.codeOnly")}
+              onChange={(v) => s.setPath(scope, "codemode.mode", v)} />} />
+            <NumberRow label={t("settings.codeBudget")} value={num("codemode.inlineBudget")} min={0} placeholder="0"
+              onCommit={(v) => s.setPath(scope, "codemode.inlineBudget", v)} />
           </InsetGroup>}
 
           {category === "runtime" && <InsetGroup
@@ -1348,6 +1358,11 @@ export default function PiSettingsPage() {
               dimmed={inherited("sessionDir")}
               onCommit={(v) => s.setKey(scope, "sessionDir", v)}
             />
+            <GroupRow title={t("settings.shareTarget")} trailing={<Segmented options={["auto", "gist", "radius"] as const}
+              value={effective.sessionShareDestination ?? "auto"} onChange={(v) => s.setKey(scope, "sessionShareDestination", v)} />} />
+            {scope === "global" && <TextRow label={t("settings.commandArray")} detail={t("settings.updateWarn")}
+              value={JSON.stringify(own.selfUpdateCommand)} placeholder={'["mise","use","-g","npm:{installSpec}"]'}
+              onCommit={(v) => commitJson("selfUpdateCommand", v)} />}
           </InsetGroup>}
 
           {/* privacy & updates */}
@@ -1365,19 +1380,8 @@ export default function PiSettingsPage() {
               onClick={() => router.push("/update/")}
             />
             {!remoteMode && <>
-            <div style={dim("enableInstallTelemetry")}>
-              <GroupRow
-                icon={<Radio size={15} />}
-                title={t("settings.installTelemetry")}
-                detail={t("settings.installTelemetryDetail")}
-                trailing={
-                  <IOSSwitch
-                    checked={effective.enableInstallTelemetry !== false}
-                    onChange={(v) => s.setKey(scope, "enableInstallTelemetry", v)}
-                  />
-                }
-              />
-            </div>
+            {scope === "global" && <GroupRow icon={<Radio size={15} />} title={t("settings.analytics")}
+              trailing={<IOSSwitch checked={own.enableAnalytics === true} onChange={(v) => s.setKey(scope, "enableAnalytics", v)} />} />}
             <div style={dim("collapseChangelog")}>
               <GroupRow
                 icon={<FileText size={15} />}

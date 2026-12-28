@@ -75,6 +75,27 @@ class FakePiProcess implements PiProcessPort {
   }
 }
 
+test("/compact forwards optional instructions to Pi without changing their contents", async () => {
+  const { runBuiltinCommand } = await import("../../src/lib/pi/commands");
+  const process = new FakePiProcess();
+  const client = configurePiClientForTests(process);
+  try {
+    await client.start();
+    for (const input of ["/compact", "/compact  保留 API  约定\n和文件路径  "]) {
+      assert.equal(runBuiltinCommand(input), true);
+      const command = process.sent.at(-1) as PiCommand & { id: string };
+      const { id, ...request } = command;
+      assert.deepEqual(request, input === "/compact" ? { type: "compact" } : {
+        type: "compact", customInstructions: "保留 API  约定\n和文件路径",
+      });
+      process.emitLine({ type: "response", command: "compact", id, success: true });
+    }
+    assert.equal(process.sent.length, 2);
+  } finally {
+    resetPiClientForTests();
+  }
+});
+
 test("PiClient uses the injected process port and preserves caller ids", async () => {
   const process = new FakePiProcess();
   const client = new PiClient("test-task", process);

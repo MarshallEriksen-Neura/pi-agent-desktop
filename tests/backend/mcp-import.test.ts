@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseMcpImportSource } from "../../src/lib/pi/mcp";
 import type { McpDiscoverySourceDto } from "../../src/lib/backend/ports/pi-configuration";
-import { mcpAuthCompleteExample, mcpAuthUrl, toolTitle } from "../../src/lib/pi/tool-label";
+import { toolTitle } from "../../src/lib/pi/tool-label";
 import { configurePiClientForTests, resetPiClientForTests } from "../../src/lib/pi/client";
 import { useChat } from "../../src/lib/pi/chat";
+import { getPiStore } from "../../src/lib/pi/store";
 import type { PiProcessPort } from "../../src/lib/backend/ports/pi-process";
 import type { PiCommand } from "../../src/lib/pi/protocol";
 
@@ -33,7 +34,8 @@ class FakePiProcess implements PiProcessPort {
     this.sent.push(command);
     const requestId = (command as PiCommand & { id?: string }).id;
     if (requestId) {
-      queueMicrotask(() => this.emit({ type: "response", command: command.type, success: true, id: requestId }));
+      queueMicrotask(() => this.emit({ type: "response", command: command.type, success: true, id: requestId,
+        data: command.type === "clear_queue" ? { steering: [], followUp: ["pending"] } : { disposition: "handled" } }));
     }
   }
   async stop(): Promise<void> {}
@@ -68,7 +70,7 @@ test("normalizes OpenCode local and remote MCP entries", () => {
   assert.deepEqual(preview.servers.local.args, ["-y", "local-mcp"]);
   assert.deepEqual(preview.servers.local.env, { TOKEN: "${TOKEN}" });
   assert.equal(preview.servers.remote.url, "https://example.test/mcp");
-  assert.equal(preview.servers.remote.disabled, true);
+  assert.equal(preview.servers.remote.enabled, false);
 });
 
 test("imports Codex MCP TOML without exposing unrelated settings", () => {
@@ -87,7 +89,7 @@ test("imports Codex MCP TOML without exposing unrelated settings", () => {
   assert.equal(preview.error, null);
   assert.equal(preview.servers.docs.command, "npx");
   assert.deepEqual(preview.servers.docs.args, ["-y", "docs"]);
-  assert.equal(preview.servers.docs.disabled, true);
+  assert.equal(preview.servers.docs.enabled, false);
   assert.deepEqual(preview.servers.docs.env, { TOKEN: "${TOKEN}" });
   assert.equal(preview.servers.remote.url, "https://example.test/mcp");
 });
@@ -97,41 +99,40 @@ test("rejects malformed server maps", () => {
   assert.match(preview.error ?? "", /command array|empty command/);
 });
 
-test("labels MCP activity and surfaces OAuth authorization URLs", () => {
+test("labels native MCP activity", () => {
   assert.equal(toolTitle("mcp__github__search", {}), "MCP · github/search");
-  assert.equal(
-    mcpAuthUrl("mcp", {
-      content: [{ type: "text", text: "MCP OAuth required for \\\"github\\\"." }],
-      details: { mode: "auth-start", server: "github", authorizationUrl: "https://auth.example.test/authorize?state=abc" },
-    }, { action: "auth-start", server: "github" }),
-    "https://auth.example.test/authorize?state=abc"
-  );
-  assert.equal(
-    mcpAuthCompleteExample("mcp", { action: "auth-start", server: "github" }),
-    'mcp({ action: "auth-complete", server: "github", args: { code: "PASTE_CODE_HERE" } })'
-  );
-  assert.equal(mcpAuthUrl("mcp", { details: { mode: "auth-complete", authorizationUrl: "https://should-not-show.test" } }, { action: "auth-complete", server: "github" }), undefined);
-  assert.equal(mcpAuthUrl("read", "https://auth.example.test/authorize"), undefined);
 });
 
-test("propagates MCP auth-start results into the chat activity model", () => {
+test("propagates codemode media into chat activity", () => {
   const process = new FakePiProcess();
   configurePiClientForTests(process);
   useChat.setState({ messages: [], initialized: false, streaming: false, queue: [], activeRetries: new Map() });
   useChat.getState().init();
-  process.emit({ type: "tool_execution_start", toolCallId: "mcp-auth-1", toolName: "mcp", args: { action: "auth-start", server: "github" } });
-  process.emit({
-    type: "tool_execution_end",
-    toolCallId: "mcp-auth-1",
-    toolName: "mcp",
-    result: {
-      content: [{ type: "text", text: "MCP OAuth required for \\\"github\\\"." }],
-      details: { mode: "auth-start", server: "github", authorizationUrl: "https://auth.example.test/authorize?state=abc" },
-    },
-    isError: false,
-  });
-  const tool = useChat.getState().messages.at(-1)?.tools[0];
-  assert.equal(tool?.status, "done");
-  assert.equal(tool?.authUrl, "https://auth.example.test/authorize?state=abc");
+  process.emit({ type: "tool_execution_start", toolCallId: "media", toolName: "codemode" });
+  process.emit({ type: "tool_execution_end", toolCallId: "media", durationMs: 42, result: { content: [
+    { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+  ] } });
+  const media = useChat.getState().messages.at(-1)?.tools.at(-1);
+  assert.equal(media?.durationMs, 42);
+  assert.equal(media?.images?.length, 1);
   resetPiClientForTests();
+});
+
+test("handled RPC leaves no spinner and stop returns pending text before abort", async () => {
+  const proc = new FakePiProcess();
+  configurePiClientForTests(proc);
+  try {
+    const { createChatStore } = await import("../../src/lib/pi/chat");
+    const chat = createChatStore("default");
+    getPiStore("default").setState({ status: "ready" });
+    chat.getState().init();
+    await chat.getState().send("/test-command");
+    assert.equal(chat.getState().streaming, false);
+    await chat.getState().followUp("handled");
+    assert.equal(chat.getState().queue.length, 0);
+    await chat.getState().abort();
+    assert.deepEqual(proc.sent.map((c) => c.type), ["prompt", "follow_up", "clear_queue", "abort"]);
+    assert.equal(chat.getState().withdrawn, "pending");
+    chat.getState().dispose();
+  } finally { resetPiClientForTests(); }
 });

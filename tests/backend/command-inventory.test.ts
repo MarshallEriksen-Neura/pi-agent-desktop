@@ -70,7 +70,9 @@ test("locks the strict desktop adapter boundary and command inventory", () => {
   // list / purge / restore, bringing the combined inventory to 97. The automatic
   // provider sync command and target-aware Pi CLI apply command bring it to 99.
   // The TypeSafe evaluation bridge and 14 WeChat commands bring it to 114.
-  assert.equal(result.inventory.commandUniqueCount, 114);
+  // Two remote operations and two image commands, minus the removed MCP package probe.
+  // The offline Pi thinking catalog adds one read command.
+  assert.equal(result.inventory.commandUniqueCount, 118);
 });
 
 test("locks the desktop command names and Pi process event names", () => {
@@ -98,7 +100,6 @@ test("locks the desktop command names and Pi process event names", () => {
     "fs_rename",
     "fs_write_file",
     "list_custom_pets",
-    "mcp_adapter_check",
     "mcp_config_discover",
     "mcp_config_open_dir",
     "mcp_config_read",
@@ -119,12 +120,14 @@ test("locks the desktop command names and Pi process event names", () => {
     "pi_fetch_models",
     "pi_generate_commit_message",
     "pi_generate_title",
+    "pi_image_models",
     "pi_send",
     "pi_session_read",
     "pi_settings_read",
     "pi_settings_write",
     "pi_start",
     "pi_stop",
+    "pi_thinking_models",
     "project_open",
     // a project opened on an SSH host: recorded in recents, but nothing local moves
     "project_open_remote",
@@ -170,6 +173,8 @@ test("locks the desktop command names and Pi process event names", () => {
     "remote_provider_sync_prepare",
     // capability-gated, bounded read-only Git status and diff over SSH
     "remote_repository_request",
+    "remote_sessions",
+    "remote_task_control",
     // idempotently starts or reattaches a caller-persisted detached task id; two
     // SSH round trips, so it is deliberately not part of synchronous pi_start
     "remote_task_ensure",
@@ -194,6 +199,7 @@ test("locks the desktop command names and Pi process event names", () => {
     "repository_phase4",
     "repository_phase4b",
     "repository_status",
+    "save_tool_image",
     // `npx skills …` — skill install/remove/update, allowlisted subcommands only
     "skills_cli",
     // native catalogue search: skills.sh sends no CORS headers, so the webview

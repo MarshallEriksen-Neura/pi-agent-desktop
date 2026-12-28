@@ -7,6 +7,7 @@ import type {
 import { DEFAULT_TASK_ID } from "../ports/pi-process";
 import type { ExecutionBinding } from "../ports/execution-target";
 import { desktopInvoke } from "./invoke";
+import { ensureThinkingDefaults } from "../../pi/auto-thinking";
 import type { PiCommand } from "../../pi/protocol";
 import { createAttachCursor, parseAttachFrame } from "../../pi/remote-attach";
 import { controllerForCommand, watchRemoteTaskControl, type TaskControl } from "../../pi/remote-task-control";
@@ -18,9 +19,11 @@ export interface DesktopPiProcessDependencies {
   listen(event: string, handler: EventHandler): Promise<Unlisten>;
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   requestControl?: Parameters<typeof watchRemoteTaskControl>[2];
+  prepareThinking?: (binding: ExecutionBinding) => Promise<boolean>;
 }
 
 const DEFAULT_DEPENDENCIES: DesktopPiProcessDependencies = {
+  prepareThinking: ensureThinkingDefaults,
   listen: (event, handler) => listen<unknown>(event, handler),
   invoke: (command, args) => desktopInvoke(command, args),
 };
@@ -164,6 +167,10 @@ export class DesktopPiProcessPort implements PiProcessPort {
     let startedGeneration: number | undefined;
     try {
       await this.ensureListeners();
+      // Detached tasks are prepared before ensureTask. Reattaching never mutates settings.
+      if (!detached && startStopEpoch === this.stopEpoch && this.dependencies.prepareThinking) {
+        await this.dependencies.prepareThinking(binding);
+      }
       if (startStopEpoch !== this.stopEpoch) {
         throw new Error("Pi start was cancelled");
       }

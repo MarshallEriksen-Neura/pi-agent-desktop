@@ -423,6 +423,7 @@ export function NumberRow({
   placeholder,
   min,
   max,
+  integer = false,
   onCommit,
   first = false,
   dimmed = false,
@@ -434,6 +435,7 @@ export function NumberRow({
   placeholder?: string;
   min?: number;
   max?: number;
+  integer?: boolean;
   onCommit: (v: number | undefined) => void;
   first?: boolean;
   dimmed?: boolean;
@@ -449,6 +451,7 @@ export function NumberRow({
     const n = Number(v);
     const bad =
       !Number.isFinite(n) ||
+      (integer && !Number.isSafeInteger(n)) ||
       (min !== undefined && n < min) ||
       (max !== undefined && n > max);
     if (bad) return setDraft(asText); // revert, never write invalid input

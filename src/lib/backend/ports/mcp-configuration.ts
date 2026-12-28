@@ -4,11 +4,11 @@ import type { SettingsScope } from "../../pi/settings";
 
 /** Bound to one host/project; an SSH port never calls local configuration APIs. */
 export type McpConfigurationPort = Pick<PiConfigurationPort,
-  "checkMcpAdapter" | "discoverMcpSources" | "openMcpConfigDirectory"
+  "discoverMcpSources" | "openMcpConfigDirectory"
  > & {
   readMcpConfig(scope: SettingsScope): Promise<McpConfigScopeDto>;
   writeMcpConfig(scope: SettingsScope, content: string, expectedState?: string): Promise<McpConfigScopeDto | void>;
-  installAdapter(): Promise<void>;
+  readNativeEnabled?(): Promise<boolean | null>;
   inspectStatus?(): Promise<McpInspectionDto>;
 };
 
@@ -18,8 +18,7 @@ export type McpConfigurationPortFactory = (binding: ExecutionBinding, projectRoo
 
 export interface McpInspectionDto {
   agentDirectory: string;
-  adapterRegistered: boolean | null;
-  adapterPackagePresent: boolean | null;
+  nativeEnabled?: boolean | null;
   sources: Array<{
     path: string;
     exists: boolean;
@@ -33,12 +32,21 @@ export function localMcpConfiguration(port: PiConfigurationPort, root?: string |
   return {
     readMcpConfig: (scope) => port.readMcpConfig(scope, root),
     writeMcpConfig: (scope, content) => port.writeMcpConfig(scope, content, root),
-    checkMcpAdapter: () => port.checkMcpAdapter(root),
+    readNativeEnabled: async () => {
+      let enabled = true;
+      for (const scope of ["global", "project"] as const) {
+        const file = await port.readSettings(scope, root);
+        if (!file.exists) continue;
+        const { extensions = [] } = JSON.parse(file.content);
+        if (!Array.isArray(extensions)) return null;
+        for (const entry of extensions) {
+          if (entry === "-builtin:mcp") enabled = false;
+          if (entry === "+builtin:mcp" || entry === "builtin:mcp") enabled = true;
+        }
+      }
+      return enabled;
+    },
     discoverMcpSources: () => port.discoverMcpSources(root),
     openMcpConfigDirectory: (scope) => port.openMcpConfigDirectory(scope, root),
-    installAdapter: async () => {
-      const result = await port.runPiCli(["install", "npm:pi-mcp-adapter"], root);
-      if (result.code !== 0) throw new Error(result.stderr || result.stdout || "pi-mcp-adapter installation failed");
-    },
   };
 }

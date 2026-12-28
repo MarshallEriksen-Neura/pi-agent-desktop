@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ChevronDown, ChevronUp, Info } from "lucide-react";
-import { useT } from "@/lib/i18n";
+import { useT, t } from "@/lib/i18n";
 import type { McpServerConfig } from "@/lib/pi/mcp";
 import { BACKDROP, HAIRLINE, INK, PAPER, SEAL, SANS, SERIF } from "./mcp-tokens";
 import { InkSwitch, PillSegmented } from "./mcp-ui";
@@ -17,13 +17,10 @@ export interface ServerForm {
   url: string;
   env: string;
   headers: string;
-  lifecycle: "lazy" | "eager" | "keep-alive" | "lazy-keep-alive";
-  directTools: boolean;
-  directToolsList: string;
-  includeTools: string;
-  excludeTools: string;
-  toolPrefix: "server" | "short" | "none" | "mcp";
   disabled: boolean;
+  override?: boolean;
+  exposure?: string;
+  toolExposure?: string;
   preserved?: McpServerConfig;
 }
 
@@ -36,12 +33,6 @@ export const EMPTY_FORM: ServerForm = {
   url: "",
   env: "",
   headers: "",
-  lifecycle: "lazy",
-  directTools: false,
-  directToolsList: "",
-  includeTools: "",
-  excludeTools: "",
-  toolPrefix: "server",
   disabled: false,
 };
 
@@ -65,13 +56,9 @@ export function toForm(name: string, server: McpServerConfig): ServerForm {
     url: server.url ?? "",
     env: asObjectText(server.env),
     headers: asObjectText(server.headers),
-    lifecycle: server.lifecycle ?? "lazy",
-    directTools: server.directTools === true || Array.isArray(server.directTools),
-    directToolsList: asLines(server.directTools),
-    includeTools: asLines(server.includeTools),
-    excludeTools: asLines(server.excludeTools),
-    toolPrefix: server.toolPrefix ?? "server",
-    disabled: server.disabled === true,
+    disabled: server.enabled === false,
+    exposure: server.exposure,
+    toolExposure: asObjectText(server.toolExposure),
     preserved: { ...server },
   };
 }
@@ -91,19 +78,24 @@ function parseObject(text: string, label: string): Record<string, string> | unde
 export function toConfig(form: ServerForm): McpServerConfig {
   const config: McpServerConfig = {
     ...(form.preserved ?? {}),
-    lifecycle: form.lifecycle,
-    toolPrefix: form.toolPrefix,
-    disabled: form.disabled,
+    enabled: !form.disabled,
   };
+  if (form.exposure) config.exposure = form.exposure;
+  else delete config.exposure;
+  const rules = parseObject(form.toolExposure || "", t("mcp.toolExposure"));
+  if (rules && Object.values(rules).some((v) => !["hidden", "direct", "deferred", "codemode", "codemode-deferred"].includes(v))) {
+    throw new Error(t("mcp.invalidExposure"));
+  }
+  if (rules) config.toolExposure = rules;
+  else delete config.toolExposure;
+  if (form.override) return config;
+  if (config.type) config.type = form.transport;
   delete config.command;
   delete config.args;
   delete config.cwd;
   delete config.url;
-  delete config.directTools;
   delete config.env;
   delete config.headers;
-  delete config.includeTools;
-  delete config.excludeTools;
   if (form.transport === "stdio") {
     if (!form.command.trim()) throw new Error("A command is required for stdio servers");
     config.command = form.command.trim();
@@ -118,12 +110,6 @@ export function toConfig(form: ServerForm): McpServerConfig {
   const headers = parseObject(form.headers, "Headers");
   if (env) config.env = env;
   if (headers) config.headers = headers;
-  const directTools = form.directToolsList.split("\n").map((value) => value.trim()).filter(Boolean);
-  config.directTools = directTools.length ? directTools : form.directTools;
-  const include = form.includeTools.split("\n").map((value) => value.trim()).filter(Boolean);
-  const exclude = form.excludeTools.split("\n").map((value) => value.trim()).filter(Boolean);
-  if (include.length) config.includeTools = include;
-  if (exclude.length) config.excludeTools = exclude;
   return config;
 }
 
@@ -292,6 +278,7 @@ export function ServerEditorModal({
               onChange={(value) => set("name", value)}
               placeholder="chrome-devtools"
             />
+            {!form.override && <>
             <div style={{ display: "grid", gap: 6 }}>
               <span style={{ fontSize: 12, fontWeight: 600, color: INK.ink700 }}>{t("mcp.transport")}</span>
               <PillSegmented
@@ -310,9 +297,13 @@ export function ServerEditorModal({
             ) : (
               <Field label={t("mcp.url")} value={form.url} onChange={(value) => set("url", value)} placeholder="https://mcp.example.com/mcp" />
             )}
-
-            {/* advanced */}
-            <div>
+            </>}
+              <label>{t("mcp.exposure")} <select style={inputStyle} value={form.exposure ?? ""} onChange={(e) => set("exposure", e.target.value)}>
+                <option value="">{t("models.reasoningInherit")}</option>
+                {["codemode", "deferred", "direct", "hidden", "codemode-deferred"].map((v) => <option key={v}>{v}</option>)}
+              </select></label>
+              <Field label={t("mcp.toolExposure")} value={form.toolExposure ?? ""} onChange={(v) => set("toolExposure", v)} placeholder={'{"search_*":"direct"}'} multiline />
+            {!form.override && <div>
               <button
                 type="button"
                 onClick={() => setAdvanced((value) => !value)}
@@ -339,50 +330,9 @@ export function ServerEditorModal({
                 <div style={{ display: "grid", gap: 13, paddingTop: 10 }}>
                   <Field label={t("mcp.envJson")} value={form.env} onChange={(value) => set("env", value)} placeholder={'{"TOKEN":"${TOKEN}"}'} multiline />
                   <Field label={t("mcp.headersJson")} value={form.headers} onChange={(value) => set("headers", value)} placeholder={'{"Authorization":"Bearer ${TOKEN}"}'} multiline />
-                  <div style={{ display: "grid", gap: 6 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: INK.ink700 }}>{t("mcp.lifecycle")}</span>
-                    <select
-                      value={form.lifecycle}
-                      onChange={(event) => set("lifecycle", event.target.value as ServerForm["lifecycle"])}
-                      style={{ ...inputStyle, width: "fit-content", minWidth: 180, cursor: "pointer" }}
-                    >
-                      <option value="lazy">lazy</option>
-                      <option value="eager">eager</option>
-                      <option value="keep-alive">keep-alive</option>
-                      <option value="lazy-keep-alive">lazy-keep-alive</option>
-                    </select>
-                  </div>
-                  <Field label={t("mcp.includeTools")} value={form.includeTools} onChange={(value) => set("includeTools", value)} placeholder="search\nfetch" multiline />
-                  <Field label={t("mcp.excludeTools")} value={form.excludeTools} onChange={(value) => set("excludeTools", value)} placeholder="delete_*" multiline />
-                  <div style={{ display: "grid", gap: 6 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: INK.ink700 }}>{t("mcp.toolPrefix")}</span>
-                    <PillSegmented
-                      options={["server", "short", "none", "mcp"] as const}
-                      value={form.toolPrefix}
-                      onChange={(value) => set("toolPrefix", value)}
-                    />
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "10px 0 2px",
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontSize: 13.5, color: INK.ink900 }}>{t("mcp.directTools")}</div>
-                      <div style={{ fontSize: 11.5, color: INK.ink500, marginTop: 2 }}>{t("mcp.directToolsDetail")}</div>
-                    </div>
-                    <InkSwitch checked={form.directTools} onChange={(value) => set("directTools", value)} />
-                  </div>
-                  {form.directTools && (
-                    <Field label={t("mcp.directToolsList")} value={form.directToolsList} onChange={(value) => set("directToolsList", value)} placeholder="search\nfetch" multiline />
-                  )}
                 </div>
               )}
-            </div>
+            </div>}
 
             {/* enabled toggle */}
             <div

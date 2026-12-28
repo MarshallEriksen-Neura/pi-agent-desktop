@@ -25,6 +25,14 @@ import {
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ProviderMeta, PROVIDER_META } from "@/components/provider-meta";
 import { ModelIcon } from "@/components/icons";
+import { modelKey, type ChatCapabilities } from "@/lib/backend/ports/model-configuration";
+import { getPort } from "@/lib/backend/composition/container";
+import {
+  completeProviderThinking, fillThinking, indexThinkingModels, invalidateThinkingCatalog, loadThinkingCatalog,
+  onThinkingCatalogChange, THINKING_FLAGS,
+  type ThinkingCatalog, type ThinkingModel,
+} from "@/lib/pi/thinking-catalog";
+import { rememberThinkingImport } from "@/lib/pi/auto-thinking";
 import { resolveModelMetaOrFallback } from "@/lib/model-icon";
 import { useT } from "@/lib/i18n";
 import { THINKING_LEVELS, usePi } from "@/lib/pi/store";
@@ -34,7 +42,6 @@ import {
   API_TYPES,
   type CustomModelDef,
   type ThinkingLevelMap,
-  type ModelCapabilityOverride,
   type CustomProvider,
   providerModels,
   usePiModels,
@@ -58,6 +65,7 @@ import { piManagementTargetKey } from "@/lib/backend/ports/pi-management";
 import type { ExecutionBinding } from "@/lib/backend/ports/execution-target";
 const EMPTY_PROVIDERS: Record<string, CustomProvider> = {};
 const NO_MODELS: PiModel[] = [];
+const emptyCatalog = indexThinkingModels([]);
 const spring = { type: "spring" as const, stiffness: 320, damping: 28 };
 
 /** First grouping letter of a model id — A–Z, everything else folds into "#". */
@@ -86,7 +94,7 @@ function providerLetterIndex(models: CustomModelDef[]): string[] {
  */
 type PendingRemoval =
   | { kind: "provider"; providerId: string }
-  | { kind: "model"; providerId: string; modelId: string };
+  | { kind: "model"; providerId: string; modelId: string; modelType: NonNullable<CustomModelDef["type"]> };
 
 /**
  * A fetched list diffed against what models.json already holds for the
@@ -157,11 +165,28 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
   const [editingCapabilities, setEditingCapabilities] = useState<{
     providerId: string;
     model: CustomModelDef;
-    local: boolean;
   } | null>(null);
   const [fetchingProviderId, setFetchingProviderId] = useState<string | null>(null);
   const [fetchResult, setFetchResult] = useState<FetchDiff | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<ThinkingCatalog | null>();
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setCatalog(undefined);
+    const unsubscribe = onThinkingCatalogChange((result) => {
+      active = false;
+      setCatalog(() => result);
+    });
+    void loadThinkingCatalog(getPort("piConfiguration")).then((result) => {
+      if (active) setCatalog(() => result);
+    });
+    return () => { active = false; unsubscribe(); };
+  }, [catalogRevision]);
+  const lookup = catalog ?? emptyCatalog;
+  const missingThinking = useMemo(() => new Map(Object.entries(customProviders).map(([id, provider]) =>
+    [id, catalog ? completeProviderThinking(id, provider, catalog).count : 0]
+  )), [catalog, customProviders]);
 
   // Per-provider inline model filter (handles the single-provider-with-hundreds
   // case: filter without losing your place in the page).
@@ -252,6 +277,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     const seen = new Set(list.map((m) => modelRef(m.provider, m.id)));
     for (const [providerId, provider] of Object.entries(customProviders)) {
       for (const m of providerModels(provider)) {
+        if (m.type && m.type !== "chat") continue;
         const ref = modelRef(providerId, m.id);
         if (seen.has(ref)) continue;
         seen.add(ref);
@@ -322,6 +348,8 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
       baseUrl: provider.baseUrl ?? "",
       api: provider.api ?? "",
       apiKey: provider.apiKey,
+      imageModelOverrides: provider.imageModelOverrides,
+      classifierModelOverrides: provider.classifierModelOverrides,
     });
     if (usePiModels.getState().targetKey !== targetKey || usePiModels.getState().lastError) return false;
     setAddingProvider(false);
@@ -333,15 +361,15 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     const target = pendingRemoval;
     if (!target) return;
     if (target.kind === "provider") {
-      const gone = providerModels(customProviders[target.providerId]).map((m) => ({
+      const gone = providerModels(customProviders[target.providerId]).filter((m) => !m.type || m.type === "chat").map((m) => ({
         provider: target.providerId,
         id: m.id,
       }));
       await piModelsStore.removeProvider(target.providerId);
       await pruneEnabled(gone);
     } else {
-      await piModelsStore.removeModel(target.providerId, target.modelId);
-      await pruneEnabled([{ provider: target.providerId, id: target.modelId }]);
+      await piModelsStore.removeModel(target.providerId, target.modelId, target.modelType);
+      if (target.modelType === "chat") await pruneEnabled([{ provider: target.providerId, id: target.modelId }]);
     }
     if (usePiModels.getState().targetKey !== targetKey || usePiModels.getState().lastError) return;
     setPendingRemoval(null);
@@ -352,26 +380,27 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     model: CustomModelDef,
     original?: { providerId: string; modelId: string }
   ) => {
+    if (!original && providerModels(customProviders[providerId]).some((m) => modelKey(m) === modelKey(model))) {
+      setFetchError(t("models.existingId"));
+      return;
+    }
+    const provider = customProviders[providerId];
+    // Do not replace an inherited native protocol with a provider-wide OpenAI default.
+    const cfg = {
+      baseUrl: provider?.baseUrl ?? "",
+      api: provider?.api ?? (model.api || lookup(providerId, undefined, model.id) ? "" : API_TYPES[0]),
+      apiKey: provider?.apiKey,
+    };
     if (original) {
-      await piModelsStore.updateModel(
-        original.providerId,
-        original.modelId,
-        providerId,
-        {
-          baseUrl: customProviders[providerId]?.baseUrl ?? "",
-          api: customProviders[providerId]?.api ?? API_TYPES[0],
-          apiKey: customProviders[providerId]?.apiKey,
-        },
-        model
-      );
+      await piModelsStore.updateModel(original.providerId, original.modelId, providerId, cfg, model);
     } else {
-      await piModelsStore.addModel(providerId, {
-        baseUrl: customProviders[providerId]?.baseUrl ?? "",
-        api: customProviders[providerId]?.api ?? API_TYPES[0],
-        apiKey: customProviders[providerId]?.apiKey,
-      }, model);
+      await piModelsStore.addModel(providerId, cfg, model);
     }
     if (usePiModels.getState().targetKey !== targetKey || usePiModels.getState().lastError) return;
+    const saved = usePiModels.getState();
+    if (!original && saved.scope === scope && saved.data.providers[providerId]) {
+      rememberThinkingImport(binding, scope, saved.path, providerId, saved.data.providers[providerId], [model.id], lookup);
+    }
     setAddingModelProviderId(null);
     setEditingModel(null);
   };
@@ -397,13 +426,13 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
         providerId
       );
       const upstream = new Set(list);
-      const existing = new Set(own.map((m) => m.id));
+      const existing = new Set(own.filter((m) => (m.type ?? "chat") === "chat").map((m) => m.id));
       const fresh = list.filter((id) => !existing.has(id));
       // An empty upstream list is far more often a bad key or a proxy that
       // doesn't implement /models than a provider that really dropped
       // everything — diffing against it would offer to delete the lot.
       const stale =
-        list.length > 0 ? own.map((m) => m.id).filter((id) => !upstream.has(id)) : [];
+        list.length > 0 ? own.filter((m) => !m.type || m.type === "chat").map((m) => m.id).filter((id) => !upstream.has(id)) : [];
       setFetchResult({
         providerId,
         upstreamCount: list.length,
@@ -422,7 +451,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     }
   };
 
-  const handleApplyFetch = async () => {
+  const handleApplyFetch = async (useCatalog: boolean) => {
     if (!fetchResult) return;
     const { providerId, selectedAdd, selectedRemove } = fetchResult;
     const provider = customProviders[providerId];
@@ -434,9 +463,15 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
         api: provider.api ?? "",
         apiKey: provider.apiKey,
       },
-      selectedAdd.map((id) => ({ id, name: id })),
+      selectedAdd.map((id) => fillThinking({ id, name: id }, provider,
+        useCatalog ? lookup(providerId, provider.api, id) : undefined)),
       selectedRemove
     );
+    const saved = usePiModels.getState();
+    if (saved.targetKey !== targetKey || saved.scope !== scope || saved.lastError) return;
+    if (saved.data.providers[providerId]) {
+      rememberThinkingImport(binding, scope, saved.path, providerId, saved.data.providers[providerId], selectedAdd, useCatalog ? lookup : null);
+    }
     await pruneEnabled(selectedRemove.map((id) => ({ provider: providerId, id })));
     if (usePiModels.getState().targetKey !== targetKey || usePiModels.getState().lastError) return;
     setFetchResult(null);
@@ -491,9 +526,14 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
             <option value="project">{t("settings.remoteAgent.providerSync.scopeProject")}</option>
           </select>
         </label>}
-        <button type="button" onClick={() => void piModelsStore.load(binding, scope)}
+        <button type="button" onClick={() => {
+          invalidateThinkingCatalog(getPort("piConfiguration"));
+          setCatalogRevision((n) => n + 1);
+          void piModelsStore.load(binding, scope);
+        }}
           disabled={piModelsStore.busy || piModelsStore.loading || Boolean(pendingEnabled)}
           className="rounded-lg border px-3 py-2 text-sm">{t("models.reload")}</button>
+        {catalog === null && <span role="status" className="text-xs">{t("models.catalogUnavailable")}</span>}
         {currentTarget && pendingEnabled && <span role="status" className="text-xs" style={{ color: "var(--text-secondary)" }}>
           {t("models.savingSelection")}
         </span>}
@@ -590,14 +630,14 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
               ({ providerId, provider, allModels, localIds, matchedModels, builtin }) => {
               const isOpen = !!expanded[providerId];
               const enabledCount = allModels.filter((m) =>
-                isModelEnabled(enabledModels, providerId, m.id)
+                (!m.type || m.type === "chat") && isModelEnabled(enabledModels, providerId, m.id)
               ).length;
               const cardQuery = (cardFilter[providerId] ?? "").trim().toLowerCase();
               const visibleModels = cardQuery
                 ? matchedModels.filter(
                     (m) =>
                       (m.name || m.id).toLowerCase().includes(cardQuery) ||
-                      m.id.toLowerCase().includes(cardQuery)
+                      m.id.toLowerCase().includes(cardQuery) || m.label?.toLowerCase().includes(cardQuery) || m.type?.includes(cardQuery)
                   )
                 : matchedModels;
               const cardLetters = providerLetterIndex(allModels);
@@ -755,6 +795,13 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                               <Plus size={13} />
                               {t("models.addModel")}
                             </button>
+                            {!!missingThinking.get(providerId) && <button
+                              type="button" disabled={piModelsStore.busy || piModelsStore.loading}
+                              title={t("models.catalogHint")}
+                              onClick={() => void piModelsStore.fillProviderThinking(providerId, lookup)}
+                              className="rounded-xl border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+                              style={{ borderColor: "var(--ink-border)", color: "var(--ink-accent)" }}
+                            >{t("models.fillThinking", { count: missingThinking.get(providerId)! })}</button>}
                             <button
                               onClick={() =>
                                 setPendingRemoval({ kind: "provider", providerId })
@@ -797,7 +844,8 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                           ) : (
                             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 xl:grid-cols-3">
                               {visibleModels.map((model, rowIndex) => {
-                                const enabled = isModelEnabled(
+                                const chat = !model.type || model.type === "chat";
+                                const enabled = chat && isModelEnabled(
                                   enabledModels,
                                   providerId,
                                   model.id
@@ -805,11 +853,11 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                 // Only a models.json definition can be edited or
                                 // deleted — a built-in row has nothing local
                                 // behind it, even on an editable provider card.
-                                const editable = localIds.has(model.id);
+                                const editable = localIds.has(modelKey(model));
                                 const meta = resolveModelMetaOrFallback(model.id, providerId);
                                 return (
                                   <div
-                                    key={model.id}
+                                    key={modelKey(model)}
                                     ref={(el) => {
                                       (modelRowEls.current[providerId] ??= [])[rowIndex] = el;
                                     }}
@@ -825,7 +873,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                       scrollMarginTop: 8,
                                     }}
                                   >
-                                    <button
+                                    {chat ? <button
                                       type="button"
                                       disabled={Boolean(pendingEnabled && pendingEnabled.scope !== scope)}
                                       aria-pressed={enabled}
@@ -846,7 +894,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                       }}
                                     >
                                       <Check size={11} strokeWidth={3} />
-                                    </button>
+                                    </button> : <span className="text-xs">{t(model.type === "image" ? "models.image" : "models.classifier")}</span>}
                                     <span style={{ flexShrink: 0, display: "inline-flex" }}>
                                       <ModelIcon iconKey={meta.iconKey} size={13} color={meta.color} />
                                     </span>
@@ -859,7 +907,11 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                       title={model.id}
                                       onClick={
                                         editable
-                                          ? () => setEditingModel({ providerId, model })
+                                          ? () => {
+                                              // The catalog includes Pi's resolved defaults. Only edit the source definition.
+                                              const definition = providerModels(provider).find((m) => modelKey(m) === modelKey(model));
+                                              if (definition) setEditingModel({ providerId, model: definition });
+                                            }
                                           : undefined
                                       }
                                     >
@@ -867,7 +919,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                         className="truncate text-[13px] font-medium leading-tight"
                                         style={{ color: "var(--ink-title)" }}
                                       >
-                                        {model.name || model.id}
+                                        {model.name || model.id}{model.label ? " · " + model.label : ""}
                                       </p>
                                       <p
                                         className="truncate text-[10.5px] leading-tight"
@@ -876,12 +928,11 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                         {model.id}
                                       </p>
                                     </div>
-                                    <button
+                                    {chat && <button
                                       onClick={() =>
                                         setEditingCapabilities({
                                           providerId,
                                           model,
-                                          local: editable,
                                         })
                                       }
                                       aria-label={t("models.editCapabilitiesFor", {
@@ -892,7 +943,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                       style={{ color: "var(--muted-foreground)" }}
                                     >
                                       <Settings2 size={13} />
-                                    </button>
+                                    </button>}
                                     {editable && (
                                       <button
                                         onClick={() =>
@@ -900,6 +951,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                                             kind: "model",
                                             providerId,
                                             modelId: model.id,
+                                            modelType: model.type ?? "chat",
                                           })
                                         }
                                         className="opacity-0 transition-opacity group-hover:opacity-100"
@@ -1016,6 +1068,8 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
         <ModelDialog
           open
           providerId={addingModelProviderId}
+          provider={customProviders[addingModelProviderId]}
+          catalog={catalog}
           onClose={() => setAddingModelProviderId(null)}
           onSave={(m) => handleSaveModel(addingModelProviderId, m)}
         />
@@ -1024,7 +1078,11 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
         <ModelDialog
           open
           providerId={editingModel.providerId}
+          provider={customProviders[editingModel.providerId]}
+          catalog={catalog}
           model={editingModel.model}
+          runtime={piModels.find((m) => m.provider === editingModel.providerId && m.id === editingModel.model.id)}
+          override={customProviders[editingModel.providerId]?.modelOverrides?.[editingModel.model.id]}
           onClose={() => setEditingModel(null)}
           onSave={(m) =>
             handleSaveModel(editingModel.providerId, m, {
@@ -1040,15 +1098,13 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
           providerId={editingCapabilities.providerId}
           modelId={editingCapabilities.model.id}
           modelName={editingCapabilities.model.name}
-          capabilities={
-            editingCapabilities.local
-              ? providerModels(customProviders[editingCapabilities.providerId]).find(
-                  (model) => model.id === editingCapabilities.model.id
-                )
-              : customProviders[editingCapabilities.providerId]?.modelOverrides?.[
-                  editingCapabilities.model.id
-                ]
-          }
+          provider={customProviders[editingCapabilities.providerId]}
+          catalog={lookup}
+          runtime={piModels.find((m) => m.provider === editingCapabilities.providerId && m.id === editingCapabilities.model.id)}
+          capabilities={customProviders[editingCapabilities.providerId]?.modelOverrides?.[editingCapabilities.model.id] ??
+            providerModels(customProviders[editingCapabilities.providerId]).find(
+              (model) => modelKey(model) === modelKey(editingCapabilities.model)
+            )}
           onClose={() => setEditingCapabilities(null)}
           onSave={async (capabilities) => {
             await piModelsStore.updateModelCapabilities(
@@ -1056,13 +1112,15 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
               editingCapabilities.model.id,
               capabilities
             );
-            setEditingCapabilities(null);
+            if (usePiModels.getState().targetKey === targetKey && !usePiModels.getState().lastError) setEditingCapabilities(null);
           }}
         />
       )}
       {fetchResult && (
         <FetchDialog
           result={fetchResult}
+          catalogLoading={catalog === undefined}
+          matches={fetchResult.selectedAdd.filter((id) => lookup(fetchResult.providerId, customProviders[fetchResult.providerId]?.api, id)?.reasoning).length}
           onClose={() => setFetchResult(null)}
           onChangeAdd={(ids) => setFetchResult({ ...fetchResult, selectedAdd: ids })}
           onChangeRemove={(ids) => setFetchResult({ ...fetchResult, selectedRemove: ids })}
@@ -1318,6 +1376,8 @@ function ProviderDialog({
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
   const [apiKey, setApiKey] = useState(provider?.apiKey ?? "");
   const [saving, setSaving] = useState(false);
+  const [overrides, setOverrides] = useState("");
+  const [invalid, setInvalid] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -1325,6 +1385,9 @@ function ProviderDialog({
       setApi(provider?.api ?? API_TYPES[0]);
       setBaseUrl(provider?.baseUrl ?? "");
       setApiKey(remote ? "" : provider?.apiKey ?? "");
+      setInvalid(false);
+      setOverrides(JSON.stringify({ imageModelOverrides: provider?.imageModelOverrides,
+        classifierModelOverrides: provider?.classifierModelOverrides }, null, 2));
     } else {
       setApiKey("");
     }
@@ -1335,7 +1398,10 @@ function ProviderDialog({
     if (saving || !id.trim()) return;
     setSaving(true);
     try {
+      const extra = parseAuxiliaryOverrides(overrides);
+      if (!extra) { setInvalid(true); return; }
       if (await onSave(id.trim(), {
+        ...extra,
         baseUrl: baseUrl.trim(),
         api,
         apiKey: apiKey.trim() || undefined,
@@ -1378,7 +1444,7 @@ function ProviderDialog({
             className="pi-native-select w-full rounded-xl border px-3 py-2 text-sm outline-none focus:border-[var(--ink-accent)]"
             style={{ borderColor: "var(--ink-border)" }}
           >
-            {API_TYPES.map((type) => (
+            {Array.from(new Set([api, ...API_TYPES])).map((type) => (
               <option key={type} value={type}>
                 {type}
               </option>
@@ -1406,9 +1472,36 @@ function ProviderDialog({
           />
         </Field>
         {remote && <p className="text-xs" style={{ color: "var(--text-secondary)" }}>{t("models.remoteCredentials")}</p>}
+        {id === "azure-openai-responses" && <p role="alert">{t("models.azureRename")}</p>}
+        <details><summary className="text-xs cursor-pointer">{t("models.overrides")}</summary>
+          <textarea aria-label={t("models.overrides")} rows={5} className="w-full rounded-xl border p-2 font-mono text-xs" value={overrides}
+            placeholder={'{"imageModelOverrides":{"model-id":{"name":"Art"}}}'} onChange={(e) => setOverrides(e.target.value)} />
+        </details>
+        {invalid && <p role="alert">{t("models.invalidSettings")}</p>}
       </form>
     </Dialog>
   );
+}
+
+function parseAuxiliaryOverrides(text: string): Pick<CustomProvider, "imageModelOverrides" | "classifierModelOverrides"> | null {
+  try {
+    const value = JSON.parse(text.trim() || "{}");
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    for (const [key, group] of Object.entries(value)) {
+      if (!["imageModelOverrides", "classifierModelOverrides"].includes(key) || !group || typeof group !== "object" || Array.isArray(group)) return null;
+      for (const [id, item] of Object.entries(group)) {
+        if (!id.trim() || !item || typeof item !== "object" || Array.isArray(item)) return null;
+        for (const [field, data] of Object.entries(item)) {
+          if (field === "name" && typeof data !== "string") return null;
+          if (field === "input" || field === "output") {
+            if (!Array.isArray(data) || !data.length || !data.every((v) => v === "text" || v === "image")) return null;
+            if (field === "output" && (key !== "imageModelOverrides" || !data.includes("image"))) return null;
+          }
+        }
+      }
+    }
+    return value;
+  } catch { return null; }
 }
 
 function normalizeThinkingLevelMap(map: ThinkingLevelMap): ThinkingLevelMap | undefined {
@@ -1421,16 +1514,65 @@ function normalizeThinkingLevelMap(map: ThinkingLevelMap): ThinkingLevelMap | un
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
+function useTokenLimits(source?: ChatCapabilities, runtime?: PiModel) {
+  const t = useT();
+  const [context, setContext] = useState(source?.contextWindow?.toString() ?? "");
+  const [output, setOutput] = useState(source?.maxTokens?.toString() ?? "");
+  useEffect(() => {
+    setContext(source?.contextWindow?.toString() ?? "");
+    setOutput(source?.maxTokens?.toString() ?? "");
+  }, [source]);
+  const limits = {
+    contextWindow: context.trim() ? Number(context) : undefined,
+    maxTokens: output.trim() ? Number(output) : undefined,
+  };
+  const invalid = Object.values(limits).some((n) => n !== undefined && (!Number.isSafeInteger(n) || n <= 0));
+  const fields = (
+    <div className="space-y-1.5">
+      <div className="grid grid-cols-2 gap-3">
+        {(["contextWindow", "maxTokens"] as const).map((key) => (
+          <Field key={key} label={t(`models.${key}`)}>
+            <input
+              value={key === "contextWindow" ? context : output}
+              onChange={(e) => (key === "contextWindow" ? setContext : setOutput)(e.target.value)}
+              inputMode="numeric"
+              placeholder={t("models.piDefault")}
+              className="w-full rounded-xl border bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--ink-accent)]"
+              style={{ borderColor: "var(--ink-border)", color: "var(--foreground)" }}
+            />
+          </Field>
+        ))}
+      </div>
+      <p className="text-xs" style={{ color: "var(--muted-foreground)" }}>
+        {t("models.limitHint")}
+        {runtime?.contextWindow && runtime.maxTokens ? " " + t("models.runtimeLimits", {
+          context: String(runtime.contextWindow), output: String(runtime.maxTokens),
+        }) : null}
+      </p>
+      {invalid && <p role="alert" className="text-xs">{t("models.invalidLimits")}</p>}
+    </div>
+  );
+  return { limits, invalid, fields };
+}
+
 function ModelDialog({
   open,
   providerId,
+  provider,
+  catalog,
   model,
+  runtime,
+  override,
   onClose,
   onSave,
 }: {
   open: boolean;
   providerId: string;
+  provider: CustomProvider;
+  catalog: ThinkingCatalog | null | undefined;
   model?: CustomModelDef;
+  runtime?: PiModel;
+  override?: ChatCapabilities;
   onClose: () => void;
   onSave: (m: CustomModelDef) => void;
 }) {
@@ -1438,39 +1580,56 @@ function ModelDialog({
   const isEdit = !!model;
   const [id, setId] = useState(model?.id ?? "");
   const [name, setName] = useState(model?.name ?? "");
-  const [contextWindow, setContextWindow] = useState(model?.contextWindow?.toString() ?? "");
-  const [maxTokens, setMaxTokens] = useState(model?.maxTokens?.toString() ?? "");
-  const [reasoning, setReasoning] = useState<boolean | undefined>(
-    model ? model.reasoning : false
-  );
-  const [thinkingLevelMap, setThinkingLevelMap] = useState<ThinkingLevelMap>({
-    ...(model?.thinkingLevelMap ?? {}),
-  });
+  const [kind, setKind] = useState(model?.type ?? "chat");
+  const [api, setApi] = useState(model?.api ?? "");
+  const [vision, setVision] = useState(model?.input?.includes("image") ?? false);
+  const [outputText, setOutputText] = useState(model?.output?.includes("text") ?? false);
+  const [sampling, setSampling] = useState(JSON.stringify(model?.samplingParamsByThinkingLevel, null, 2) ?? "");
+  const [invalid, setInvalid] = useState(false);
+  const tokens = useTokenLimits(model, runtime);
+  const effectiveApi = api.trim() || provider.api || (!model?.api ? runtime?.api : undefined);
+  const source = kind === "chat" ? catalog?.(providerId, effectiveApi, id.trim()) : undefined;
+  const [draft, setDraft] = useState<ChatCapabilities>();
+  const thinking = draft ?? model ?? fillThinking({ id: id.trim() }, provider, source);
+  const loadingDefaults = !isEdit && kind === "chat" && catalog === undefined && !draft;
 
   useEffect(() => {
     if (open) {
       setId(model?.id ?? "");
       setName(model?.name ?? "");
-      setContextWindow(model?.contextWindow?.toString() ?? "");
-      setMaxTokens(model?.maxTokens?.toString() ?? "");
-      setReasoning(model ? model.reasoning : false);
-      setThinkingLevelMap({ ...(model?.thinkingLevelMap ?? {}) });
+      setKind(model?.type ?? "chat");
+      setApi(model?.api ?? "");
+      setVision(model?.input?.includes("image") ?? false);
+      setOutputText(model?.output?.includes("text") ?? false);
+      setSampling(JSON.stringify(model?.samplingParamsByThinkingLevel, null, 2) ?? "");
+      setInvalid(false);
+      setDraft(undefined);
     }
   }, [open, model]);
 
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    const normalizedThinkingLevelMap = normalizeThinkingLevelMap(thinkingLevelMap);
-
-    onSave({
-      ...model,
-      id: id.trim(),
-      name: name.trim() || undefined,
-      contextWindow: contextWindow ? Number(contextWindow) : undefined,
-      maxTokens: maxTokens ? Number(maxTokens) : undefined,
-      reasoning,
-      thinkingLevelMap: normalizedThinkingLevelMap,
-    });
+    if (loadingDefaults) return;
+    if (!id.trim() || (kind !== "chat" && !api.trim() && (!isEdit || model?.api))) { setInvalid(true); return; }
+    const next: CustomModelDef = { ...model, id: id.trim(), name: name.trim() || undefined,
+      type: kind === "chat" && !model?.type ? undefined : kind, api: api.trim() || undefined };
+    if (vision !== (model?.input?.includes("image") ?? false)) next.input = vision ? ["text", "image"] : ["text"];
+    if (kind === "image") next.output = outputText ? ["text", "image"] : ["image"];
+    if (kind === "chat") {
+      try {
+        const params = sampling.trim() ? JSON.parse(sampling) : undefined;
+        if (params !== undefined && (!params || typeof params !== "object" || Array.isArray(params) ||
+          Object.entries(params).some(([k, v]) => !THINKING_LEVELS.some((level) => level === k) ||
+            !v || typeof v !== "object" || Array.isArray(v)))) throw new Error();
+        next.samplingParamsByThinkingLevel = params;
+      } catch { setInvalid(true); return; }
+      if (tokens.invalid) return;
+      Object.assign(next, tokens.limits);
+      next.reasoning = thinking.reasoning;
+      next.thinkingLevelMap = normalizeThinkingLevelMap(thinking.thinkingLevelMap ?? {});
+      next.compat = thinking.compat;
+    }
+    onSave(next);
   };
 
   return (
@@ -1482,17 +1641,33 @@ function ModelDialog({
       actions={
         <>
           <GroupButton onClick={onClose}>{t("models.cancel")}</GroupButton>
-          <GroupButton primary onClick={() => submit()} disabled={!id.trim()}>
+          <GroupButton primary onClick={() => submit()} disabled={!id.trim() || loadingDefaults || (kind === "chat" && tokens.invalid)}>
             {isEdit ? t("models.editConfirm") : t("models.addConfirm")}
           </GroupButton>
         </>
       }
     >
       <form id="model-form" onSubmit={submit} className="space-y-3">
+        <Field label={t("models.kind")}>
+          <select value={kind} disabled={isEdit} className="pi-native-select w-full rounded-xl border p-2" onChange={(e) => {
+            const value = e.target.value as NonNullable<CustomModelDef["type"]>;
+            setDraft(undefined);
+            setKind(value); setApi(value === "image" ? "openrouter-images" : value === "classifier" ? "typesafe-system-one" : "");
+          }}>{(["chat", "image", "classifier"] as const).map((k) => <option value={k} key={k}>{t(`models.${k}`)}</option>)}</select>
+        </Field>
+        <Field label={t("models.apiType")}>
+          <input className="w-full rounded-xl border bg-transparent p-2" value={api} placeholder={provider.api || t("models.reasoningInherit")} onChange={(e) => {
+            if (!isEdit) setDraft(undefined);
+            setApi(e.target.value);
+          }} />
+        </Field>
+        {kind === "image" && <p className="text-xs">{t("models.imageApiHelp")}</p>}
+        <label className="text-sm"><input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} /> {t("models.inputImage")}</label>
+        {kind === "image" && <label className="ml-3 text-sm"><input type="checkbox" checked={outputText} onChange={(e) => setOutputText(e.target.checked)} /> {t("models.outputText")}</label>}
         <Field label={t("models.modelId")}>
           <input
             value={id}
-            onChange={(e) => setId(e.target.value)}
+            onChange={(e) => { setDraft(undefined); setId(e.target.value); }}
             disabled={isEdit}
             placeholder="gpt-4o"
             className="w-full rounded-xl border bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--ink-accent)]"
@@ -1508,53 +1683,44 @@ function ModelDialog({
             style={{ borderColor: "var(--ink-border)", color: "var(--foreground)" }}
           />
         </Field>
-        <div className="grid grid-cols-2 gap-3">
-          <Field label={t("models.contextWindow")}>
-            <input
-              value={contextWindow}
-              onChange={(e) => setContextWindow(e.target.value)}
-              type="number"
-              placeholder="128000"
-              className="w-full rounded-xl border bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--ink-accent)]"
-              style={{ borderColor: "var(--ink-border)", color: "var(--foreground)" }}
-            />
-          </Field>
-          <Field label={t("models.maxTokens")}>
-            <input
-              value={maxTokens}
-              onChange={(e) => setMaxTokens(e.target.value)}
-              type="number"
-              placeholder="4096"
-              className="w-full rounded-xl border bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--ink-accent)]"
-              style={{ borderColor: "var(--ink-border)", color: "var(--foreground)" }}
-            />
-          </Field>
-        </div>
-        <ThinkingCapabilitiesEditor
-          reasoning={reasoning}
-          thinkingLevelMap={thinkingLevelMap}
-          onReasoningChange={setReasoning}
-          onThinkingLevelMapChange={setThinkingLevelMap}
-        />
+        {kind === "chat" && <>
+        {tokens.fields}
+        {(override?.contextWindow !== undefined || override?.maxTokens !== undefined) && (
+          <p className="text-xs">{t("models.limitsOverridden")}</p>
+        )}
+        {loadingDefaults && <p role="status" className="text-xs">{t("models.catalogLoading")}</p>}
+        <ThinkingCapabilitiesEditor value={thinking} onChange={setDraft} source={source}
+          api={effectiveApi} provider={provider} />
+        <Field label={t("models.sampling")}>
+          <textarea rows={3} className="w-full rounded-xl border p-2 font-mono text-xs" value={sampling}
+            placeholder={'{"high":{"temperature":0.7}}'} onChange={(e) => setSampling(e.target.value)} />
+        </Field>
+        </>}
+        {invalid && <p role="alert">{t("models.invalidSettings")}</p>}
       </form>
     </Dialog>
   );
 }
 
 function ThinkingCapabilitiesEditor({
-  reasoning,
-  thinkingLevelMap,
-  onReasoningChange,
-  onThinkingLevelMapChange,
+  value, onChange, source, api, provider,
 }: {
-  reasoning: boolean | undefined;
-  thinkingLevelMap: ThinkingLevelMap;
-  onReasoningChange: (value: boolean | undefined) => void;
-  onThinkingLevelMapChange: (value: ThinkingLevelMap) => void;
+  value: ChatCapabilities;
+  onChange: (value: ChatCapabilities) => void;
+  source?: ThinkingModel;
+  api?: string;
+  provider: CustomProvider;
 }) {
   const t = useT();
+  const { reasoning, thinkingLevelMap = {}, compat } = value;
+  const onThinkingLevelMapChange = (map: ThinkingLevelMap) => onChange({ ...value, thinkingLevelMap: map });
   const reasoningMode = reasoning === undefined ? "inherit" : reasoning ? "enabled" : "disabled";
   const mapDisabled = reasoning === false;
+  const original = source && { ...value, id: source.id };
+  const completed = original && fillThinking(original, provider, source);
+  const protocol = api ?? source?.api;
+  const adaptive = compat?.forceAdaptiveThinking ?? provider.compat?.forceAdaptiveThinking;
+  const extended = typeof thinkingLevelMap.xhigh === "string" || typeof thinkingLevelMap.max === "string";
 
   const setThinkingMode = (
     level: (typeof THINKING_LEVELS)[number],
@@ -1563,18 +1729,25 @@ function ThinkingCapabilitiesEditor({
     const next = { ...thinkingLevelMap };
     if (mode === "default") delete next[level];
     else if (mode === "unsupported") next[level] = null;
-    else next[level] = typeof thinkingLevelMap[level] === "string" ? thinkingLevelMap[level] : "";
+    else next[level] = thinkingLevelMap[level] ?? source?.thinkingLevelMap?.[level] ?? level;
     onThinkingLevelMapChange(next);
   };
 
   return (
     <div className="space-y-3 border-t pt-3" style={{ borderColor: "var(--ink-border)" }}>
+      {source && <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span>{t("models.catalogMatch", { model: source.provider + "/" + source.id })}</span>
+        {completed && completed !== original && <button type="button" className="rounded-lg border px-2 py-1.5" title={t("models.catalogHint")}
+          onClick={() => onChange(completed)}>
+          {t("models.completeThinking")}
+        </button>}
+      </div>}
       <Field label={t("models.reasoningMode")}>
         <select
           value={reasoningMode}
           onChange={(event) => {
-            const value = event.target.value;
-            onReasoningChange(value === "inherit" ? undefined : value === "enabled");
+            const mode = event.target.value;
+            onChange({ ...value, reasoning: mode === "inherit" ? undefined : mode === "enabled" });
           }}
           className="pi-native-select w-full rounded-xl border px-3 py-2 text-sm outline-none"
           style={{ borderColor: "var(--ink-border)" }}
@@ -1584,6 +1757,29 @@ function ThinkingCapabilitiesEditor({
           <option value="disabled">{t("models.reasoningDisabled")}</option>
         </select>
       </Field>
+      {THINKING_FLAGS.map((flag) => {
+        if (compat?.[flag] === undefined && protocol !== "anthropic-messages" &&
+            !(flag === "supportsMidConvoEffort" && (protocol === "openai-responses" || protocol === "openai-codex-responses"))) return null;
+        return <div key={flag}>
+          <Field label={t("models." + flag)}>
+            <select value={compat?.[flag] === undefined ? "inherit" : String(compat[flag])}
+              className="pi-native-select w-full rounded-xl border px-3 py-2 text-sm" onChange={(event) => {
+                const next = { ...compat };
+                if (event.target.value === "inherit") delete next[flag];
+                else next[flag] = event.target.value === "true";
+                onChange({ ...value, compat: Object.keys(next).length ? next : undefined });
+              }}>
+              <option value="inherit">{t("models.reasoningInherit")}</option>
+              <option value="true">{t("models.reasoningEnabled")}</option>
+              <option value="false">{t("models.reasoningDisabled")}</option>
+            </select>
+          </Field>
+          <p className="mt-1 text-xs" style={{ color: "var(--muted-foreground)" }}>{t("models." + flag + "Hint")}</p>
+        </div>;
+      })}
+      {protocol === "anthropic-messages" && extended && !mapDisabled && adaptive !== true && (
+        <p role="status" className="text-xs">{t("models.thinkingBudgetWarning")}</p>
+      )}
       <div
         className="space-y-2"
         style={{ opacity: mapDisabled ? 0.55 : 1 }}
@@ -1662,31 +1858,33 @@ function ThinkingCapabilitiesEditor({
 function CapabilityDialog({
   open,
   providerId,
+  provider,
+  catalog,
   modelId,
   modelName,
   capabilities,
+  runtime,
   onClose,
   onSave,
 }: {
   open: boolean;
   providerId: string;
+  provider?: CustomProvider;
+  catalog: ThinkingCatalog;
   modelId: string;
   modelName?: string;
-  capabilities?: Pick<ModelCapabilityOverride, "reasoning" | "thinkingLevelMap">;
+  capabilities?: ChatCapabilities;
+  runtime?: PiModel;
   onClose: () => void;
-  onSave: (capabilities: Pick<ModelCapabilityOverride, "reasoning" | "thinkingLevelMap">) => void;
+  onSave: (capabilities: ChatCapabilities) => void;
 }) {
   const t = useT();
-  const [reasoning, setReasoning] = useState<boolean | undefined>(capabilities?.reasoning);
-  const [thinkingLevelMap, setThinkingLevelMap] = useState<ThinkingLevelMap>({
-    ...(capabilities?.thinkingLevelMap ?? {}),
-  });
-
-  useEffect(() => {
-    if (!open) return;
-    setReasoning(capabilities?.reasoning);
-    setThinkingLevelMap({ ...(capabilities?.thinkingLevelMap ?? {}) });
-  }, [open, capabilities]);
+  const tokens = useTokenLimits(capabilities, runtime);
+  const [thinking, setThinking] = useState<ChatCapabilities>(capabilities ?? {});
+  const definition = providerModels(provider).find((m) => m.id === modelId && (m.type ?? "chat") === "chat");
+  const api = definition?.api ?? provider?.api ?? runtime?.api;
+  // When editing an override, leave the lower-priority definition's explicit choices alone.
+  const inherited = provider?.modelOverrides?.[modelId] ? definition : undefined;
 
   return (
     <Dialog
@@ -1699,10 +1897,13 @@ function CapabilityDialog({
           <GroupButton onClick={onClose}>{t("models.cancel")}</GroupButton>
           <GroupButton
             primary
+            disabled={tokens.invalid}
             onClick={() =>
               onSave({
-                reasoning,
-                thinkingLevelMap: normalizeThinkingLevelMap(thinkingLevelMap),
+                ...tokens.limits,
+                reasoning: thinking.reasoning,
+                thinkingLevelMap: normalizeThinkingLevelMap(thinking.thinkingLevelMap ?? {}),
+                compat: thinking.compat,
               })
             }
           >
@@ -1720,12 +1921,10 @@ function CapabilityDialog({
             {providerId} / {modelId}
           </p>
         </div>
-        <ThinkingCapabilitiesEditor
-          reasoning={reasoning}
-          thinkingLevelMap={thinkingLevelMap}
-          onReasoningChange={setReasoning}
-          onThinkingLevelMapChange={setThinkingLevelMap}
-        />
+        {tokens.fields}
+        <ThinkingCapabilitiesEditor value={thinking} onChange={setThinking} api={api}
+          source={definition ? catalog(providerId, api, modelId) : undefined}
+          provider={{ compat: { ...provider?.compat, ...inherited?.compat }, modelOverrides: inherited ? { [modelId]: inherited } : undefined }} />
       </div>
     </Dialog>
   );
@@ -1733,18 +1932,23 @@ function CapabilityDialog({
 
 function FetchDialog({
   result,
+  matches,
+  catalogLoading,
   onClose,
   onChangeAdd,
   onChangeRemove,
   onApply,
 }: {
   result: FetchDiff;
+  matches: number;
+  catalogLoading: boolean;
   onClose: () => void;
   onChangeAdd: (ids: string[]) => void;
   onChangeRemove: (ids: string[]) => void;
-  onApply: () => void;
+  onApply: (useCatalog: boolean) => void;
 }) {
   const t = useT();
+  const [useCatalog, setUseCatalog] = useState(true);
   const [search, setSearch] = useState("");
   const query = search.trim().toLowerCase();
   const match = (ids: string[]) =>
@@ -1767,8 +1971,8 @@ function FetchDialog({
           <GroupButton onClick={onClose}>{t("models.cancel")}</GroupButton>
           <GroupButton
             primary
-            onClick={onApply}
-            disabled={addCount === 0 && removeCount === 0}
+            onClick={() => onApply(useCatalog)}
+            disabled={(addCount === 0 && removeCount === 0) || (addCount > 0 && catalogLoading && useCatalog)}
           >
             {t("models.applyChanges", { add: addCount, remove: removeCount })}
           </GroupButton>
@@ -1783,6 +1987,10 @@ function FetchDialog({
         })}
       </p>
 
+      {addCount > 0 && (catalogLoading || matches > 0) && <label className="mb-3 flex items-center gap-2 text-xs">
+        <input type="checkbox" checked={useCatalog} onChange={(event) => setUseCatalog(event.target.checked)} />
+        {catalogLoading ? t("models.catalogLoading") : t("models.importThinking", { count: matches })}
+      </label>}
       {inSync ? (
         <p className="py-6 text-center text-sm" style={{ color: "var(--muted-foreground)" }}>
           {t("models.alreadyInSync")}

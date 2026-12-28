@@ -1,4 +1,4 @@
-import type { PiCommand, PiModel, PiResponse } from "../../pi/protocol";
+import type { PiCommand, PiModel, PiResponse, ThinkingLevel } from "../../pi/protocol";
 import type {
   PiProcessExit,
   PiProcessPort,
@@ -13,10 +13,19 @@ const MOCK_MODELS: PiModel[] = [
   { provider: "zai", id: "glm-4.7", name: "GLM-4.7", contextWindow: 200_000 },
 ];
 
+// Browser-only fixtures. Desktop and SSH always ask the active Pi process.
+function mockLevels(model: PiModel): ThinkingLevel[] {
+  if (!model.reasoning) return ["off"];
+  if (model.id === "claude-opus-4-8") return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  if (model.id === "gpt-5.2") return ["off", "low", "medium", "high", "xhigh"];
+  return ["off", "minimal", "low", "medium", "high"];
+}
+
 export class MockPiProcessPort implements PiProcessPort {
   readonly taskId: string;
   private listeners = new Set<(line: string) => void>();
   private model: PiModel = MOCK_MODELS[1];
+  private thinkingLevel: ThinkingLevel = "medium";
   private agentActive = false;
   /** mid-turn messages waiting to be injected into the running turn */
   private steering: string[] = [];
@@ -41,6 +50,7 @@ export class MockPiProcessPort implements PiProcessPort {
       throw new Error("mock pi_start failed: process spawn rejected");
     }
     this.started = true;
+    this.thinkingLevel = this.model.reasoning ? "medium" : "off";
     this.cwd = options.cwd || "/mock/workspace";
     this.emit({
       type: "session",
@@ -160,7 +170,10 @@ export class MockPiProcessPort implements PiProcessPort {
         this.respond(cmd, { models: MOCK_MODELS });
         break;
       case "get_state":
-        this.respond(cmd, { model: this.model, thinkingLevel: "medium" });
+        this.respond(cmd, { model: this.model, thinkingLevel: this.thinkingLevel });
+        break;
+      case "get_available_thinking_levels":
+        this.respond(cmd, { levels: mockLevels(this.model) });
         break;
       case "set_model": {
         const m = MOCK_MODELS.find(
@@ -168,13 +181,30 @@ export class MockPiProcessPort implements PiProcessPort {
         );
         if (m) {
           this.model = m;
+          this.thinkingLevel = m.reasoning ? "medium" : "off";
           this.respond(cmd, { model: m });
         } else this.respond(cmd, undefined, "Model not found");
         break;
       }
       case "set_thinking_level":
-        this.respond(cmd, { level: cmd.level });
+      case "cycle_thinking_level": {
+        const levels = mockLevels(this.model);
+        if (cmd.type === "cycle_thinking_level" && levels.length === 1) {
+          this.respond(cmd, null);
+          break;
+        }
+        const requested = cmd.type === "set_thinking_level"
+          ? cmd.level
+          : levels[(levels.indexOf(this.thinkingLevel) + 1) % levels.length];
+        const level = levels.includes(requested) ? requested
+          : requested === "minimal" && levels.includes("low") ? "low" : levels[levels.length - 1];
+        if (level !== this.thinkingLevel) {
+          this.thinkingLevel = level;
+          this.emit({ type: "thinking_level_changed", level });
+        }
+        this.respond(cmd, cmd.type === "cycle_thinking_level" ? { level } : undefined);
         break;
+      }
       case "get_commands":
         this.respond(cmd, {
           commands: [
@@ -627,6 +657,7 @@ export class MockPiProcessPort implements PiProcessPort {
         setTimeout(() => {
           const injected = this.steering.shift();
           this.emitQueue();
+          if (injected === undefined) return;
           this.emit({
             type: "message_update",
             assistantMessageEvent: {
@@ -646,15 +677,15 @@ export class MockPiProcessPort implements PiProcessPort {
         if (!this.agentActive) this.drainFollowUps();
         break;
       }
+      case "clear_queue":
+        this.respond(cmd, { steering: this.steering.splice(0), followUp: this.followUps.splice(0) });
+        this.emitQueue();
+        break;
       case "abort":
         this.respond(cmd);
-        // pi discards what it has not started yet along with the turn
-        this.steering = [];
-        this.followUps = [];
-        this.emitQueue();
         if (this.agentActive) {
           this.emit({ type: "agent_end" });
-          this.emit({ type: "agent_settled" });
+          this.emit({ type: "agent_settled", aborted: true });
           this.agentActive = false;
         }
         break;
@@ -698,6 +729,7 @@ export class MockPiProcessPort implements PiProcessPort {
         this.respond(cmd);
         break;
       case "new_session": {
+        this.thinkingLevel = this.model.reasoning ? "medium" : "off";
         // Emit a fresh session event so lastSessionId updates and the
         // session-event listeners (syncSessionPath, refresh) fire — mirroring
         // what a real pi process does after creating a new session.

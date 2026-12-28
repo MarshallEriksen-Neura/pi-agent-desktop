@@ -30,6 +30,19 @@ function isCurrentManagementTarget(context: ManagementContext): boolean {
   return usePiManagement.getState().context().targetKey === context.targetKey;
 }
 
+function updateSummary(title: string, before: Record<SettingsScope, string | null>, after: Record<SettingsScope, string | null>) {
+  const changed = new Set<string>();
+  for (const scope of ["global", "project"] as const) {
+    const old = parseLockVersions(before[scope] ?? "");
+    for (const [name, version] of parseLockVersions(after[scope] ?? "")) {
+      const previous = old.get(name);
+      if (previous && previous !== version) changed.add(name + " " + previous + " → " + version);
+      if (changed.size >= 8) break;
+    }
+  }
+  return [title, ...changed].join(" · ");
+}
+
 function parseSnapshotSettings(content: string | undefined): { packages?: PackageEntry[] } | null {
   if (!content) return null;
   try {
@@ -77,12 +90,6 @@ const MOCK_REGISTRY: RegistryPkg[] = [
     version: "0.9.2",
     description: "Status powerbar extension",
     publisher: "juanibiapina",
-  },
-  {
-    name: "pi-mcp-adapter",
-    version: "2.1.0",
-    description: "Use MCP servers as pi tools",
-    publisher: "community",
   },
 ];
 
@@ -507,7 +514,7 @@ export function usePackageManager(): PackageManager {
           setStatus({ ok: false, text: failure(t, "plugins.updateFailed", result) });
           return;
         }
-        setStatus({ ok: true, text: t("plugins.updated", { source: pkg.source }) });
+        setStatus({ ok: true, text: updateSummary(t("plugins.updated", { source: pkg.source }), snapshot.packageLocks, result.snapshot.packageLocks) });
       } catch (error) {
         if (isCurrentManagementTarget(context)) {
           setStatus({ ok: false, text: thrown(t, "plugins.updateUnexpected", error) });
@@ -565,7 +572,7 @@ export function usePackageManager(): PackageManager {
         setStatus({ ok: false, text: failure(t, "plugins.updateFailed", result) });
         return;
       }
-      setStatus({ ok: true, text: t("plugins.updatedAll") });
+      setStatus({ ok: true, text: updateSummary(t("plugins.updatedAll"), snapshot.packageLocks, result.snapshot.packageLocks) });
     } catch (error) {
       if (isCurrentManagementTarget(context)) {
         setStatus({ ok: false, text: thrown(t, "plugins.updateUnexpected", error) });

@@ -665,7 +665,12 @@ body {
 .ai-elements-chevron,
 .ai-elements-tool-chevron { margin-left: auto; transition: transform 160ms ease; }
 .ai-elements-chevron.is-open,
-[data-state="open"] .ai-elements-tool-chevron { transform: rotate(180deg); }
+.ai-elements-tool-header[aria-expanded="true"] .ai-elements-tool-chevron { transform: rotate(180deg); }
+.ai-elements-command-preview,
+.ai-elements-command { font-family: var(--font-mono); color: var(--text-primary); }
+.ai-elements-command-preview { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-elements-tool-header[aria-expanded="true"] .ai-elements-command-preview { display: none; }
+.ai-elements-command { display: block; max-height: 20em; overflow: auto; user-select: text; }
 .ai-elements-reasoning-content,
 .ai-elements-tool-content {
   padding: 8px 10px 10px;

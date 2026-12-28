@@ -1,6 +1,6 @@
 {
   "name": "pi-desktop",
-  "version": "0.18.10",
+  "version": "0.18.11",
   "private": true,
   "description": "Pi Coding Agent — iOS-inspired desktop client",
   "repository": {
@@ -15,6 +15,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "check:pi-compat": "node scripts/check-pi-compat.mjs",
     "test:backend": "node scripts/run-backend-tests.mjs",
     "test:provider-sync": "node --test remote-launcher/test-provider-sync.mjs",
     "test:detached-tasks": "node --test remote-launcher/test-detached-tasks.mjs",

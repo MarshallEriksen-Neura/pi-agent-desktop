@@ -1,6 +1,7 @@
 import type { CustomModelDef, ModelsJson, ProviderConfig } from "../../pi/models";
 import type { PackageEntry, PiSettings, SettingsScope } from "../../pi/settings";
 import type { PiCliUpdateInfo } from "../../pi/cli-update";
+import type { ThinkingModel } from "../../pi/thinking-catalog";
 import type { ExecutionBinding } from "./execution-target";
 
 export interface SettingsScopeFileDto {
@@ -13,11 +14,6 @@ export interface CliResultDto {
   code: number;
   stdout: string;
   stderr: string;
-}
-
-export interface McpAdapterStatusDto {
-  installed: boolean;
-  otherConfigPaths: string[];
 }
 
 export interface McpDiscoverySourceDto {
@@ -46,12 +42,18 @@ export interface SkillCatalogHitDto {
 }
 
 export interface PiConfigurationPort {
+  saveToolImage?(dataUrl: string): Promise<void>;
+  listImageModels?(): Promise<string[]>;
+  listThinkingModels?(): Promise<ThinkingModel[]>;
+  /** Returns the updated catalog, or null when no new snapshot was published. */
+  refreshThinkingModels?(): Promise<ThinkingModel[] | null>;
   readSettings(scope: SettingsScope | "models", root?: string | null): Promise<SettingsScopeFileDto>;
   writeSettings(scope: SettingsScope | "models", content: string, root?: string | null): Promise<void>;
+  /** Update an existing model file only if its exact contents still match the read snapshot. */
+  compareAndWriteModels?(expectedContent: string, content: string): Promise<void>;
   readMcpConfig(scope: SettingsScope, root?: string | null): Promise<SettingsScopeFileDto>;
   writeMcpConfig(scope: SettingsScope, content: string, root?: string | null): Promise<void>;
   openMcpConfigDirectory(scope: SettingsScope, root?: string | null): Promise<void>;
-  checkMcpAdapter(root?: string | null): Promise<McpAdapterStatusDto>;
   discoverMcpSources(root?: string | null): Promise<McpDiscoverySourceDto[]>;
   fetchModels(config: ProviderConfig): Promise<string[]>;
   runPiCli(args: string[], cwd?: string | null): Promise<CliResultDto>;

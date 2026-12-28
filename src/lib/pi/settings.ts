@@ -17,6 +17,7 @@ import { create } from "zustand";
 import { getBackendKind, getPort } from "../backend/composition/container";
 import { usePi } from "./store";
 import { useWorkspace } from "../workspace";
+import { activeTools } from "./tool-settings";
 
 /** Currently open project root — scopes "project" settings & pi CLI runs. */
 function projectRoot(): string | null {
@@ -42,22 +43,29 @@ export interface PiSettings {
   defaultModel?: string;
   defaultThinkingLevel?: string;
   hideThinkingBlock?: boolean;
+  modelThinkingLevels?: Record<string, string>;
   showCacheMissNotices?: boolean;
+  notices?: Partial<Record<"cacheMisses" | "cacheWarming" | "compactionCosts" | "reasoningDrops", boolean>>;
+  cacheWarming?: "idle" | "streaming" | "off";
+  codemode?: { mode?: "on" | "only"; inlineBudget?: number };
+  sessionShareDestination?: "auto" | "radius" | "gist";
+  selfUpdateCommand?: string[];
   thinkingBudgets?: Record<string, number>;
   theme?: string;
   externalEditor?: string;
   quietStartup?: boolean;
   defaultProjectTrust?: "ask" | "always" | "never";
   collapseChangelog?: boolean;
-  enableInstallTelemetry?: boolean;
+  enableAnalytics?: boolean;
   httpProxy?: string;
   warnings?: { anthropicExtraUsage?: boolean };
-  compaction?: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number };
+  compaction?: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number; modelOverrides?: Record<string, unknown> };
   branchSummary?: { reserveTokens?: number; skipPrompt?: boolean };
   retry?: {
     enabled?: boolean;
     maxRetries?: number;
     baseDelayMs?: number;
+    maxAgentDelayMs?: number;
     provider?: { timeoutMs?: number; maxRetries?: number; maxRetryDelayMs?: number };
   };
   steeringMode?: "all" | "one-at-a-time";
@@ -69,12 +77,7 @@ export interface PiSettings {
   shellPath?: string;
   shellCommandPrefix?: string;
   npmCommand?: string[];
-  /**
-   * Built-in tools pi enables at startup. Three distinct states:
-   * `undefined` → pi's own defaults, `[]` → no built-ins (extension/SDK tools
-   * survive), non-empty → exactly these. A project array *replaces* the global
-   * one rather than merging, which `mergeSettings` already does for arrays.
-   */
+  /** Plain entries replace the inherited list, modifiers adjust it in order. */
   defaultTools?: string[];
   sessionDir?: string;
   enabledModels?: string[];
@@ -105,6 +108,18 @@ export function mergeSettings(global: PiSettings, project: PiSettings): PiSettin
       out[k] = v;
     }
   }
+  if (global.showCacheMissNotices !== undefined || project.showCacheMissNotices !== undefined) {
+    const notices = (scope: PiSettings) => {
+      const v = scope.showCacheMissNotices;
+      return v === undefined ? scope.notices : {
+        cacheMisses: v, cacheWarming: v, compactionCosts: v, reasoningDrops: v, ...scope.notices,
+      };
+    };
+    out.notices = { ...notices(global), ...notices(project) };
+  }
+  if (Array.isArray(project.defaultTools)) {
+    out.defaultTools = activeTools(project.defaultTools, activeTools(global.defaultTools));
+  } else if (Array.isArray(global.defaultTools)) out.defaultTools = activeTools(global.defaultTools);
   return out;
 }
 
