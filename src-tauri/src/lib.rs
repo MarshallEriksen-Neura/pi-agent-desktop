@@ -433,6 +433,7 @@ pub fn run() {
             pi_settings::save_tool_image,
             pi_settings::pi_cli,
             skills_cli::skills_cli,
+            skills_cli::skills_remove_local,
             skills_cli::skills_search,
             mcp_config::mcp_config_read,
             mcp_config::mcp_config_write,

@@ -104,6 +104,7 @@ function fakePorts(label = "fake"): BackendPorts {
       discoverMcpSources: async () => [],
       fetchModels: async () => [],
       runPiCli: async () => ({ code: 0, stdout: "", stderr: "" }),
+      removeLocalSkill: async () => {},
       runSkillsCli: async () => ({ code: 0, stdout: "", stderr: "" }),
       searchSkills: async () => [],
       checkPiCliUpdate: async () => ({

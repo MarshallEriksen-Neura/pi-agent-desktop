@@ -26,7 +26,7 @@ import { useUI } from "@/lib/store";
 import { useWorkspace, type FsEntry } from "@/lib/workspace";
 import { composerBus } from "@/lib/composer-bus";
 import { buildMentionValue, relativeToRoot } from "@/lib/file-match";
-import { useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
+import { sessionDisplayName, useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
 import { getChatStore } from "@/lib/pi/chat";
 import { getPiStore } from "@/lib/pi/store";
 import { useRemoteConversations } from "@/lib/remote-conversations/store";
@@ -882,7 +882,7 @@ const SessionRow = memo(function SessionRow({ s, active }: { s: ChatSessionMeta;
   const [editingSession, setEditingSession] = useState<ChatSessionMeta>();
   const t = useT();
 
-  const name = s.name || t("session.untitled");
+  const name = sessionDisplayName(s, t);
 
   const commitRename = () => {
     setEditing(false);

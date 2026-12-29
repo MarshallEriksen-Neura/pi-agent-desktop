@@ -78,6 +78,7 @@ test("an SSH account can list, read, rename, and restore historical Pi sessions"
       expectedMetadataVersion: initial.metadataVersion,
     }).session;
     assert.equal(renamed.name, "Continued on another computer");
+    assert.equal(renamed.nameSource, "metadata");
     const deleted = call(env, { ...session, operation: "trash", expectedMetadataVersion: renamed.metadataVersion }).session;
     assert.ok(deleted.deletedAt > 0);
     assert.equal(call(env, { operation: "list", cwd }).sessions[0].trashed, true);
@@ -87,6 +88,31 @@ test("an SSH account can list, read, rename, and restore historical Pi sessions"
     assert.equal(call(env, { ...session, operation: "activate" }).resumePath, raw);
     appendFileSync(raw, "x".repeat(2 * 1024 * 1024));
     assert.equal(call(env, { ...session, operation: "read" }).errorCode, "sessionTooLarge");
+  });
+});
+
+test("SSH titles recover long first prompts and leave unnamed history empty", { skip: !posix }, async () => {
+  await scoped(({ cwd, custom, env }) => {
+    const message = (role, content) => ({ type: "message", message: { role, content } });
+    const padding = "x".repeat(20 * 1024);
+    writeSession(custom, cwd, "long-prompt", message("user", "第一条提问 " + padding),
+      message("assistant", padding), message("user", "later"));
+    writeSession(custom, cwd, "large-system", message("system", padding),
+      message("user", [{ type: "text", text: "Check\n the workspace" }]), message("assistant", padding));
+    writeSession(custom, cwd, "no-prompt", message("assistant", "Assistant output"));
+    writeSession(custom, cwd, "custom-name", { type: "session_info", name: "Pi session" });
+    const incomplete = writeSession(custom, cwd, "partial");
+    appendFileSync(incomplete, JSON.stringify(message("user", padding)));
+    const { sessions, serverId } = call(env, { operation: "list", cwd });
+    for (const rows of [sessions, sync(env, cwd, serverId).changes]) {
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      assert.equal(byId.get("long-prompt").name, ("第一条提问 " + padding).slice(0, 60));
+      assert.equal(byId.get("long-prompt").nameSource, "prompt");
+      assert.equal(byId.get("large-system").name, "Check the workspace");
+      assert.equal(byId.get("no-prompt").name, "");
+      assert.equal(byId.get("partial").name, "");
+      assert.equal(byId.get("custom-name").nameSource, "native");
+    }
   });
 });
 
@@ -187,7 +213,9 @@ test("remote activation returns the running Pi task and excludes a second transc
       await waitFor(() => JSON.parse(readFileSync(statusFile, "utf8")).sessionId === id,
         "supervisor should associate Pi's ID before the transcript is flushed");
       const session = { cwd, expectedServerId: serverId, sessionId: id };
-      assert.equal(call(env, { ...session, operation: "activate" }).session.taskId, taskId);
+      const transient = call(env, { ...session, operation: "activate" }).session;
+      assert.equal(transient.taskId, taskId);
+      assert.equal(transient.name, "");
       assert.equal(call(env, { ...session, operation: "activate" }).resumePath, undefined);
       const attachTransient = run(env, "--attach-native-session", encode({
         remoteTaskId: taskId, expectedServerId: serverId, expectedNativeSessionId: id, follow: false,

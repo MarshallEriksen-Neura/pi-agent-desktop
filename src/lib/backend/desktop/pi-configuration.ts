@@ -68,6 +68,9 @@ export const desktopPiConfigurationPort: PiConfigurationPort = {
       cwd: cwd ?? null,
     }),
 
+  removeLocalSkill: (scope, entry, root) =>
+    desktopInvoke<void>("skills_remove_local", { scope, entry, root }),
+
   runSkillsCli: (args: string[], cwd?: string | null) =>
     desktopInvoke<CliResultDto>("skills_cli", {
       args,

@@ -1,18 +1,163 @@
-//! `npx skills` bridge — the desktop app's skill install/remove/update path.
-//!
-//! pi has no skills subcommand of its own, so skill management goes through the
-//! upstream Skills CLI (vercel-labs/skills), which already knows pi's skill
-//! directories: `~/.pi/agent/skills` globally, `<root>/.pi/skills` per project —
-//! the same ones `useSkills.scan()` reads. A globally installed `skills` binary
-//! is preferred when present; otherwise we fall back to `npx -y skills@latest`.
+//! Skills CLI bridge and removal of individual entries in Pi's own directories.
 
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use pi_backend_core::process_command::configure_headless;
 
 use crate::pi_settings::CliResult;
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // includes directory junctions
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+// The CLI may target a shared .agents/skills installation even for --agent pi.
+// Resolve only a direct child of the selected Pi root. Never follow a link
+// when deleting, or operate through a redirected .pi or skills directory.
+fn remove_entry(base: &Path, global: bool, entry: &str) -> Result<(), String> {
+    if !base.is_absolute()
+        || base.components().any(|part| part == Component::ParentDir)
+        || !matches!(
+            Path::new(entry).components().next(),
+            Some(Component::Normal(_))
+        )
+        || entry.contains(['/', '\\', ':'])
+        || entry.ends_with(['.', ' '])
+    {
+        return Err("invalidSkillPath".into());
+    }
+    let mut dir = base.to_owned();
+    let parts: &[&str] = if global {
+        &[".pi", "agent", "skills"]
+    } else {
+        &[".pi", "skills"]
+    };
+    for part in parts {
+        dir.push(part);
+        let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Err("unsafeSkillRoot".into());
+        }
+    }
+    let path = dir.join(entry);
+    let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !path.join("SKILL.md").is_file() {
+        return Err("invalidSkillPath".into());
+    }
+    if is_link(&meta) {
+        #[cfg(windows)]
+        fs::remove_dir(&path).map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
+        fs::remove_file(&path).map_err(|e| e.to_string())?;
+    } else if meta.is_dir() {
+        fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+    } else {
+        return Err("invalidSkillPath".into());
+    }
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => Err("skillStillPresent".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn skills_remove_local(
+    scope: String,
+    root: Option<String>,
+    entry: String,
+) -> Result<(), String> {
+    crate::fs_bridge::blocking(move || match scope.as_str() {
+        "global" => remove_entry(&crate::pi_settings::home_dir()?, true, &entry),
+        "project" => remove_entry(Path::new(&root.ok_or("missingProjectRoot")?), false, &entry),
+        _ => Err("invalidSkillScope".into()),
+    })
+    .await
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    fn skill(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("SKILL.md"), "test").unwrap();
+    }
+
+    fn link(target: &Path, entry: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, entry).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null"])
+            .env("TEST_LINK", entry)
+            .env("TEST_TARGET", target)
+            .status().unwrap().success());
+    }
+
+    #[test]
+    fn removes_only_the_pi_link_and_preserves_shared_files() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = home.path().join(".agents/skills/demo");
+        let root = home.path().join(".pi/agent/skills");
+        skill(&shared);
+        fs::create_dir_all(&root).unwrap();
+        link(&shared, &root.join("demo"));
+        remove_entry(home.path(), true, "demo").unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), "test");
+    }
+
+    #[test]
+    fn removes_only_a_direct_skill_in_the_selected_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".pi/skills/demo");
+        let global = home.path().join(".pi/agent/skills/demo");
+        skill(&project);
+        skill(&global);
+        fs::create_dir(project.join("other")).unwrap();
+        fs::create_dir(home.path().join(".pi/skills/unrelated")).unwrap();
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../agent/skills/demo",
+            r"..\agent\skills\demo",
+            "demo/other",
+            "unrelated",
+        ] {
+            assert!(remove_entry(home.path(), false, invalid).is_err());
+        }
+        remove_entry(home.path(), false, "demo").unwrap();
+        assert!(!project.exists());
+        assert!(global.join("SKILL.md").is_file());
+        assert!(home.path().join(".pi/skills/unrelated").is_dir());
+    }
+
+    #[test]
+    fn refuses_a_redirected_skills_root() {
+        let project = tempfile::tempdir().unwrap();
+        let shared = project.path().join(".agents/skills");
+        skill(&shared.join("demo"));
+        fs::create_dir(project.path().join(".pi")).unwrap();
+        link(&shared, &project.path().join(".pi/skills"));
+        assert_eq!(
+            remove_entry(project.path(), false, "demo").unwrap_err(),
+            "unsafeSkillRoot"
+        );
+        assert!(shared.join("demo/SKILL.md").is_file());
+    }
+}
 
 /// Anonymous catalogue search — the endpoint the Skills CLI's own `find` command
 /// uses. The documented `/api/v1/*` API needs a Vercel OIDC bearer token.

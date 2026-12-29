@@ -79,6 +79,10 @@ Revision 39 advertises `pi-models-thinking-v1`. Chat model edits and overrides c
 
 Revision 40 advertises `pi-models-auto-thinking-v1`. For startup alignment, send `inspectModels` with `automaticThinking: true` and `scope: "global"`. The reply reports the effective global or project agent scope. A nonstandard agent directory fails closed. Send `mutateModels` with the same flag, returned scope and state token. Only existing, unambiguous chat definitions accept sparse `model.edit` changes to `reasoning`, `thinkingLevelMap` or the two thinking flags. Supply the same optional `expectedServerId` to both requests to pin the remote session catalog identity.
 
+Revision 41 passes `-e builtin:mcp` to attached and detached Pi sessions. Pi gives extensions that register `/mcp` priority. If the extension is removed, the built-in loads even when `-builtin:mcp` remains in settings. The launcher leaves those settings unchanged.
+
+Revision 42 returns an empty name for unnamed SSH sessions and includes an optional `nameSource` (metadata, native or prompt) for named sessions. When the first 16 KiB contain no user message, the launcher checks up to 128 KiB from the start for a complete prompt. The desktop localizes the fallback without saving it as a title.
+
 ### Management safety model
 
 Management uses a separate short-lived SSH process; it never shares the `--run`, attached, detached, or attach data stream. Requests are limited to 64 KiB, except MCP configuration saves (2 MiB envelopes for up to 512 KiB of UTF-8 JSON). Inspect/source reads time out after 30 seconds, source browsing after 120 seconds, and mutation after 300 seconds. Replies are limited to 2 MiB; CLI diagnostics to 64 KiB; one `SKILL.md` to 256 KiB; settings and package locks to 512 KiB each; package entries to 512 and skill entries to 2,048.

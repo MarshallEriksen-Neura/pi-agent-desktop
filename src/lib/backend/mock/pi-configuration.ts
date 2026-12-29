@@ -233,6 +233,11 @@ export function createMockPiConfigurationPort(
       stderr: "",
     }),
 
+    removeLocalSkill: async (scope, entry) => {
+      const dir = settings.get(scope)!.path.replace(/settings\.json$/, "skills");
+      skillFiles.delete(`${dir}/${entry}/SKILL.md`);
+    },
+
     runSkillsCli: async (args: string[]): Promise<CliResultDto> => ({
       code: 0,
       // `--list` drives the source picker, so the mock has to answer in the

@@ -31,7 +31,6 @@ export interface McpServerConfig {
 
 export interface McpConfigFile {
   mcpServers?: Record<string, McpServerConfig>;
-  autoEnableCodemode?: boolean;
   [key: string]: unknown;
 }
 
@@ -234,8 +233,6 @@ interface McpStore {
   busy: boolean;
   dirtyRestart: boolean;
   lastError: string | null;
-  nativeEnabled: boolean | null;
-  setAutoCode: (scope: McpScope, value: boolean) => Promise<void>;
   sources: McpDiscoverySourceDto[];
   global: McpScopeFile;
   project: McpScopeFile;
@@ -403,10 +400,6 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
     busy: false,
     dirtyRestart: false,
     lastError: null,
-    nativeEnabled: null,
-    setAutoCode: async (scope, value) => {
-      await writeScope(scope, { ...cloneConfig(get()[scope]), autoEnableCodemode: value });
-    },
     sources: [],
     global: EMPTY_SCOPE,
     project: EMPTY_SCOPE,
@@ -416,16 +409,14 @@ export function createMcpStore(boundPort?: McpConfigurationPort, onWrite?: (scop
       set({ busy: true });
       try {
         const port = configuration();
-        const [global, project, nativeEnabled] = await Promise.all([
+        const [global, project] = await Promise.all([
           port.readMcpConfig("global"), port.readMcpConfig("project"),
-          port.readNativeEnabled?.().catch(() => null) ?? null,
         ]);
         set({
           mock: !boundPort && getBackendKind() === "browser-preview",
           loaded: true,
           global: parseScope(global),
           project: parseScope(project),
-          nativeEnabled,
           lastError: null,
         });
       } catch (error) {

@@ -24,7 +24,7 @@ const EXPECTED_COMMAND_NAMES = [
   "project_pick", "project_remove_recent", "projects_recent",
   "provider_auth_answer", "provider_auth_begin", "provider_auth_cancel",
   "provider_auth_list", "provider_auth_logout", "workspace_root",
-  "skills_cli", "skills_search",
+  "skills_cli", "skills_remove_local", "skills_search",
   "remote_control_disable", "remote_control_enable", "remote_control_pairing_payload",
   "remote_control_private_addresses", "remote_control_reset_identity",
   "remote_control_revoke_device", "remote_control_status", "remote_conversation_append",

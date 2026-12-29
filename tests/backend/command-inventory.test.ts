@@ -72,7 +72,8 @@ test("locks the strict desktop adapter boundary and command inventory", () => {
   // The TypeSafe evaluation bridge and 14 WeChat commands bring it to 114.
   // Two remote operations and two image commands, minus the removed MCP package probe.
   // The offline Pi thinking catalog adds one read command.
-  assert.equal(result.inventory.commandUniqueCount, 118);
+  // Scoped removal of a Pi skill is independent of the shared Skills CLI.
+  assert.equal(result.inventory.commandUniqueCount, 119);
 });
 
 test("locks the desktop command names and Pi process event names", () => {
@@ -202,6 +203,7 @@ test("locks the desktop command names and Pi process event names", () => {
     "save_tool_image",
     // `npx skills …` — skill install/remove/update, allowlisted subcommands only
     "skills_cli",
+    "skills_remove_local",
     // native catalogue search: skills.sh sends no CORS headers, so the webview
     // is not allowed to read the response
     "skills_search",

@@ -115,6 +115,17 @@ export async function fetchRemoteHistory(
   }
 }
 
+/** Older launchers sent this literal for unnamed sessions, including live tasks. */
+export function remoteSessionName(row: Pick<RemoteSessionSummary, "name" | "nameSource">): string {
+  const name = row.name.trim();
+  return !row.nameSource && name === "Pi session" ? "" : name;
+}
+
+export function cleanCachedRemoteName<T extends { name: string }>(row: T): T {
+  const name = remoteSessionName(row);
+  return name === row.name ? row : { ...row, name };
+}
+
 export function mergeRemoteHistory(
   cached: ChatSessionMeta[],
   records: RemoteSessionSummary[],
@@ -138,6 +149,7 @@ export function mergeRemoteHistory(
     const existing = cachedItem && (!cachedItem.id.startsWith("remote:") || cachedItem.id === key)
       ? cachedItem
       : undefined;
+    const remoteCatalogName = remoteSessionName(record);
     return {
       id: existing?.id ?? key,
       projectRoot,
@@ -148,7 +160,8 @@ export function mergeRemoteHistory(
       remoteBusy: record.busy === true,
       remoteMetadataVersion: record.metadataVersion,
       sessionPath: existing?.sessionPath ?? "",
-      name: record.name || existing?.name || "",
+      remoteCatalogName,
+      name: remoteCatalogName || (existing ? remoteSessionName(existing) : ""),
       preview: record.preview || existing?.preview || "",
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
@@ -163,12 +176,13 @@ export function mergeRemoteHistory(
     (item.executionBinding?.kind !== "ssh" || !item.executionBinding.expectedServerId ||
       item.executionBinding.expectedServerId === serverId) &&
     (!item.authoritySessionId || !known.has(item.authoritySessionId))
-  ).map((item) => item.remoteServerId || item.id.startsWith("remote:") ||
+  ).map(cleanCachedRemoteName).map((item) => item.remoteServerId || item.id.startsWith("remote:") ||
     (item.authoritySessionId && item.executionBinding?.kind === "ssh" && item.executionBinding.expectedServerId === serverId) ? {
     ...item,
     remoteBusy: false,
     remoteServerId: serverId,
     remoteMetadataVersion: undefined,
+    remoteCatalogName: undefined,
   } : item);
   return [...remote, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt);
 }

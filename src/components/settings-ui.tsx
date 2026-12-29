@@ -152,6 +152,7 @@ export function GroupRow({
   title,
   detail,
   trailing,
+  wrapTrailing = false,
   onClick,
   first = false,
 }: {
@@ -160,6 +161,8 @@ export function GroupRow({
   title: React.ReactNode;
   detail?: React.ReactNode;
   trailing?: React.ReactNode;
+  /** Let a wide control take its own line when there isn't room for both columns. */
+  wrapTrailing?: boolean;
   onClick?: () => void;
   first?: boolean;
 }) {
@@ -170,6 +173,7 @@ export function GroupRow({
       whileTap={onClick ? { scale: 0.99 } : undefined}
       style={{
         display: "flex",
+        flexWrap: wrapTrailing ? "wrap" : "nowrap",
         alignItems: "center",
         gap: 12,
         width: "100%",
@@ -200,7 +204,7 @@ export function GroupRow({
           {icon}
         </span>
       )}
-      <span style={{ minWidth: 0, flex: 1 }}>
+      <span style={{ minWidth: 0, flex: wrapTrailing ? "1 1 260px" : 1 }}>
         <span
           style={{
             display: "block",
@@ -208,7 +212,7 @@ export function GroupRow({
             color: "var(--text-primary)",
             overflow: "hidden",
             textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
+            whiteSpace: wrapTrailing ? "normal" : "nowrap",
           }}
         >
           {title}
@@ -218,7 +222,8 @@ export function GroupRow({
             style={{
               display: "block",
               fontSize: 12,
-              color: "var(--text-tertiary)",
+              color: wrapTrailing ? "var(--text-secondary)" : "var(--text-tertiary)",
+              textWrap: wrapTrailing ? "pretty" : undefined,
               marginTop: 1,
             }}
           >
@@ -226,7 +231,9 @@ export function GroupRow({
           </span>
         )}
       </span>
-      {trailing}
+      {wrapTrailing && trailing ? (
+        <div style={{ minWidth: 0, flex: "1 1 280px" }}>{trailing}</div>
+      ) : trailing}
     </Comp>
   );
 }
@@ -791,6 +798,7 @@ export function Segmented<T extends string>({
   onChange,
   labelOf,
   disabled,
+  compact = false,
 }: {
   options: readonly T[];
   value: T;
@@ -799,6 +807,8 @@ export function Segmented<T extends string>({
   labelOf?: (opt: T) => string;
   /** dim and stop responding — for a choice another control has overridden */
   disabled?: boolean;
+  /** Allocate space by label length when the control shares a row with text. */
+  compact?: boolean;
 }) {
   // layoutId must be unique per instance or thumbs animate across controls
   const thumbId = useId();
@@ -834,8 +844,9 @@ export function Segmented<T extends string>({
             disabled={disabled}
             style={{
               position: "relative",
-              flex: 1,
-              padding: "5px 10px",
+              flex: compact ? "1 1 auto" : 1,
+              alignSelf: compact ? "stretch" : undefined,
+              padding: compact ? "5px 6px" : "5px 10px",
               fontSize: 12.5,
               fontWeight: active ? 600 : 400,
               border: "none",

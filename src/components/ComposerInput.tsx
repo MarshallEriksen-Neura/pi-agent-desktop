@@ -5,6 +5,7 @@ import { motion } from "motion/react";
 import { Square, ArrowUp, X, Zap, ListPlus, FileText, Maximize2 } from "lucide-react";
 import { ModelPicker } from "./ModelPicker";
 import { ThinkingPicker } from "./ThinkingPicker";
+import { ImageGenerationControls, type useImageComposer } from "./ImageGenerationControls";
 import { ImageLightbox } from "./ImageLightbox";
 import { LongTextModal } from "./LongTextModal";
 import { FileMentionMenu, type MentionStatus } from "./FileMentionMenu";
@@ -24,6 +25,8 @@ import { composerBus } from "@/lib/composer-bus";
 import { formatSendShortcut, matchSendIntent } from "@/lib/composer-shortcut";
 
 interface ComposerInputProps {
+  imageComposer?: ReturnType<typeof useImageComposer>;
+  stopping?: boolean;
   draft: string;
   setDraft: (value: string) => void;
   longTextDraft: string | null;
@@ -60,6 +63,8 @@ interface ComposerInputProps {
  * follows the user's `sendShortcut` preference (⌘↩ by default).
  */
 export function ComposerInput({
+  imageComposer,
+  stopping = false,
   draft,
   setDraft,
   longTextDraft,
@@ -92,7 +97,7 @@ export function ComposerInput({
   const queuedCount = queue.filter((q) => q.kind === "followUp").length;
   const showLongEditor = Boolean(draft.trim()) && (isLongText(draft) || textareaOverflowing);
   const hasLongTextDraft = Boolean(longTextDraft?.trim());
-  const canSend = !readOnly && Boolean(draft.trim() || hasLongTextDraft || attachments.length > 0);
+  const canSend = !readOnly && !imageComposer?.blocked && Boolean(draft.trim() || hasLongTextDraft || attachments.length > 0);
   const documentStats = longTextDraft !== null ? longTextStats(longTextDraft) : null;
 
   /* ── @-mention completion ──────────────────────────────────────────────────
@@ -514,7 +519,7 @@ export function ComposerInput({
               ? t(delivery === "steer" ? "agent.composerSteer" : "agent.composerQueue")
               : busy
                 ? t("agent.composerBusy")
-                : t("agent.composerIdle")
+                : t(imageComposer?.active ? "agent.drawPlaceholder" : "agent.composerIdle")
           }
           rows={2}
           className="composer-textarea"
@@ -667,23 +672,27 @@ export function ComposerInput({
             margin: "6px 52px 10px 10px",
             minHeight: 24,
             display: "flex",
+            flexWrap: "wrap",
+            gap: 4,
             alignItems: "center",
             justifyContent: "space-between",
           }}
         >
-          {/* model + thinking level read as one control cluster; both are live
-              per-session switches that used to require a trip to Settings */}
           <div
             style={{
               display: "flex",
               alignItems: "center",
               gap: 4,
               minWidth: 0,
-              overflow: "hidden",
+              flexWrap: "wrap",
+              maxWidth: "100%",
             }}
           >
-            <ModelPicker compact />
-            <ThinkingPicker compact />
+            {!imageComposer?.active && <>
+              <ModelPicker compact />
+              <ThinkingPicker compact />
+            </>}
+            {imageComposer && <ImageGenerationControls composer={imageComposer} disabled={readOnly || stopping} />}
           </div>
           {streaming ? (
             <div

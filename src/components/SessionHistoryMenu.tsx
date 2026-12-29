@@ -11,7 +11,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
 } from "@appica/ui-react/dropdown-menu";
-import { useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
+import { sessionDisplayName, useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
 import { getChatStore } from "@/lib/pi/chat";
 import { getPiStore } from "@/lib/pi/store";
 import { useUI } from "@/lib/store";
@@ -186,7 +186,7 @@ function HistoryRow({ s, active }: { s: ChatSessionMeta; active: boolean }) {
   });
   const t = useT();
 
-  const name = s.name.trim() || t("session.untitled");
+  const name = sessionDisplayName(s, t);
   const dot = failed
     ? "var(--danger)"
     : waiting

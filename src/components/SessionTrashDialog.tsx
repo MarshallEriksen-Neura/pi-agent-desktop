@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { Loader2, RotateCcw, Trash2, X } from "lucide-react";
-import { useSessions, type TrashedSessionMeta } from "@/lib/pi/sessions";
+import { sessionDisplayName, useSessions, type TrashedSessionMeta } from "@/lib/pi/sessions";
 import { useT } from "@/lib/i18n";
 import { useModalFocus } from "@/hooks/useModalFocus";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -158,7 +158,7 @@ export function SessionTrashDialog({ open, onClose }: { open: boolean; onClose: 
                 ) : (
                   sorted.map((session) => {
                     const busy = busyId === session.tombstoneId;
-                    const name = session.name || t("session.untitled");
+                    const name = sessionDisplayName(session, t);
                     return (
                       <div key={session.tombstoneId} style={ROW}>
                         <div style={{ minWidth: 0, flex: 1 }}>

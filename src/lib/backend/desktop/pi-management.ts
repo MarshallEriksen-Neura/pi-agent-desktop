@@ -160,8 +160,15 @@ function createLocalPort(
       ...globalCustom.directories.map((directory) => ({ directory, origin: "path" as const })),
       ...projectCustom.directories.map((directory) => ({ directory, origin: "path" as const })),
     ];
+    // A configured path can repeat a built-in root. Keep the managed row first.
+    const seen = new Set<string>();
     const skills = (await Promise.all(roots.map(({ directory, origin }) => scanDirectory(configuration, directory, origin))))
       .flat()
+      .filter(({ sourceRef }) => {
+        if (seen.has(sourceRef)) return false;
+        seen.add(sourceRef);
+        return true;
+      })
       .slice(0, 2048);
     const globalPackageLockPath = `${globalRoot}/npm/package-lock.json`;
     const projectPackageLockPath = projectSettingsRoot ? `${projectSettingsRoot}/npm/package-lock.json` : "";
@@ -203,10 +210,12 @@ function createLocalPort(
     };
   };
 
-  const requireState = async (expectedState: string): Promise<void> => {
-    if ((await inspect()).stateToken !== expectedState) {
+  const requireState = async (expectedState: string): Promise<PiManagementSnapshot> => {
+    const snapshot = await inspect();
+    if (snapshot.stateToken !== expectedState) {
       throw new Error("PI management state changed; refresh and try again");
     }
+    return snapshot;
   };
 
   const complete = async (result: { code: number; stdout: string; stderr: string }, halfDone = false): Promise<PiManagementMutationResult> => ({
@@ -248,7 +257,7 @@ function createLocalPort(
       return complete(await configuration.runPiCli([...args, "--approve"], projectRoot));
     },
     mutateSkill: async (request: SkillMutationRequest) => {
-      await requireState(request.expectedState);
+      const snapshot = await requireState(request.expectedState);
       if (request.operation === "install") {
         const source = safeSkillValue(request.source, "skill source");
         const names = request.skills.map((name) => safeSkillValue(name, "skill name"));
@@ -261,10 +270,18 @@ function createLocalPort(
         ], projectRoot));
       }
       if (request.operation === "remove") {
-        return complete(await configuration.runSkillsCli([
-          "remove", "--skill", safeSkillValue(request.name, "skill name"),
-          "--agent", "pi", ...skillsScopeArgs(request.scope), "-y",
-        ], projectRoot));
+        const matches = snapshot.skills.filter((skill) =>
+          skill.origin === request.scope && skill.name === request.name &&
+          (request.sourceRef === undefined || request.sourceRef === skill.sourceRef),
+        );
+        const settings = request.scope === "global" ? snapshot.globalSettings : snapshot.projectSettings;
+        const root = parent(settings.path) + "/skills";
+        const directory = matches.length === 1 ? parent(matches[0].sourceRef) : "";
+        if (!directory || parent(directory) !== root || (request.scope === "project" && !projectRoot)) {
+          throw new Error("invalidSkillPath");
+        }
+        await configuration.removeLocalSkill(request.scope, directory.slice(root.length + 1), projectRoot);
+        return complete({ code: 0, stdout: "", stderr: "" });
       }
       if (request.operation === "updateAll") {
         return complete(await configuration.runSkillsCli([

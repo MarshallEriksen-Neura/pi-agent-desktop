@@ -38,6 +38,23 @@ test("a new computer discovers the same Pi session through a different SSH alias
   assert.equal(second.executionBinding?.remoteTaskId, null);
 });
 
+test("unnamed SSH records do not displace recovered titles or revive legacy placeholders", () => {
+  const merge = (cached: ChatSessionMeta[], rows: RemoteSessionSummary[]) =>
+    mergeRemoteHistory(cached, rows, "server", "scope", profile("first"))[0];
+  const legacy = { ...session, name: "Pi session" };
+  const unnamed = merge([], [legacy]);
+  assert.equal(unnamed.name, "");
+  assert.equal(unnamed.preview, session.preview);
+  const recovered = { ...unnamed, name: "First question" };
+  assert.equal(merge([recovered], [legacy]).name, recovered.name);
+  assert.equal(merge([recovered], [{ ...session, name: "" }]).name, recovered.name);
+  assert.equal(merge([recovered], [session]).name, session.name);
+  assert.equal(merge([recovered], [{ ...legacy, nameSource: "metadata" }]).name, legacy.name);
+  const stale = { ...unnamed, name: legacy.name };
+  assert.equal(merge([stale], [legacy]).name, "");
+  assert.equal(merge([stale], []).name, "");
+});
+
 test("the server updates a legacy cached row and suppresses centrally trashed history", () => {
   const cached: ChatSessionMeta = {
     id: "local-cache-id",

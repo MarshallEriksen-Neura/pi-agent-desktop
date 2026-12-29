@@ -16,7 +16,7 @@ import type { ExecutionBinding } from "@/lib/backend/ports/execution-target";
 import { usePiManagement } from "@/lib/pi/management";
 /**
  * MCP servers — standalone Shuimò (水墨) ink-wash page.
- * Local and remote targets share the built-in Pi MCP editor.
+ * Local and remote targets share the Pi MCP server editor.
  */
 export default function McpSettingsPage() {
   const binding = useSessions((state) => state.executionBinding);
@@ -88,7 +88,7 @@ function McpSettingsContent({ store = useMcp, target }: { store?: typeof useMcp;
         >
           {t("mcp.section")}
         </motion.h1>
-        <p
+        {target && <p
           style={{
             margin: "0 0 6px",
             fontSize: 13,
@@ -96,8 +96,8 @@ function McpSettingsContent({ store = useMcp, target }: { store?: typeof useMcp;
             fontFamily: SANS,
           }}
         >
-          {target ? t("mcp.remoteEditSubtitle", { target }) : t("mcp.pageSubtitle")}
-        </p>
+          {target}
+        </p>}
         <McpPage store={store} />
       </div>
     </div>

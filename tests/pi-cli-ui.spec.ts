@@ -1,6 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildImageGenerationPrompt, normalizeImageGenerationOptions } from "../src/lib/pi/image-generation";
+import { buildImageGenerationPrompt, imageModelOptions, normalizeImageGenerationOptions } from "../src/lib/pi/image-generation";
+
+test("image menu intersects the catalog with current models and separates setup from registered images", () => {
+  const providers = {
+    novol: { models: [
+      { id: "gpt-image-2.5-sunburst" }, { id: "gpt-image-1" }, { id: "vision", input: ["image" as const] },
+      { id: "art", type: "image" as const }, { id: "gpt-image-3", type: "classifier" as const },
+    ] },
+    proxy: { models: [{ id: "gpt-image-2.5-sunburst" }] },
+    openrouter: { imageModelOverrides: { "vendor/art": {} } },
+  };
+  const runtime = [{ provider: "openrouter", id: "vendor/art" }, { provider: "openrouter", id: "google/painter" }];
+  const catalog = ["radius/gpt-image-1", "openrouter/vendor/art", "openrouter/google/painter", "openrouter/other"];
+  const options = imageModelOptions(providers, runtime, catalog, ["novol/gpt-image-2.5-sunburst", "openrouter/google/painter"]);
+  assert.deepEqual(options.map((m) => [m.ref, m.needsSetup]), [
+    ["novol/gpt-image-2.5-sunburst", true], ["novol/art", false],
+    ["openrouter/vendor/art", false], ["openrouter/google/painter", false],
+  ]);
+  assert.deepEqual(imageModelOptions(providers, [], [], ["gpt-image-1"]).filter((m) => m.needsSetup).map((m) => m.id), ["gpt-image-1"]);
+  assert.equal(imageModelOptions(providers, [], [], []).some((m) => m.id === "vision" || m.id === "gpt-image-3"), false);
+  assert.deepEqual(imageModelOptions({}, [], catalog), []);
+});
 
 test("image generation options match Pi codemode contract", () => {
   assert.deepEqual(normalizeImageGenerationOptions({ model: "  openrouter/paint ", aspectRatio: " 16:9 ", size: " 2K " }), {

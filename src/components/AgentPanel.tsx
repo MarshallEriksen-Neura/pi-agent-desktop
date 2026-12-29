@@ -18,7 +18,7 @@ import {
 } from "@/lib/shortcuts";
 import { useChat, getChatStore, type ChatMessage, type DeliveryMode } from "@/lib/pi/chat";
 import { usePi, getPiStore } from "@/lib/pi/store";
-import { useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
+import { sessionDisplayName, useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
 import { focusSession, useTaskContext } from "@/lib/pi/task-context";
 import { usePlanProgress } from "@/lib/pi/plan";
 import { useTurnChanges } from "@/lib/pi/turn";
@@ -27,14 +27,8 @@ import { useRemoteConversations } from "@/lib/remote-conversations/store";
 import { useSubagents } from "@/lib/pi/subagents";
 import { useExtUi } from "@/lib/pi/ext-ui";
 import { useT } from "@/lib/i18n";
-import { getPort } from "@/lib/backend/composition/container";
-import { piManagementTargetKey } from "@/lib/backend/ports/pi-management";
-import { providerModels, usePiModels } from "@/lib/pi/models";
-import {
-  IMAGE_ASPECT_RATIO_PRESETS,
-  IMAGE_SIZE_PRESETS,
-  buildImageGenerationPrompt,
-} from "@/lib/pi/image-generation";
+import { buildImageGenerationPrompt } from "@/lib/pi/image-generation";
+import { useImageComposer } from "./ImageGenerationControls";
 import { composeLongTextPrompt, isLongText } from "@/lib/long-text";
 import {
   filterSlashCommands,
@@ -59,6 +53,7 @@ import {
   ArrowUp,
   ArrowDown,
   ChevronRight,
+  Database,
   FileDiff,
   SquarePen,
   X,
@@ -109,28 +104,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const piCommands = usePi((s) => s.commands);
   const [draft, setDraft] = useState("");
   const stats = usePi((s) => s.stats);
-  const [draw, setDraw] = useState(false);
-  const [ratio, setRatio] = useState("");
-  const [size, setSize] = useState("");
-  const [painter, setPainter] = useState("");
-  const [catalog, setCatalog] = useState<string[]>([]);
-  const binding = useSessions((s) => s.executionBinding);
-  const target = binding.kind === "ssh" ? piManagementTargetKey(binding, null) : "local";
-  const custom = usePiModels((s) => s.targetKey === target ? s.data.providers : undefined);
-  const imageRefs = useMemo(() => Array.from(new Set([
-    ...Object.entries(custom ?? {}).flatMap(([provider, entry]) => providerModels(entry)
-      .filter((model) => model.type === "image").map((model) => provider + "/" + model.id)),
-    ...(target === "local" ? catalog : []),
-  ])), [custom, target, catalog]);
-  useEffect(() => { setDraw(false); setPainter(""); setCatalog([]); }, [taskId, target]);
-  useEffect(() => {
-    if (!draw || target !== "local") return;
-    let cancelled = false;
-    void getPort("piConfiguration").listImageModels?.().then((refs) => {
-      if (!cancelled) setCatalog(refs);
-    }).catch(() => { /* Manual entry and automatic discovery remain available. */ });
-    return () => { cancelled = true; };
-  }, [draw, target]);
+  const imageComposer = useImageComposer(taskId);
   const [longTextDraft, setLongTextDraft] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [isAtTop, setIsAtTop] = useState(true);
@@ -314,15 +288,15 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const submit = (alt = false) => {
     if (remoteReadOnly || stopping) return;
     const prompt = composeLongTextPrompt(longTextDraft, draft);
-    if (draw && !prompt && !attachments.length) return;
-    const text = draw
-      ? buildImageGenerationPrompt(prompt, { model: painter, aspectRatio: ratio, size }, attachments.map((data) => ({
+    if (imageComposer.blocked || (imageComposer.active && !prompt && !attachments.length)) return;
+    const text = imageComposer.active
+      ? buildImageGenerationPrompt(prompt, imageComposer.options, attachments.map((data) => ({
           type: "image" as const,
           data: data.split(",", 2)[1] ?? "",
           mimeType: data.match(/^data:([^;]+);/)?.[1] ?? "image/png",
         })))
       : prompt;
-    setDraw(false);
+    imageComposer.setActive(false);
     const images = attachments;
     if (!text && images.length === 0) return;
     setDraft("");
@@ -695,28 +669,6 @@ function LocalAgentPanel({ width }: { width?: number }) {
         {/* inline retry status — lives in the panel, not a bottom-fixed toast */}
         <div style={{ padding: "0 12px" }}>
           <RetryBanner />
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)" }}>
-            <button type="button" disabled={remoteReadOnly || stopping} aria-pressed={draw} onClick={() => setDraw(!draw)}
-              style={{ color: draw ? "var(--ink-accent)" : "inherit", fontWeight: draw ? 600 : 400 }}>
-              {draw ? "✓ " : "+ "}{t("agent.draw")}
-            </button>
-            {stats && <span style={{ marginLeft: "auto" }} title={t("agent.usageDetail", {
-              input: stats.tokens.input, output: stats.tokens.output, read: stats.tokens.cacheRead, write: stats.tokens.cacheWrite,
-            })}>{t("agent.usageTotal", { tokens: stats.tokens.total.toLocaleString(), cost: stats.cost.toFixed(4),
-              context: typeof stats.contextUsage?.percent === "number" ? stats.contextUsage.percent.toFixed(1) + "%" : "—" })}</span>}
-            {draw && <>
-              <span style={{ width: "100%" }}>{t("agent.drawHelp")}</span>
-              <input list="pi-image-models" value={painter} onChange={(e) => setPainter(e.target.value)} style={{ minWidth: 120, flex: 1 }}
-                aria-label={t("agent.drawModel")} placeholder={t("agent.drawModel")} />
-              <datalist id="pi-image-models">{imageRefs.map((ref) => <option key={ref} value={ref} />)}</datalist>
-              <input list="pi-image-ratios" value={ratio} onChange={(e) => setRatio(e.target.value)}
-                aria-label={t("agent.drawRatio")} placeholder={t("agent.drawRatio")} />
-              <datalist id="pi-image-ratios">{IMAGE_ASPECT_RATIO_PRESETS.map((v) => <option key={v} value={v} />)}</datalist>
-              <input list="pi-image-sizes" value={size} onChange={(e) => setSize(e.target.value)}
-                aria-label={t("agent.drawSize")} placeholder={t("agent.drawSize")} />
-              <datalist id="pi-image-sizes">{IMAGE_SIZE_PRESETS.map((v) => <option key={v} value={v} />)}</datalist>
-            </>}
-          </div>
           {withdrawn && <button type="button" disabled={remoteReadOnly} onClick={() => {
             setDraft((current) => [current, withdrawn].filter(Boolean).join("\n\n"));
             dismissWithdrawn();
@@ -725,6 +677,8 @@ function LocalAgentPanel({ width }: { width?: number }) {
           <ExtWidgets placement="aboveEditor" />
         </div>
         <ComposerInput
+          imageComposer={imageComposer}
+          stopping={stopping}
           draft={draft}
           setDraft={(value) => {
             setDraft(value);
@@ -747,6 +701,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
           onDeliveryChange={setDelivery}
           seamless={isEmpty}
         />
+        {stats && <SessionUsage stats={stats} />}
         {/* extension widgets pinned below the editor */}
         <div style={{ padding: "0 12px 8px" }}>
           <ExtWidgets placement="belowEditor" />
@@ -763,6 +718,147 @@ function LocalAgentPanel({ width }: { width?: number }) {
         style={{ flexBasis: 0, minHeight: 0 }}
       />
     </aside>
+  );
+}
+
+type SessionUsageStats = {
+  tokens: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    total: number;
+  };
+  cost: number;
+  contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null };
+};
+
+/**
+ * The composer keeps the summary quiet until it is relevant. Hovering the
+ * summary reveals the cache split in a small panel that opens upward, keeping
+ * the bottom edge of the chat usable while the composer is docked there.
+ */
+function SessionUsage({ stats }: { stats: SessionUsageStats }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const contextPercent = typeof stats.contextUsage?.percent === "number"
+    ? Math.max(0, Math.min(100, stats.contextUsage.percent))
+    : null;
+  const formatTokens = (value: number) => value.toLocaleString();
+  const summary = t("agent.usageTotal", {
+    tokens: formatTokens(stats.tokens.total),
+    cost: stats.cost.toFixed(4),
+    context: contextPercent === null ? "—" : `${contextPercent.toFixed(1)}%`,
+  });
+
+  return (
+    <div
+      style={{
+        position: "relative",
+        display: "flex",
+        justifyContent: "flex-end",
+        padding: "2px 12px 8px",
+      }}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) setOpen(false);
+      }}
+      onFocus={(event) => {
+        if (event.currentTarget.contains(event.target as Node)) setOpen(true);
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) setOpen(false);
+      }}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-label={t("agent.usageLabel")}
+        onClick={() => setOpen((current) => !current)}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 5,
+          minHeight: 24,
+          padding: "3px 8px",
+          border: "1px solid transparent",
+          borderRadius: 999,
+          background: open ? "var(--accent-muted)" : "transparent",
+          color: open ? "var(--accent)" : "var(--text-tertiary)",
+          cursor: "help",
+          fontFamily: "var(--font-mono)",
+          fontSize: 10,
+          lineHeight: 1.2,
+          transition: "background 0.16s ease, color 0.16s ease, border-color 0.16s ease",
+        }}
+      >
+        <Database size={12} strokeWidth={1.8} aria-hidden="true" />
+        <span>{summary}</span>
+        <span aria-hidden="true" style={{ fontSize: 11, opacity: 0.7 }}>{open ? "⌃" : "⌄"}</span>
+      </button>
+
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            role="dialog"
+            aria-label={t("agent.usageLabel")}
+            initial={{ opacity: 0, y: 5, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 4, scale: 0.98 }}
+            transition={{ duration: 0.14, ease: "easeOut" }}
+            style={{
+              position: "absolute",
+              right: 12,
+              bottom: "calc(100% - 2px)",
+              zIndex: 8,
+              width: 248,
+              padding: 12,
+              border: "1px solid var(--separator)",
+              borderRadius: 12,
+              background: "var(--material-thick)",
+              boxShadow: "var(--shadow-lg)",
+              backdropFilter: "blur(18px)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10, marginBottom: 10 }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>{t("agent.usageLabel")}</span>
+              <span style={{ color: "var(--text-tertiary)", fontFamily: "var(--font-mono)", fontSize: 10 }}>{t("agent.usageTotal", {
+                tokens: formatTokens(stats.tokens.total),
+                cost: stats.cost.toFixed(4),
+                context: contextPercent === null ? "—" : `${contextPercent.toFixed(1)}%`,
+              })}</span>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: "7px 12px", fontSize: 11 }}>
+              <UsageMetric label={t("agent.usageInput")} value={formatTokens(stats.tokens.input)} />
+              <UsageMetric label={t("agent.usageOutput")} value={formatTokens(stats.tokens.output)} />
+              <UsageMetric label={t("agent.usageCacheRead")} value={formatTokens(stats.tokens.cacheRead)} tone="var(--success)" />
+              <UsageMetric label={t("agent.usageCacheWrite")} value={formatTokens(stats.tokens.cacheWrite)} tone="var(--warning)" />
+            </div>
+            {contextPercent !== null && (
+              <div style={{ marginTop: 11, paddingTop: 9, borderTop: "1px solid var(--separator)" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, color: "var(--text-secondary)", fontSize: 10 }}>
+                  <span>{t("agent.usageContext")}</span>
+                  <span style={{ fontFamily: "var(--font-mono)" }}>{contextPercent.toFixed(1)}%</span>
+                </div>
+                <div style={{ height: 4, marginTop: 6, overflow: "hidden", borderRadius: 999, background: "var(--separator)" }}>
+                  <div style={{ width: `${contextPercent}%`, height: "100%", borderRadius: 999, background: "var(--accent)", transition: "width 0.2s ease" }} />
+                </div>
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function UsageMetric({ label, value, tone }: { label: string; value: string; tone?: string }) {
+  return (
+    <>
+      <span style={{ color: "var(--text-secondary)" }}>{label}</span>
+      <span style={{ color: tone ?? "var(--text-primary)", fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}>{value}</span>
+    </>
   );
 }
 
@@ -811,7 +907,7 @@ function BackgroundTaskPill({ session }: { session: ChatSessionMeta }) {
   const canAbort = !reconnecting && (control === undefined || control === "owned");
 
   if (!streaming && !piRunning && !waiting) return null;
-  const name = session.name.trim() || t("session.untitled");
+  const name = sessionDisplayName(session, t);
   const label = reconnecting
     ? t("remoteAgent.control.reconnect")
     : waiting

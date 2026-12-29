@@ -228,6 +228,9 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
   const file = scope === "global" ? mcp.global : mcp.project;
   const configPath = file.path || (mcp.remote ? t("mcp.remoteChecking") : scope === "global" ? "~/.pi/agent/mcp.json" : ".pi/mcp.json");
   const servers = useMemo(() => Object.entries(file.data?.mcpServers ?? {}), [file.data]);
+  const overridable = scope === "project" && !file.parseError
+    ? Object.keys(globals).filter((name) => !Object.hasOwn(file.data?.mcpServers ?? {}, name))
+    : [];
 
   useEffect(() => {
     if (!mcp.loaded) void mcp.load();
@@ -284,21 +287,6 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
         </button>
       </div>
 
-      {mcp.loaded && <PaperCard header={t("mcp.native")}>
-        <div style={{ padding: 12, display: "grid", gap: 10 }}>
-          {mcp.nativeEnabled === false && <div role="status">{t("mcp.nativeDisabled")}</div>}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            {t("mcp.autoCode")}
-            <InkSwitch checked={file.data?.autoEnableCodemode ?? mcp.global.data?.autoEnableCodemode ?? true}
-              onChange={(v) => mcp.setAutoCode(scope, v)} />
-          </div>
-          {scope === "project" && <label>{t("mcp.overrides")} <select value="" onChange={(e) => {
-            const name = e.target.value;
-            if (name) setEditing({ ...EMPTY_FORM, name, override: true, disabled: globals[name]?.enabled === false });
-          }}><option value="">—</option>{Object.keys(globals).filter((name) => !Object.hasOwn(file.data?.mcpServers ?? {}, name))
-            .map((name) => <option key={name}>{name}</option>)}</select></label>}
-        </div>
-      </PaperCard>}
       {/* servers card */}
       <PaperCard header={t("mcp.serverList")}>
         {file.migrationWarning && (
@@ -383,6 +371,19 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
             </div>
           ))
         )}
+        {overridable.length > 0 && <>
+          <RowDivider />
+          <label style={{ display: "flex", justifyContent: "space-between", padding: "12px 16px", fontSize: 13 }}>
+            {t("mcp.overrides")}
+            <select value="" disabled={mcp.busy} onChange={(event) => {
+              const name = event.target.value;
+              if (name) setEditing({ ...EMPTY_FORM, name, override: true, disabled: globals[name]?.enabled === false });
+            }}>
+              <option value="">—</option>
+              {overridable.map((name) => <option key={name}>{name}</option>)}
+            </select>
+          </label>
+        </>}
         <RowDivider />
         <motion.button
           type="button"
@@ -492,18 +493,6 @@ export function McpPage({ store = useMcp }: { store?: typeof useMcp }) {
           <ChevronRight size={14} style={{ color: INK.ink100, flexShrink: 0 }} />
         </motion.button>
       </PaperCard>
-
-      {/* footnote */}
-      <p
-        style={{
-          margin: "14px 16px 0",
-          fontSize: 12,
-          color: INK.ink300,
-          lineHeight: 1.6,
-        }}
-      >
-        {t(mcp.remote ? "mcp.remoteEditFootnote" : "mcp.nativeHint")}
-      </p>
 
       {importOpen && (
         <div style={{ marginBottom: 12 }}>

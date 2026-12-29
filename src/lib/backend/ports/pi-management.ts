@@ -53,7 +53,7 @@ export type SkillMutationRequest =
       skills: string[];
       expectedState: string;
     }
-  | { operation: "remove"; scope: PiManagementScope; name: string; expectedState: string }
+  | { operation: "remove"; scope: PiManagementScope; name: string; sourceRef?: string; expectedState: string }
   | { operation: "updateAll"; scope: PiManagementScope; expectedState: string }
   | {
       operation: "move";

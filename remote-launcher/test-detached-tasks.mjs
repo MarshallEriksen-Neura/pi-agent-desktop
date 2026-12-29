@@ -292,15 +292,17 @@ test("bundled Weixin questionnaire loads only for opted-in Pi sessions", { skip:
       'const path = process.argv[process.argv.indexOf("--extension") + 1];',
       'const loaded = process.argv.includes("--extension");',
       'const digest = loaded ? require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(path)).digest("hex") : null;',
-      'console.log(JSON.stringify({ loaded, digest, inheritedSource: !!process.env.PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE }));',
+      'const mcp = process.argv[process.argv.indexOf("-e") + 1];',
+      'console.log(JSON.stringify({ mcp, loaded, digest, inheritedSource: !!process.env.PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE }));',
       "",
     ].join("\n"), { mode: 0o700 });
     const base = { protocolVersion: 1, cwd: home, piExecutable };
     const regular = run(home, ["--run", encode(base)], options);
-    assert.deepEqual(regular, { loaded: false, digest: null, inheritedSource: false });
+    assert.deepEqual(regular, { mcp: "builtin:mcp", loaded: false, digest: null, inheritedSource: false });
     const configured = { ...base, weixinQuestionnaire: true };
     const attached = run(home, ["--run", encode(configured)], options);
     assert.deepEqual(attached, {
+      mcp: "builtin:mcp",
       loaded: true,
       digest: createHash("sha256").update(extension).digest("hex"),
       inheritedSource: false,

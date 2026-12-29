@@ -485,7 +485,9 @@ pub fn pi_start(
         ExecutionBinding::Local { target_id } => {
             let bin = binary.as_deref().unwrap_or("pi");
             let mut cmd = crate::pi_command::command(binary.as_deref())?;
-            cmd.args(["--mode", "rpc"]);
+            // Pi lets a loaded /mcp extension replace the built-in. Explicitly include
+            // the fallback for sessions after an adapter leaves -builtin:mcp behind.
+            cmd.args(["--mode", "rpc", "-e", "builtin:mcp"]);
             // A pin that no longer names a real transcript must not be handed to
             // `--session`: pi would create a session *at* that path rather than
             // resume one, so a stale row could overwrite the transcript it was

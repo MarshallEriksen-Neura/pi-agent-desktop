@@ -16,13 +16,13 @@ import {
   configureSessionDependenciesForTests,
   executionScopeKey,
   peekLatestSessionPath,
-  useSessions, flushActiveSession, type ChatSessionMeta,
+  useSessions, flushActiveSession, sessionDisplayName, type ChatSessionMeta,
 } from "../../src/lib/pi/sessions";
 import type { ExecutionBinding } from "../../src/lib/backend/ports/execution-target";
 import type { PiProcessStartOptions } from "../../src/lib/backend/ports/pi-process";
 import type { RemotePiProfilePort, RemoteTaskEnsureRequest } from "../../src/lib/backend/ports/remote-profiles";
 import type { RemoteSessionSummary, RemoteSessionsRequest } from "../../src/lib/backend/ports/remote-profiles";
-import { t } from "../../src/lib/i18n";
+import { makeT, t } from "../../src/lib/i18n";
 
 class StateProcess implements PiProcessPort {
   readonly sent: PiCommand[] = [];
@@ -349,13 +349,63 @@ test("new remote sessions mint their own task without changing historical task b
   }
 });
 
+test("SSH history shows a localized date until the first user message can be recovered", async () => {
+  const previous = useSessions.getState();
+  const binding = {
+    kind: "ssh" as const, profileId: "titles", profileRevision: 1, hostAlias: "host",
+    remoteCwd: "/srv/app", launcherProtocolVersion: 1, expectedServerId: "server",
+  };
+  const record = { id: "native-title", name: "Pi session", preview: "Assistant output", createdAt: 100, updatedAt: 200 };
+  const transcript = [
+    { type: "session", id: record.id, version: 3, cwd: binding.remoteCwd },
+    { type: "message", id: "m1", parentId: null, message: { role: "user", content: "检查历史记录" } },
+  ].map((row) => JSON.stringify(row)).join("\n") + "\n";
+  configureBrowserBackend({
+    createPiProcess: (taskId: string) => new StateProcess({}, taskId),
+    sessionRepository: { load: async () => [] },
+    remoteProfiles: {
+      remoteSessions: async (_id: string, _rev: number, request: RemoteSessionsRequest) => {
+        const reply = { ok: true, serverId: "server" };
+        if (request.operation === "sync") return { ...reply, changes: [record, { ...record, id: "trash", trashed: true }], removedIds: [] };
+        if (request.operation === "activate") throw new Error("sessionConflict");
+        if (request.operation === "read") return { ...reply, session: record, transcript };
+        throw new Error("unexpected operation");
+      },
+    },
+  } as unknown as BackendPorts);
+  useSessions.setState({
+    executionBinding: binding, projectRoot: "history", remoteServerId: "server",
+    remoteRecords: [], sessions: [], activeId: null, trashedSessions: [],
+  });
+  try {
+    const state = useSessions.getState();
+    await state.refreshRemoteHistory();
+    const row = useSessions.getState().sessions[0];
+    assert.equal(row.name, "");
+    assert.match(sessionDisplayName(row, makeT("zh")), /^会话 · .*\d/);
+    assert.match(sessionDisplayName(useSessions.getState().trashedSessions[0], makeT("en")), /^Chat · .*\d/);
+    assert.equal(sessionDisplayName({ ...row, authoritySessionId: null, preview: "" }, makeT("zh")), "新会话");
+    assert.equal(sessionDisplayName({ ...row, executionBinding: { kind: "local", targetId: "local" }, name: "Pi session" }, makeT("zh")), "Pi session");
+    await state.switchSession(row.id);
+    await state.refreshRemoteHistory();
+    assert.equal(useSessions.getState().sessions[0].name, "检查历史记录");
+    assert.equal(useSessions.getState().sessions[0].updatedAt, record.updatedAt);
+  } finally {
+    useSessions.setState(previous);
+    setActiveTaskId(previous.activeId);
+    clearChatStores();
+    resetPiClientForTests();
+    resetBackendContainerForTests();
+  }
+});
+
 test("remote history refreshes missing write versions before trash and restore without overwriting conflicts", async () => {
   const previous = useSessions.getState();
   const binding = {
     kind: "ssh" as const, profileId: "history", profileRevision: 1, hostAlias: "host",
     remoteCwd: "/srv/app", launcherProtocolVersion: 1, expectedServerId: "server",
   };
-  const legacy = { id: "first", name: "First", preview: "", createdAt: 1, updatedAt: 2 };
+  const legacy = { id: "first", name: "Pi session", preview: "", createdAt: 1, updatedAt: 2 };
   let remote: RemoteSessionSummary = { ...legacy, version: "a".repeat(64), metadataVersion: "b".repeat(64) };
   let legacyOnly = true;
   const writes: RemoteSessionsRequest[] = [];
@@ -391,6 +441,8 @@ test("remote history refreshes missing write versions before trash and restore w
     await state.refreshRemoteHistory();
     const first = useSessions.getState().sessions[0];
     assert.equal(first.remoteMetadataVersion, undefined);
+    assert.equal(first.name, "");
+    useSessions.setState({ sessions: [{ ...first, name: "Recovered from transcript" }] });
     legacyOnly = false;
     await state.deleteSession(first.id);
     await state.refreshRemoteHistory();

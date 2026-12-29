@@ -125,7 +125,7 @@ interface PiModelsStore {
   managementContext: ManagementContext | null;
   setRemoteEnabledModels: (scope: SettingsScope, models: string[] | null) => Promise<void>;
 
-  load: (binding?: ExecutionBinding, scope?: SettingsScope) => Promise<void>;
+  load: (binding?: ExecutionBinding, scope?: SettingsScope, options?: { readOnly?: boolean }) => Promise<void>;
   fillProviderThinking: (providerId: string, catalog: ThinkingCatalog) => Promise<void>;
   /**
    * Add (or replace, same provider+id) a model. If the provider already
@@ -249,7 +249,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
   pendingEnabledModels: null,
   managementContext: null,
 
-  load: async (binding, scope = "global") => {
+  load: async (binding, scope = "global", options) => {
     const previous = get();
     const generation = previous.generation + 1;
     const remote = binding?.kind === "ssh";
@@ -270,7 +270,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
         const managementContext: ManagementContext = { binding, projectRoot: null, targetKey,
           port: getPort("createPiManagement")(binding, null) };
         // The launcher selects the active agent directory. Never auto-edit a shadowed scope.
-        await ensureThinkingDefaults(binding);
+        if (!options?.readOnly) await ensureThinkingDefaults(binding);
         if (get().generation !== generation) return;
         const snapshot = await target.port.read(scope);
         if (get().generation !== generation) return;
@@ -278,7 +278,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
           remotePort: target.port, managementContext });
         return;
       }
-      await ensureThinkingDefaults(binding);
+      if (!options?.readOnly) await ensureThinkingDefaults(binding);
       if (get().generation !== generation) return;
       const raw = await getPort("piConfiguration").readSettings("models");
       if (get().generation !== generation) return;

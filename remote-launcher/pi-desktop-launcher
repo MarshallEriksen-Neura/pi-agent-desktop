@@ -44,7 +44,7 @@ if [ "$mode" = "--capabilities" ]; then
     printf '%s\n' 'capabilities_invalid_arguments' >&2
     exit 64
   fi
-  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":40,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
+  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":42,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
   exit 0
 fi
 
@@ -183,6 +183,15 @@ esac
 export PI_DESKTOP_LAUNCHER_SELF="$0"
 exec node -e 'eval(require("node:fs").readFileSync(3, "utf8"))' 3<<'__PI_DESKTOP_NODE__'
 const { spawn } = require("node:child_process");
+
+// As in pi_bridge, Pi gives a loaded /mcp extension priority over this fallback.
+function sessionArgs(payload) {
+  const args = ["--mode", "rpc", "-e", "builtin:mcp"];
+  if (typeof payload.resumePath === "string" && payload.resumePath.length > 0) {
+    args.push("--session", payload.resumePath);
+  }
+  return args;
+}
 
 function addWeixinQuestionnaire(enabled, args, parentDirectory) {
   const source = process.env.PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE;
@@ -3686,7 +3695,16 @@ function remoteSessionStore() {
     let nativeName = "";
     let firstUser = "";
     const records = parseLines(head, true);
-    if (stat.size > head.length) {
+    // Large system entries or a long first prompt may cross the head boundary.
+    // Retry from the last complete line, with a fixed per-file read limit.
+    let headEnd = head.length;
+    if (stat.size > headEnd && !records.some((entry) =>
+      entry?.type === "message" && entry.message?.role === "user")) {
+      const start = head.lastIndexOf(0x0a) + 1;
+      headEnd = Math.min(stat.size, 128 * 1024);
+      records.push(...parseLines(readBytes(fd, headEnd - start, start), false));
+    }
+    if (stat.size > headEnd) {
       const tailStart = Math.max(1, stat.size - 16 * 1024);
       records.push(...parseLines(readBytes(fd, stat.size - tailStart, tailStart), true));
     }
@@ -3702,6 +3720,7 @@ function remoteSessionStore() {
       if (!firstUser && entry.message.role === "user") firstUser = truncate(value, 60);
     }
     result.name = nativeName || firstUser;
+    if (result.name) result.nameSource = nativeName ? "native" : "prompt";
     return withMetadata(cwd, result);
   });
   const readMetadata = (cwd, id) => {
@@ -3723,7 +3742,11 @@ function remoteSessionStore() {
   const withMetadata = (cwd, entry) => {
     const state = readMetadata(cwd, entry.id);
     entry.metadataVersion = key(JSON.stringify([cwd, entry.id, state]));
-    entry.name = truncate(state.name, 120) || entry.name || "Pi session";
+    const title = truncate(state.name, 120);
+    if (title) {
+      entry.name = title;
+      entry.nameSource = "metadata";
+    }
     entry.updatedAt = Math.max(entry.updatedAt, state.updatedAt);
     if (state.deletedAt !== null) {
       entry.trashed = true;
@@ -3880,7 +3903,7 @@ function remoteSessionStore() {
   const runningSummary = (cwd, id, tasks) => {
     if (tasks?.length !== 1 || !tasks[0].attachable) return null;
     return withMetadata(cwd, {
-      id, name: "Pi session", preview: "",
+      id, name: "", preview: "",
       createdAt: tasks[0].createdAt, updatedAt: tasks[0].updatedAt,
     });
   };
@@ -4384,10 +4407,7 @@ function runLauncherMode() {
         ? error.message : "sessionStorageUnavailable";
       fail(code);
     }
-    const args = ["--mode", "rpc"];
-    if (typeof payload.resumePath === "string" && payload.resumePath.length > 0) {
-      args.push("--session", payload.resumePath);
-    }
+    const args = sessionArgs(payload);
     try {
       addWeixinQuestionnaire(payload.weixinQuestionnaire === true, args, require("node:os").tmpdir());
     } catch {
@@ -6059,10 +6079,7 @@ function runTaskMode() {
         ? error.message : "sessionStorageUnavailable";
       abort(code);
     }
-    const args = ["--mode", "rpc"];
-    if (typeof payload.resumePath === "string" && payload.resumePath.length > 0) {
-      args.push("--session", payload.resumePath);
-    }
+    const args = sessionArgs(payload);
     let child;
     try {
       addWeixinQuestionnaire(initial.weixinQuestionnaire === true, args, directory);

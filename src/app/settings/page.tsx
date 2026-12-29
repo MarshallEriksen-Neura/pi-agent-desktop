@@ -746,10 +746,22 @@ export default function PiSettingsPage() {
                     onChange={(v) => s.setPath(scope, "notices." + key, v)} />} />
               </div>
             ))}
-            {scope === "global" && <GroupRow title={t("settings.cacheWarming")} detail={t("settings.cacheWarmingHelp")}
-              trailing={<Segmented options={["off", "streaming", "idle"] as const} value={own.cacheWarming ?? "idle"}
-                labelOf={(v) => t(v === "off" ? "settings.offMode" : v === "streaming" ? "settings.activeMode" : "settings.idleMode")}
-                onChange={(v) => s.setKey(scope, "cacheWarming", v)} />} />}
+            {scope === "global" && (
+              <GroupRow
+                wrapTrailing
+                title={t("settings.cacheWarming")}
+                detail={t("settings.cacheWarmingHelp")}
+                trailing={
+                  <Segmented
+                    compact
+                    options={["off", "streaming", "idle"] as const}
+                    value={own.cacheWarming ?? "idle"}
+                    labelOf={(v) => t(v === "off" ? "settings.offMode" : v === "streaming" ? "settings.activeMode" : "settings.idleMode")}
+                    onChange={(v) => s.setKey(scope, "cacheWarming", v)}
+                  />
+                }
+              />
+            )}
           </InsetGroup>
 
           {/* thinking budgets — token budget per thinking level */}
@@ -1258,9 +1270,19 @@ export default function PiSettingsPage() {
             })()}
             <TextRow label={t("settings.toolNames")} value={JSON.stringify(own.defaultTools)}
               placeholder={'["+codemode"]'} onCommit={(v) => commitJson("defaultTools", v)} />
-            <GroupRow title={t("settings.codeMode")} trailing={<Segmented options={["on", "only"] as const}
-              value={effective.codemode?.mode ?? "on"} labelOf={(v) => t(v === "on" ? "settings.codeOn" : "settings.codeOnly")}
-              onChange={(v) => s.setPath(scope, "codemode.mode", v)} />} />
+            <GroupRow
+              wrapTrailing
+              title={t("settings.codeMode")}
+              trailing={
+                <Segmented
+                  compact
+                  options={["on", "only"] as const}
+                  value={effective.codemode?.mode ?? "on"}
+                  labelOf={(v) => t(v === "on" ? "settings.codeOn" : "settings.codeOnly")}
+                  onChange={(v) => s.setPath(scope, "codemode.mode", v)}
+                />
+              }
+            />
             <NumberRow label={t("settings.codeBudget")} value={num("codemode.inlineBudget")} min={0} placeholder="0"
               onCommit={(v) => s.setPath(scope, "codemode.inlineBudget", v)} />
           </InsetGroup>}
@@ -1358,8 +1380,18 @@ export default function PiSettingsPage() {
               dimmed={inherited("sessionDir")}
               onCommit={(v) => s.setKey(scope, "sessionDir", v)}
             />
-            <GroupRow title={t("settings.shareTarget")} trailing={<Segmented options={["auto", "gist", "radius"] as const}
-              value={effective.sessionShareDestination ?? "auto"} onChange={(v) => s.setKey(scope, "sessionShareDestination", v)} />} />
+            <GroupRow
+              wrapTrailing
+              title={t("settings.shareTarget")}
+              trailing={
+                <Segmented
+                  compact
+                  options={["auto", "gist", "radius"] as const}
+                  value={effective.sessionShareDestination ?? "auto"}
+                  onChange={(v) => s.setKey(scope, "sessionShareDestination", v)}
+                />
+              }
+            />
             {scope === "global" && <TextRow label={t("settings.commandArray")} detail={t("settings.updateWarn")}
               value={JSON.stringify(own.selfUpdateCommand)} placeholder={'["mise","use","-g","npm:{installSpec}"]'}
               onCommit={(v) => commitJson("selfUpdateCommand", v)} />}

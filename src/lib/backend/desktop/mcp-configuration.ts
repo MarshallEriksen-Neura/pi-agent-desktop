@@ -23,7 +23,6 @@ export function createDesktopRemoteMcpConfiguration(
       throw new Error(t(error instanceof RemotePiManagementError ? keys[error.code] ?? "mcp.remoteConfigFailed" : "mcp.remoteConfigFailed"));
     }
   };
-  const inspect = () => request<McpInspectionDto>({ operation: "inspectMcp" });
   return {
     inspectStatus: () => remotePiManagementRequest<McpInspectionDto>(binding, { operation: "inspectMcp" }, dependencies),
     readMcpConfig: (scope) => request<RemoteMcpFile>({ operation: "readMcpConfig", scope }),
@@ -31,7 +30,6 @@ export function createDesktopRemoteMcpConfiguration(
       if (!expectedState) throw new Error(t("mcp.remoteReloadBeforeSave"));
       return request<RemoteMcpFile>({ operation: "writeMcpConfig", scope, expectedState, content });
     },
-    readNativeEnabled: async () => (await inspect()).nativeEnabled ?? null,
     discoverMcpSources: () => request<McpDiscoverySourceDto[]>({ operation: "discoverMcpSources" }),
     // A remote directory must never be routed to the local OS.
     openMcpConfigDirectory: async () => { throw new Error(t("mcp.remoteDirectoryUnavailable")); },

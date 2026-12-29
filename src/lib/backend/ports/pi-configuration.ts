@@ -57,7 +57,8 @@ export interface PiConfigurationPort {
   discoverMcpSources(root?: string | null): Promise<McpDiscoverySourceDto[]>;
   fetchModels(config: ProviderConfig): Promise<string[]>;
   runPiCli(args: string[], cwd?: string | null): Promise<CliResultDto>;
-  /** `npx skills …` — skill install/remove/update, see src/lib/pi/skills-install.ts */
+  /** Remove a single child of Pi's own skills folder, preserving shared targets. */
+  removeLocalSkill(scope: SettingsScope, entry: string, root: string | null): Promise<void>;
   runSkillsCli(args: string[], cwd?: string | null): Promise<CliResultDto>;
   /**
    * skills.sh catalogue search. Native rather than `fetch` because the endpoint

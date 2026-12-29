@@ -62,18 +62,21 @@ test("SSH MCP port binds editor operations, carries snapshot tokens and never fa
   await assert.rejects(() => outdated.readMcpConfig("global"), /Update the remote launcher/);
 });
 
-test("local MCP reads official extension flags with project precedence and never runs the CLI", async () => {
+test("local MCP loads server files without inspecting or changing Pi extensions", async () => {
   const { localMcpConfiguration } = await import("../../src/lib/backend/ports/mcp-configuration");
-  let project: string[] = [];
+  const reads: string[] = [];
   const port = localMcpConfiguration({
-    readSettings: async (scope: string) => ({ path: "settings.json", exists: true, content: JSON.stringify({
-      packages: ["npm:unrelated"], extensions: scope === "global" ? ["-builtin:mcp"] : project,
-    }) }),
-    runPiCli: async () => assert.fail("must not install or run anything"),
+    readMcpConfig: async (scope: string) => {
+      reads.push(scope);
+      return { path: scope, exists: true, content: "{}" };
+    },
+    readSettings: async () => { reads.push("settings"); },
+    runPiCli: async () => { reads.push("cli"); },
   } as unknown as Parameters<typeof localMcpConfiguration>[0]);
-  assert.equal(await port.readNativeEnabled!(), false);
-  project = ["+builtin:mcp"];
-  assert.equal(await port.readNativeEnabled!(), true);
+  const store = createMcpStore(port);
+  await store.getState().load();
+  assert.equal(store.getState().lastError, null);
+  assert.deepEqual(reads, ["global", "project"]);
 });
 
 test("server switches only modify official enabled and preserve opaque config", async () => {
@@ -92,7 +95,7 @@ test("server switches only modify official enabled and preserve opaque config", 
 
 test("native MCP disable, project override and imported exclusions use native fields", async () => {
   const store = createMcpStore({
-    readMcpConfig: async (scope) => ({ path: scope, exists: true, content: '{"mcpServers":{"a":{"command":"node","exposure":"hidden"}}}' }),
+    readMcpConfig: async (scope) => ({ path: scope, exists: true, content: '{"autoEnableCodemode":false,"mcpServers":{"a":{"command":"node","exposure":"hidden"}}}' }),
     writeMcpConfig: async () => {},
     discoverMcpSources: async () => [{ id: "example", label: "example", scope: "global", path: "example", format: "json", supported: true, reason: null,
       content: '{"mcpServers":{"b":{"command":"never","enabled":false}}}' }],
@@ -105,7 +108,6 @@ test("native MCP disable, project override and imported exclusions use native fi
   await store.getState().importSource("global", "example", "skip");
   assert.deepEqual(store.getState().global.data?.mcpServers?.b, { command: "never", enabled: false });
   await store.getState().upsertServer("project", "b", { enabled: true, toolExposure: { "delete*": "hidden" } });
-  await store.getState().setAutoCode("project", false);
   assert.equal(store.getState().project.data?.autoEnableCodemode, false);
   assert.equal(store.getState().project.data?.mcpServers?.b.toolExposure?.["delete*"], "hidden");
 });
@@ -223,11 +225,6 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
       const request = args!.request as Record<string, unknown>;
       remoteOperations.push(request.operation);
       if (failNext) throw new Error("launcher-upgrade-required: pi-mcp-config-read-v1");
-      if (request.operation === "inspectMcp") {
-        const result = snapshot("remote");
-        if (target.remoteCwd.endsWith("project-b")) result.nativeEnabled = false;
-        return { ok: true, result } as T;
-      }
       const name = target.remoteCwd.endsWith("project-c") ? "server-c" : target.profileId === binding.profileId ? "stale-server-a" : "server-b";
       const file = { path: `${target.remoteCwd}/.pi/mcp.json`, exists: true, stateToken: token(1),
         content: JSON.stringify({ mcpServers: request.scope === "global" ? { [name]: { command: "node" } } : {} }) };
@@ -258,14 +255,12 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     await act(async () => finishOld.forEach((finish) => finish()));
     assert.equal(view.queryByText("stale-server-a"), null);
     assert.match(view.container.textContent ?? "", /remote-b/);
-    assert.ok(view.getByText("Pi built-in MCP"));
+    assert.equal(view.getAllByRole("switch").length, 1, "only the server has a switch");
     assert.ok(view.queryByRole("button", { name: "Install" }) === null);
-    assert.match(view.container.textContent ?? "", /-builtin:mcp/);
-    assert.doesNotMatch(view.container.textContent ?? "", /adapter/i);
-    assert.deepEqual(new Set(remoteOperations), new Set(["readMcpConfig", "inspectMcp"]));
+    assert.doesNotMatch(view.container.textContent ?? "", /adapter|builtin:mcp|built-in MCP|codemode/i);
+    assert.deepEqual(new Set(remoteOperations), new Set(["readMcpConfig"]));
     assert.ok(view.getByRole("button", { name: "Add server" }), "the original form editor remains available");
     assert.equal((view.getByRole("button", { name: /Open config folder/ }) as HTMLButtonElement).disabled, true);
-    assert.match(view.container.textContent ?? "", /Restart the remote Pi session/);
     assert.ok(view.container.querySelector("h1")?.style.fontFamily, "original page shell is retained");
     fireEvent.click(view.getByRole("button", { name: "Edit server" }));
     assert.equal((view.getByLabelText("Server name") as HTMLInputElement).value, "server-b");
@@ -277,6 +272,8 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     assert.equal((view.getByRole("button", { name: "Refresh" }) as HTMLButtonElement).disabled, true);
     fireEvent.click(view.getByRole("button", { name: "Project" }));
     assert.equal(view.queryByRole("textbox"), null, "scope switches cannot save an old editor into a different file");
+    assert.equal(view.queryByRole("switch"), null);
+    assert.ok(view.getByRole("combobox", { name: /Override a global server/ }));
     fireEvent.click(view.getByRole("button", { name: "Global" }));
     fireEvent.click(view.getByRole("button", { name: /Edit raw JSON/ }));
     const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
@@ -319,6 +316,14 @@ test("SSH MCP reuses the existing editor design, isolates old reads/saves and ma
     await waitFor(() => assert.match(view.getByRole("alert").textContent ?? "", /Update the remote launcher/));
     assert.equal(localCalls, 0);
     assert.equal(mcp.useMcp.getState().global, originalMcp.global);
+    await act(async () => {
+      mcp.useMcp.setState({ loaded: true, global: { ...originalMcp.global,
+        data: { autoEnableCodemode: true, mcpServers: { localServer: { command: "node" } } } } });
+      sessions.useSessions.setState({ executionBinding: { kind: "local", targetId: "local" } });
+    });
+    assert.ok(view.getByText("localServer"));
+    assert.equal(view.getAllByRole("switch").length, 1);
+    assert.doesNotMatch(view.container.textContent ?? "", /remote-b|adapter|builtin:mcp|built-in MCP|codemode/i);
   } finally {
     cleanup();
     sessions.useSessions.setState(originalSessions, true);

@@ -74,6 +74,7 @@ export interface RemoteProjectSummary {
 export interface RemoteSessionSummary {
   id: string;
   name: string;
+  nameSource?: "metadata" | "native" | "prompt";
   preview: string;
   createdAt: number;
   updatedAt: number;

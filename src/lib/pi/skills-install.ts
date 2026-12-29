@@ -1,11 +1,8 @@
 "use client";
 
 /**
- * Skill installation — pi has no skills subcommand of its own, so installing,
- * removing, updating and re-scoping skills all run through the upstream Skills
- * CLI (vercel-labs/skills). That CLI already targets exactly the directories
- * skills.ts scans (`~/.pi/agent/skills` globally, `<root>/.pi/skills` per
- * project), so a successful action plus a rescan is all the UI needs.
+ * The Skills CLI manages installs and updates. Local uninstall targets the
+ * scanned Pi directory entry because the CLI can keep shared installations.
  *
  * Discovery hits `https://skills.sh/api/search`, the same anonymous endpoint the
  * CLI's own `find` command uses. The documented `/api/v1/*` API is not an
@@ -18,6 +15,7 @@
 
 import { create } from "zustand";
 import { getPort } from "../backend/composition/container";
+import type { PiManagementSnapshot } from "../backend/ports/pi-management";
 import { cliError } from "./cli-error";
 import { usePiSettings } from "./settings";
 import { useSkills, type SkillInfo } from "./skills";
@@ -181,24 +179,25 @@ export function rankHits(hits: CatalogHit[], query: string): CatalogHit[] {
   });
 }
 
-/**
- * Re-read what is on disk and surface the restart prompt: pi loads skills when
- * a session starts, so an install is not live until it restarts.
- */
+function markChanged(scope: InstallScope, context: ManagementContext) {
+  usePiManagement.getState().markDirty(scope, context);
+  if (context.binding.kind === "local") usePiSettings.setState({ dirtyRestart: true });
+}
+
+/** A removal only needs a restart once the refreshed list confirms it. */
 async function settle(
-  snapshot: import("../backend/ports/pi-management").PiManagementSnapshot,
-  dirtyScope: InstallScope,
+  snapshot: PiManagementSnapshot,
+  dirtyScope: InstallScope | null,
   mutationContext: ManagementContext,
- ): Promise<boolean> {
+): Promise<boolean> {
   const state = usePiManagement.getState();
   const applied = state.applySnapshot(mutationContext.targetKey, snapshot);
-  state.markDirty(dirtyScope, mutationContext);
   if (!applied) return false;
+  if (dirtyScope) markChanged(dirtyScope, mutationContext);
   await useSkills.getState().scan();
   if (!isCurrentManagementTarget(mutationContext)) return false;
   await useSkillsInstall.getState().loadLocks();
-  if (mutationContext.binding.kind === "local") usePiSettings.setState({ dirtyRestart: true });
-  return true;
+  return isCurrentManagementTarget(mutationContext);
 }
 
 interface SkillsInstallStore {
@@ -384,7 +383,7 @@ export const useSkillsInstall = create<SkillsInstallStore>((set, get) => ({
   uninstall: async (skill) => {
     if (get().busy) return;
     if (skill.origin === "path") {
-      // Outside pi's own two directories, so `remove --agent pi` can't see it.
+      // A configured path can belong to another agent.
       set({ log: { ok: false, key: "skillsInstall.removePathScope" } });
       return;
     }
@@ -401,19 +400,42 @@ export const useSkillsInstall = create<SkillsInstallStore>((set, get) => ({
         operation: "remove",
         scope,
         name: skill.name,
+        ...(context.binding.kind === "local" ? { sourceRef: skill.file } : {}),
         expectedState: snapshot.stateToken,
       });
       if (!isCurrentManagementTarget(context)) return;
-      if (!(await settle(result.snapshot, scope, context))) return;
+      if (!(await settle(result.snapshot, null, context))) return;
       if (result.code !== 0) {
         throw new Error(cliError(result, `skills remove exited with ${result.code}`));
       }
+      const refreshed = usePiManagement.getState().snapshot;
+      if (!refreshed || refreshed.targetKey !== context.targetKey) {
+        set({ log: { ok: false, key: "skillsInstall.removeUnverified", params: { name: skill.name } } });
+        return;
+      }
+      if (refreshed.skills.some((item) => item.origin === scope && item.sourceRef === skill.file)) {
+        set({ log: { ok: false, key: "skillsInstall.removeStillPresent", params: { name: skill.name } } });
+        return;
+      }
+      markChanged(scope, context);
+      const otherSource = refreshed.skills.some((item) => item.name === skill.name);
       set({
-        log: { ok: true, key: "skillsInstall.removed", params: { name: skill.name } },
+        log: {
+          ok: true,
+          key: otherSource ? "skillsInstall.removedOtherSource" : "skillsInstall.removed",
+          params: { name: skill.name },
+        },
       });
     } catch (e) {
       if (isCurrentManagementTarget(context)) {
-        set({ log: { ok: false, key: "skillsInstall.removeFailed", params: { err: msg(e) } } });
+        const err = msg(e);
+        if (err === "skillStillPresent") {
+          set({ log: { ok: false, key: "skillsInstall.removeStillPresent", params: { name: skill.name } } });
+        } else if (err === "unsafeSkillRoot" || err === "invalidSkillPath" || err === "missingProjectRoot") {
+          set({ log: { ok: false, key: "skillsInstall.removeUnsafe", params: { name: skill.name } } });
+        } else {
+          set({ log: { ok: false, key: "skillsInstall.removeFailed", params: { err } } });
+        }
       }
     } finally {
       if (isCurrentManagementTarget(context)) set({ busy: null });

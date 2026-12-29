@@ -5,7 +5,10 @@ import { getChatStore, clearChatStore, clearChatStores, type ChatMessage } from 
 import { getPiStore, clearPiStore, clearPiStores } from "./store";
 import { getPiClient, disposeAllPiClients, disposePiClient } from "./client";
 import { prepareRemoteBinding } from "./remote-task-binding";
-import { mergeRemoteHistory, fetchRemoteHistory, remoteHistoryUnsupported, requestRemoteSessions } from "./remote-session-history";
+import {
+  cleanCachedRemoteName, fetchRemoteHistory, mergeRemoteHistory, remoteHistoryUnsupported,
+  remoteSessionName, requestRemoteSessions,
+} from "./remote-session-history";
 import {
   nativeSnapshotFromJsonl,
   sessionEntriesToChatMessages,
@@ -13,7 +16,7 @@ import {
 } from "./session-transcript";
 import { foldPlan, usePlan } from "./plan";
 import { useExtUi } from "./ext-ui";
-import { t } from "../i18n";
+import { t, type TFunc } from "../i18n";
 import type { GenerateTitleInput, SessionRepositoryPort, SessionScope } from "../backend/ports";
 import type { ExecutionBinding } from "../backend/ports/execution-target";
 import type { RemoteSessionSummary } from "../backend/ports/remote-profiles";
@@ -62,6 +65,8 @@ export interface ChatSessionMeta {
   source?: "cache" | "native";
   remoteServerId?: string;
   remoteBusy?: boolean;
+  /** Compare the original server title on legacy writes, even after recovering a local title. */
+  remoteCatalogName?: string;
   remoteMetadataVersion?: string;
   createdAt: number;
   updatedAt: number;
@@ -85,6 +90,19 @@ export interface TrashedSessionMeta {
   trashDirectory?: string | null;
   remoteServerId?: string;
   remoteMetadataVersion?: string;
+}
+
+/** A display fallback must never become a persisted name or suppress title recovery. */
+export function sessionDisplayName(session: ChatSessionMeta | TrashedSessionMeta, translate: TFunc): string {
+  const name = session.name.trim();
+  if (name) return name;
+  if (session.executionBinding?.kind === "ssh" && (session.authoritySessionId || session.sessionPath || session.preview)) {
+    const time = new Date(session.createdAt).toLocaleString(undefined, {
+      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+    });
+    return translate("session.untitledHistory", { time });
+  }
+  return translate("session.untitled");
 }
 
 interface SessionsStore {
@@ -256,7 +274,8 @@ async function backendList(
   binding: ExecutionBinding = LOCAL_EXECUTION_BINDING
 ): Promise<ChatSessionMeta[]> {
   const scope = { targetKey: executionTargetKey(binding), projectRoot: projectKey(projectRoot) };
-  return sessionDependencies().repository.list(scope);
+  const rows = await sessionDependencies().repository.list(scope);
+  return binding.kind === "ssh" ? rows.map(cleanCachedRemoteName) : rows;
 }
 
 /**
@@ -303,7 +322,8 @@ async function backendListTrash(
   binding: ExecutionBinding
 ): Promise<TrashedSessionMeta[]> {
   const scope = { targetKey: executionTargetKey(binding), projectRoot: projectKey(projectRoot) };
-  return sessionDependencies().repository.listTrash(scope);
+  const rows = await sessionDependencies().repository.listTrash(scope);
+  return binding.kind === "ssh" ? rows.map(cleanCachedRemoteName) : rows;
 }
 
 async function backendRestoreTrash(
@@ -465,6 +485,7 @@ async function flushSave(taskId?: string) {
     preview: derivePreview(messages),
     updatedAt: current.remoteMetadataVersion ? current.updatedAt : Date.now(),
   };
+  if (meta.name !== current.name) setSessionTitle(id, meta.name);
   useSessions.setState((s) => ({
     sessions: s.sessions
       .map((x) => (x.id === meta.id ? meta : x))
@@ -598,6 +619,7 @@ async function syncSessionPath(taskId: string): Promise<void> {
                   authoritySessionId,
                   source: "native",
                   remoteMetadataVersion: x.authoritySessionId === authoritySessionId ? x.remoteMetadataVersion : undefined,
+                  remoteCatalogName: x.authoritySessionId === authoritySessionId ? x.remoteCatalogName : undefined,
                   remoteServerId: x.executionBinding?.kind === "ssh" && authoritySessionId
                     ? useSessions.getState().remoteServerId ?? undefined
                     : undefined,
@@ -663,6 +685,7 @@ async function repaint(taskId: string): Promise<Error | null> {
     const messages = await backendLoad(meta);
     getChatStore(taskId).getState().load(messages);
     restorePlan(taskId, messages);
+    if (meta.executionBinding?.kind === "ssh") recoverRemoteTitle(taskId, messages);
     return null;
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error));
@@ -758,6 +781,16 @@ function remoteSessionRequest(
     : { ...scope, operation, expectedMetadataVersion });
 }
 
+function recoverRemoteTitle(id: string, messages: ChatMessage[]): void {
+  const state = useSessions.getState();
+  const current = state.sessions.find((row) => row.id === id);
+  if (!current || current.name || current.executionBinding?.kind !== "ssh") return;
+  const name = deriveName(messages);
+  if (!name) return;
+  setSessionTitle(id, name);
+  useSessions.setState({ sessions: state.sessions.map((row) => row === current ? { ...row, name } : row) });
+}
+
 async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
   const store = useSessions.getState();
   const previousId = store.activeId;
@@ -790,6 +823,7 @@ async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
           try {
             getChatStore(meta.id).getState().load(messages);
             restorePlan(meta.id, messages);
+            recoverRemoteTitle(meta.id, messages);
           } finally {
             restoringTasks.delete(meta.id);
           }
@@ -833,7 +867,9 @@ async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
       remoteTaskId: taskId ?? null,
       remoteTaskPending: false,
     };
-    const updated = { ...meta, sessionPath: resumePath ?? "", executionBinding };
+    const latest = useSessions.getState().sessions.find((row) => row.id === meta.id);
+    if (!latest) return;
+    const updated = { ...latest, sessionPath: resumePath ?? "", executionBinding };
     useSessions.setState((state) => ({
       executionBinding,
       sessions: state.sessions.map((session) => session.id === meta.id ? updated : session),
@@ -933,6 +969,7 @@ async function hydrateNativeTranscript(
       preview: derivePreview(messages),
       updatedAt: current.updatedAt,
     };
+    if (refreshed.name !== current.name) setSessionTitle(meta.id, refreshed.name);
     useSessions.setState((sessionsState) => ({
       sessions: sessionsState.sessions.map((session) =>
         session.id === meta.id ? refreshed : session
@@ -1187,6 +1224,7 @@ function remoteTrashRows(
     const prior = existing.get(row.id);
     return {
       ...row,
+      name: remoteSessionName(row),
       tombstoneId: prior?.remoteServerId === serverId ? prior.tombstoneId : nextRemoteTombstoneId--,
       sessionId: row.id,
       authoritySessionId: row.id,
@@ -1347,12 +1385,13 @@ async function mutateRemoteHistory(
   // version. Never replace an existing version: it guards against stale edits.
   if (!target.remoteMetadataVersion) {
     const epoch = catalogEpoch;
+    const expectedName = "deletedAt" in target ? target.name : target.remoteCatalogName ?? target.name;
     await refreshRemoteCatalog(true);
     if (!stillCurrent()) throw new Error("remoteSessionsTargetChanged");
     const row = useSessions.getState().remoteRecords?.find((item) => item.id === target.authoritySessionId);
     if (!row) throw new Error(t("session.remoteHistoryCachedOnly"));
     if (epoch !== catalogEpoch || !!row.trashed !== (operation === "restore") ||
-        row.name !== target.name || ("deletedAt" in target && (row.deletedAt ?? row.updatedAt) !== target.deletedAt)) {
+        remoteSessionName(row) !== expectedName || ("deletedAt" in target && (row.deletedAt ?? row.updatedAt) !== target.deletedAt)) {
       throw new Error(t("session.remoteMetadataConflict"));
     }
     if (!row.metadataVersion) throw new Error(t("session.remoteHistoryReadOnly"));
