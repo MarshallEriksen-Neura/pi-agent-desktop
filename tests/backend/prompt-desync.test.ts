@@ -25,6 +25,11 @@ import { resetPiStoreForTests, getPiStore } from "../../src/lib/pi/store";
 import { getChatStore, clearChatStores } from "../../src/lib/pi/chat";
 import { en } from "../../src/lib/i18n/en";
 import { useExtUi } from "../../src/lib/pi/ext-ui";
+import { initAgentBridge, destroyAgentBridge } from "../../src/lib/pi/agent-bridge";
+import { setActiveTaskId } from "../../src/lib/pi/task-context";
+import { useUI } from "../../src/lib/store";
+import { configureBrowserBackend, resetBackendContainerForTests, type BackendPorts } from "../../src/lib/backend/composition/container";
+import { mockPetWindowPort } from "../../src/lib/backend/mock/pet-window";
 
 const TASK = "default";
 
@@ -121,6 +126,37 @@ function teardown(): void {
   resetPiClientForTests();
   useExtUi.setState({ toasts: [] });
 }
+
+test("the composer follows the focused session while a background turn runs or fails", async () => {
+  const other = new ScriptedProcess();
+  configureBrowserBackend({ createPiProcess: () => other, petWindow: mockPetWindowPort } as unknown as BackendPorts);
+  const { process, chat } = setup();
+  try {
+    initAgentBridge();
+    getPiStore(TASK).setState({ status: "disconnected" });
+    await getPiStore(TASK).getState().connect();
+    process.emit({ type: "agent_start" });
+    assert.equal(useUI.getState().agentRunning, true);
+    setActiveTaskId("other");
+    assert.equal(useUI.getState().agentRunning, false);
+    assert.equal(chat.getState().streaming, true);
+    setActiveTaskId(TASK);
+    assert.equal(useUI.getState().agentRunning, true);
+    setActiveTaskId("other");
+    getChatStore("other").getState().init();
+    other.emit({ type: "agent_start" });
+    process.emit({ type: "message_update", assistantMessageEvent: { type: "error", reason: "error" } });
+    assert.equal(useUI.getState().agentRunning, true);
+    other.emit({ type: "agent_settled", aborted: true });
+    assert.equal(useUI.getState().agentRunning, false);
+  } finally {
+    destroyAgentBridge();
+    setActiveTaskId(TASK);
+    useUI.getState().endAgentRun();
+    teardown();
+    resetBackendContainerForTests();
+  }
+});
 
 test("a prompt names its streaming behavior so a stale mirror queues instead of failing", async () => {
   const { process, chat } = setup();

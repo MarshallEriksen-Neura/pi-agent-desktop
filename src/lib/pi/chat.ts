@@ -319,6 +319,9 @@ function dropLoadingRetries(
  */
 export function createChatStore(taskId: string) {
   const client = getPiClient(taskId);
+  const endFocusedRun = () => {
+    if (getActiveTaskId() === taskId) useUI.getState().endAgentRun();
+  };
   let unsubscribeExtUi: (() => void) | undefined;
   let seq = 0;
   const nid = () => `msg-${++seq}`;
@@ -567,7 +570,7 @@ export function createChatStore(taskId: string) {
           set(appendAssistantError(piRequestErrorText(error)));
         }
         reflectRequestFailure(error);
-        useUI.getState().endAgentRun();
+        endFocusedRun();
       } finally {
         if (promptWait === wait) promptWait = undefined;
       }
@@ -618,6 +621,8 @@ export function createChatStore(taskId: string) {
         set({ initialized: true });
         let activeRunStarted = false;
         let activeRunHadOutput = false;
+        // Intermediate messages and tool calls can end long before the run settles.
+        let replyReady = false;
 
         /**
          * Open (or keep) the assistant bubble that inbound content belongs to.
@@ -660,10 +665,14 @@ export function createChatStore(taskId: string) {
         client.on("agent_start", () => {
           promptActivityRevision += 1;
           activeRunStarted = true;
+          replyReady = false;
           activeRunHadOutput = false;
           set({ streaming: true });
         });
-        client.on("message_start", () => ensureAssistant());
+        client.on("message_start", () => {
+          replyReady = false;
+          ensureAssistant();
+        });
 
         // ── pi error / crash surfacing ──
         // Per the upstream RPC spec every *protocol* error arrives on stdout as a
@@ -695,7 +704,7 @@ export function createChatStore(taskId: string) {
             // The chat and the replay cursor form a checkpoint. Keep the
             // in-progress assistant bubble so subsequent deltas append to it.
             pendingStderr = "";
-            useUI.getState().endAgentRun();
+            endFocusedRun();
             piStore().setState({ status: "disconnected" });
             return;
           }
@@ -706,7 +715,7 @@ export function createChatStore(taskId: string) {
               queue: [],
               messages: state.messages.map((message) => message.streaming ? { ...message, streaming: false } : message),
             }));
-            useUI.getState().endAgentRun();
+            endFocusedRun();
             return;
           }
           const stderr = pendingStderr.trim();
@@ -724,7 +733,7 @@ export function createChatStore(taskId: string) {
             const hint = t("remoteAgent.target.statusUnknown");
             detail = detail ? `${detail}\n\n${hint}` : hint;
           }
-          useUI.getState().endAgentRun();
+          endFocusedRun();
           piStore().setState({ status: "disconnected" });
           set(appendAssistantError(summary, detail));
           pendingStderr = "";
@@ -799,7 +808,7 @@ export function createChatStore(taskId: string) {
                   : "";
             activeRunHadOutput = true;
             set(appendAssistantError(modelErrorSummary(reason), extra));
-            useUI.getState().endAgentRun();
+            endFocusedRun();
             return;
           }
 
@@ -810,7 +819,10 @@ export function createChatStore(taskId: string) {
             (ev.type === "text_end" || ev.type === "thinking_end") &&
             typeof ev.content === "string"
           ) {
-            if (ev.content.length > 0) activeRunHadOutput = true;
+            if (ev.content.length > 0) {
+              activeRunHadOutput = true;
+              replyReady = true;
+            }
             ensureAssistant();
             set((s) => ({
               messages: patchLastAssistant(s.messages, (m) =>
@@ -823,6 +835,7 @@ export function createChatStore(taskId: string) {
           }
 
           if (!ev.delta) return;
+          if (ev.type === "text_delta" || ev.type === "thinking_delta") replyReady = true;
           activeRunHadOutput = true;
           ensureAssistant();
           set((s) => ({
@@ -845,50 +858,22 @@ export function createChatStore(taskId: string) {
             if (!last?.isError) {
               set(appendAssistantError(providerError.summary, providerError.detail));
             }
-            useUI.getState().endAgentRun();
+            endFocusedRun();
             return;
           }
 
-          set((s) => {
-            const updated = patchLastAssistant(s.messages, (m) => ({
-              ...m,
-              streaming: false,
-            }));
-
-            // Send notification only for BACKGROUND tasks — a focused
-            // conversation is already on screen, so nudging would be noise.
-            const { notificationSettings } = useUI.getState();
-            if (notificationSettings.enabled && getActiveTaskId() !== taskId) {
-              // Find the last assistant message
-              for (let i = updated.length - 1; i >= 0; i--) {
-                if (updated[i].role === "assistant") {
-                  const msg = updated[i];
-                  const title = getSessionTitle(taskId).trim() || t("session.untitled");
-                  // Trimmed first: pi closes a thinking-only message with a bare
-                  // "\n\n", and an untrimmed slice of that is whitespace — truthy,
-                  // so it wins over the fallback body and the notification lands
-                  // blank.
-                  const body = msg.text.trim();
-                  const preview = body.slice(0, 60) + (body.length > 60 ? "…" : "");
-                  showNotification(t("agent.backgroundDoneTitle", { title }), {
-                    body: preview || t("agent.backgroundDoneBody"),
-                    onClick: () => {
-                      // Bring the window back and focus the task that finished.
-                      void restoreFromTray();
-                      focusSession(taskId);
-                    },
-                  });
-                  break;
-                }
-              }
-            }
-
-            return { messages: updated };
-          });
+          const snapshot = e.message as { stopReason?: string } | undefined;
+          if (snapshot?.stopReason === "aborted" || snapshot?.stopReason === "toolUse") {
+            replyReady = false;
+          }
+          set((s) => ({
+            messages: patchLastAssistant(s.messages, (m) => ({ ...m, streaming: false })),
+          }));
         });
 
         client.on("tool_execution_start", (e: PiEvent) => {
           if (e.type !== "tool_execution_start") return;
+          replyReady = false;
           activeRunHadOutput = true;
           ensureAssistant();
           set((s) => ({
@@ -928,8 +913,13 @@ export function createChatStore(taskId: string) {
 
         client.on("agent_settled", (e) => {
           const aborted = e.type === "agent_settled" && e.aborted;
-          const emptyTerminal = !aborted && !get().stopping &&
-            get().streaming && activeRunStarted && !activeRunHadOutput;
+          const { streaming, stopping, messages } = get();
+          const finished = !aborted && !stopping && streaming;
+          const emptyTerminal = finished && activeRunStarted && !activeRunHadOutput;
+          const last = messages[messages.length - 1];
+          const notify = finished && replyReady && last?.role === "assistant" &&
+            !last.isError && useUI.getState().notificationSettings.enabled;
+          replyReady = false;
           set((s) => {
             const common = {
               streaming: false,
@@ -952,6 +942,21 @@ export function createChatStore(taskId: string) {
           });
           activeRunStarted = false;
           activeRunHadOutput = false;
+
+          if (notify) {
+            const title = getSessionTitle(taskId).trim() || t("session.untitled");
+            const text = last.text.trim();
+            // Keep the native JSON payload valid if the cutoff falls inside an emoji.
+            const preview = text.length > 60 ? text.slice(0, 60).replace(/[\uD800-\uDBFF]$/, "") + "…" : text;
+            showNotification(t("agent.backgroundDoneTitle", { title }), {
+              notifyWhenVisible: true,
+              body: preview || t("agent.backgroundDoneBody"),
+              onClick: () => {
+                void restoreFromTray();
+                focusSession(taskId);
+              },
+            });
+          }
         });
 
         client.on("queue_update", (e: PiEvent) => {
@@ -979,6 +984,7 @@ export function createChatStore(taskId: string) {
         // overloaded / token limits) — `errorMessage` carries the upstream text.
         client.on("auto_retry_start", (e: PiEvent) => {
           if (e.type !== "auto_retry_start") return;
+          replyReady = false;
           const prev = get().activeRetries.get(RETRY_ID);
           const live = prev?.status === "loading" ? prev : undefined;
           // Retries are sequential, so they share one row. pi also restarts the
@@ -1073,7 +1079,7 @@ export function createChatStore(taskId: string) {
           // upstream error as soon as that transient status row is gone.
           if (!e.success && get().streaming) {
             set(appendAssistantError(t("retry.exhausted"), finalError));
-            useUI.getState().endAgentRun();
+            endFocusedRun();
           }
         });
       },

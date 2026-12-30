@@ -4,6 +4,7 @@ import { getBackendKind, getPort } from "../backend/composition/container";
 import type { ProviderSyncResult, RemoteProviderScope, RemoteProviderSyncPort } from "../backend/ports/remote-provider-sync";
 import { t } from "../i18n";
 import { useExtUi } from "./ext-ui";
+import { invalidateRemoteThinkingCheck } from "./auto-thinking";
 
 export const AUTO_PROVIDER_SYNC_STORAGE_KEY = "pi-desktop.remote-provider-auto-sync.v1";
 
@@ -128,6 +129,7 @@ export async function runAutomaticProviderSync(
       if (providerIds.length === 0) continue;
       try {
         const result = await port.applyAutomatic(profileId, providerIds, scope);
+        invalidateRemoteThinkingCheck();
         outcomes.push({ profileId, scope, providerIds, ok: true, result });
       } catch (error) {
         const code = error instanceof Error ? error.message.replace(/^Error:\s*/, "") : String(error);

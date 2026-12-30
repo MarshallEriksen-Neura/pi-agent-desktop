@@ -238,6 +238,76 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
       }, RETRY_DELAYS_MS[attempt]);
     };
 
+    let refreshSeq = 0;
+    const refresh = async (startup: boolean) => {
+      const session = sessionRevision;
+      const seq = ++refreshSeq;
+      const current = () => session === sessionRevision && seq === refreshSeq;
+      const snapshotSeq = pendingControl === null ? ++thinkingSnapshotSeq : null;
+      const levelAtStart = levelRevision;
+      const canApplyState = () => current() && snapshotSeq === thinkingSnapshotSeq;
+      const read = async <T,>(type: "get_state" | "get_available_models" | "get_commands" | "get_available_thinking_levels") => {
+        try {
+          const reply = await client.request<T>({ type }, REFRESH_TIMEOUT_MS);
+          if (reply.success) return { data: reply.data, error: null };
+          return { error: type + ": " + (reply.error ?? "failed") };
+        } catch (error) {
+          return { error: type + ": " + (error instanceof Error ? error.message : String(error)) };
+        }
+      };
+
+      // Publish the active model as soon as Pi answers, even when extensions
+      // are still registering commands or loading model capabilities.
+      const state = read<PiState>("get_state").then(({ data, error }) => {
+        if (canApplyState()) {
+          if (error) {
+            if (get().thinkingLevelsStatus !== "ready") {
+              set({ thinkingLevelsStatus: "error", thinkingLevelsError: error });
+            }
+          } else {
+            const model = data?.model ?? null;
+            const key = thinkingModelKey(model);
+            const patch: Partial<PiStore> = { currentModel: model };
+            if (levelAtStart === levelRevision && isThinkingLevel(data?.thinkingLevel)) {
+              patch.thinkingLevel = data.thinkingLevel;
+            }
+            if (get().thinkingLevelsModelKey !== key) {
+              patch.availableThinkingLevels = [];
+              patch.thinkingLevelsModelKey = key;
+              patch.thinkingLevelsStatus = "loading";
+              patch.thinkingLevelsError = null;
+            }
+            set(patch);
+          }
+        }
+        return error;
+      });
+      const models = read<{ models: PiModel[] }>("get_available_models").then(({ data, error }) => {
+        if (current()) set({ ...(data?.models ? { models: data.models } : {}), modelsError: error });
+      });
+      const levels = read<{ levels: ThinkingLevel[] }>("get_available_thinking_levels");
+      const commands = read<{ commands: PiCommandInfo[] }>("get_commands").then(({ data, error }) => {
+        if (current() && !error) set({ commands: data?.commands ?? [] });
+        return error;
+      });
+      const capabilities = Promise.all([state, levels]).then(([stateError, { data, error }]) => {
+        if (!stateError && canApplyState()) {
+          set({
+            ...(!error ? { availableThinkingLevels: data?.levels ?? [] } : {}),
+            thinkingLevelsStatus: error ? "error" : "ready",
+            thinkingLevelsError: error,
+          });
+        }
+        return error;
+      });
+      const details = Promise.all([state, commands, capabilities]).then((results) => {
+        if (canApplyState()) set({ lastError: results.filter(Boolean).join(" · ") || null });
+      });
+      // Explicit refresh callers await the complete snapshot. Startup can pin
+      // the session and recover its transcript while optional reads finish.
+      await Promise.all([state, models, startup ? undefined : details]);
+    };
+
     return {
       status: "disconnected",
       mock: isMockBackend(),
@@ -310,7 +380,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
               mock: isMockBackend(),
             }));
           }
-          await get().refresh();
+          await refresh(true);
           void refreshStats();
           scheduleRetry(0); // catch up if pi was still booting
         } catch (e) {
@@ -353,104 +423,7 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
         }
       },
 
-      refresh: async () => {
-        // A background refresh must not supersede a control's authoritative readback.
-        const session = sessionRevision;
-        const snapshotSeq = pendingControl === null ? ++thinkingSnapshotSeq : null;
-        const levelAtStart = levelRevision;
-        // allSettled, not all: these are independent queries, and
-        // `get_commands` is the slowest (it waits on extension registration). Under
-        // Promise.all a single slow reply discarded the model list and the current
-        // model with it, which is what left the composer showing "no models
-        // configured" against a perfectly healthy pi.
-        const [models, state, commands, thinkingLevels] = await Promise.allSettled([
-          client.request<{ models: PiModel[] }>(
-            { type: "get_available_models" },
-            REFRESH_TIMEOUT_MS
-          ),
-          client.request<PiState>({ type: "get_state" }, REFRESH_TIMEOUT_MS),
-          client.request<{ commands: PiCommandInfo[] }>(
-            { type: "get_commands" },
-            REFRESH_TIMEOUT_MS
-          ),
-          client.request<{ levels: ThinkingLevel[] }>(
-            { type: "get_available_thinking_levels" },
-            REFRESH_TIMEOUT_MS
-          ),
-        ]);
-
-        if (session !== sessionRevision) return;
-        const patch: Partial<PiStore> = {};
-        const errors: string[] = [];
-        let modelsError: string | null = null;
-
-        const failure = (label: string, r: PromiseSettledResult<{ success: boolean; error?: string }>) => {
-          if (r.status === "rejected") {
-            return `${label}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`;
-          }
-          if (!r.value.success) {
-            return `${label}: ${r.value.error ?? "failed"}`;
-          }
-          return null;
-        };
-
-        // Only overwrite on success — a failed query must not blank state that a
-        // previous refresh already populated.
-        const modelFailure = failure("get_available_models", models);
-        if (models.status === "fulfilled" && !modelFailure) {
-          const list = models.value.data?.models;
-          if (list && list.length > 0) patch.models = list;
-          else if (list) patch.models = [];
-        } else {
-          modelsError = modelFailure;
-        }
-        const stateFailure = failure("get_state", state);
-        let stateModelKey: string | null | undefined;
-        const canCommitThinkingSnapshot = snapshotSeq === thinkingSnapshotSeq;
-        if (stateFailure) {
-          errors.push(stateFailure);
-          if (canCommitThinkingSnapshot && get().thinkingLevelsStatus !== "ready") {
-            patch.thinkingLevelsStatus = "error";
-            patch.thinkingLevelsError = stateFailure;
-          }
-        } else if (state.status === "fulfilled" && canCommitThinkingSnapshot) {
-          const piState = state.value.data;
-          const stateModel = piState?.model ?? null;
-          stateModelKey = thinkingModelKey(stateModel);
-          patch.currentModel = stateModel;
-          if (levelAtStart === levelRevision && isThinkingLevel(piState?.thinkingLevel)) {
-            patch.thinkingLevel = piState.thinkingLevel;
-          }
-        }
-        const commandsFailure = failure("get_commands", commands);
-        if (commandsFailure) errors.push(commandsFailure);
-        else if (commands.status === "fulfilled") {
-          patch.commands = commands.value.data?.commands ?? [];
-        }
-        const levelsFailure = failure("get_available_thinking_levels", thinkingLevels);
-        if (levelsFailure) errors.push(levelsFailure);
-        if (stateModelKey !== undefined && canCommitThinkingSnapshot) {
-          if (thinkingLevels.status === "fulfilled" && !levelsFailure) {
-            patch.availableThinkingLevels = thinkingLevels.value.data?.levels ?? [];
-            patch.thinkingLevelsModelKey = stateModelKey;
-            patch.thinkingLevelsStatus = "ready";
-            patch.thinkingLevelsError = null;
-          } else {
-            if (get().thinkingLevelsModelKey !== stateModelKey) {
-              patch.availableThinkingLevels = [];
-            }
-            patch.thinkingLevelsModelKey = stateModelKey;
-            patch.thinkingLevelsStatus = "error";
-            patch.thinkingLevelsError = levelsFailure;
-          }
-        }
-
-        set({
-          ...patch,
-          modelsError,
-          lastError: errors.length > 0 ? errors.join(" · ") : null,
-        });
-      },
+      refresh: () => refresh(false),
 
       setModel: async (m) => {
         const requestSeq = ++modelChangeSeq;

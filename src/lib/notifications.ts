@@ -1,12 +1,7 @@
 "use client";
 
-/**
- * OS notification wrapper for Pi Desktop.
- *
- * OS notification wrapper for Pi Desktop.
- */
-
 import { getPort } from "./backend/composition/container";
+import type { ShowNotificationInput } from "./backend/ports/notification";
 
 export type NotificationPermissionState =
   | "granted"
@@ -42,23 +37,10 @@ export async function refreshNotificationPermission(): Promise<NotificationPermi
   return getPort("notification").refreshPermission();
 }
 
-interface ShowNotificationOptions {
-  /** Notification body text */
-  body: string;
-  /** Optional callback when the notification is clicked */
-  onClick?: () => void;
-}
-
-/**
- * Show an OS notification if the window is hidden.
- *
- * Browser path: gated on `document.visibilityState`. Tauri path: also treats a
- * window hidden into the tray or minimized as "not visible", because webview
- * document visibility is not reliably updated by a native `hide()`.
- */
+/** Show an OS notification. By default, only alert while the window is hidden. */
 export function showNotification(
   title: string,
-  options: ShowNotificationOptions
+  options: Omit<ShowNotificationInput, "title">
 ): void {
   if (typeof window === "undefined") return;
   getPort("notification").show({ title, ...options });

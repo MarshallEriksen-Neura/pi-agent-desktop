@@ -37,6 +37,7 @@ class ThinkingProcess implements PiProcessPort {
   readonly controlLog: string[] = [];
   nextLevelsDelayMs = 0;
   holdNextLevels: { started: () => void; release: Promise<void> } | null = null;
+  holdCommands: Promise<void> | null = null;
   failNextLevels = false;
   ignoreNextModelWrite = false;
   private line: ((line: string) => void) | null = null;
@@ -82,6 +83,7 @@ class ThinkingProcess implements PiProcessPort {
 
   async send(raw: PiCommand): Promise<void> {
     const command = raw as PiCommand & { id?: string };
+    if (command.type === "get_commands" && this.holdCommands) await this.holdCommands;
     if (command.type === "set_model" || command.type === "set_thinking_level") {
       this.activeControlWrites++;
       this.maxConcurrentControlWrites = Math.max(
@@ -188,6 +190,37 @@ function installMemoryStorage(): { values: Map<string, string>; restore: () => v
     },
   };
 }
+
+test("a resumed session shows its model before slow commands and thinking levels", { timeout: 3000 }, async () => {
+  const process = new ThinkingProcess();
+  const started = deferredSignal();
+  const levels = deferredSignal();
+  const commands = deferredSignal();
+  process.holdNextLevels = { started: started.resolve, release: levels.promise };
+  process.holdCommands = commands.promise;
+  configurePiClientForTests(process);
+  const store = getPiStore(TASK);
+  let connected = false;
+  const connecting = store.getState().connect({ resumePath: "saved.jsonl" }).then(() => { connected = true; });
+  try {
+    await started.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(store.getState().currentModel, MODELS[0]);
+    assert.deepEqual(store.getState().models, MODELS);
+    assert.equal(connected, true, "session recovery need not wait on optional RPCs");
+    levels.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(store.getState().thinkingLevelsStatus, "ready");
+    await store.getState().setModel(MODELS[1]);
+  } finally {
+    levels.resolve();
+    commands.resolve();
+    await connecting;
+    resetPiStoreForTests();
+    resetPiClientForTests();
+  }
+  assert.deepEqual(store.getState().currentModel, MODELS[1]);
+});
 
 test("thinking controls serialize writes and adopt Pi's effective model capabilities", { timeout: 3000 }, async () => {
   const storage = installMemoryStorage();

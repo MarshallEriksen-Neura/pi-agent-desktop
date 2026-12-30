@@ -1,6 +1,6 @@
 {
   "name": "pi-desktop",
-  "version": "0.18.12",
+  "version": "0.18.13",
   "private": true,
   "description": "Pi Coding Agent — iOS-inspired desktop client",
   "repository": {

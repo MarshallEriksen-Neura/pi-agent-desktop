@@ -98,9 +98,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const piStatus = usePi((s) => s.status);
   const taskId = useTaskContext((s) => s.activeTaskId);
   const control = useRemoteTaskControl((s) => s.tasks[taskId]);
-  const detached = useSessions((s) => s.executionBinding.kind === "ssh" && !!s.executionBinding.remoteTaskId);
+  const remote = useSessions((s) => s.executionBinding.kind === "ssh");
+  // Keep the draft editable during SSH startup. Sending before the transport
+  // exists would clear the draft and immediately fail with piUnavailable.
   const remoteReadOnly = (control !== undefined && control !== "owned")
-    || (detached && (piStatus === "disconnected" || piStatus === "connecting"));
+    || (remote && (piStatus === "disconnected" || piStatus === "connecting"));
   const piCommands = usePi((s) => s.commands);
   const [draft, setDraft] = useState("");
   const stats = usePi((s) => s.stats);
@@ -691,6 +693,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
           streaming={streaming}
           retrying={retrying}
           busy={busy}
+          connecting={remote && piStatus === "connecting"}
           readOnly={remoteReadOnly}
           onSubmit={submit}
           onAbort={abort}

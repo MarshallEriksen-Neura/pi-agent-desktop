@@ -9,6 +9,16 @@ type Generated = { reasoning?: true; thinkingLevelMap?: ThinkingLevelMap; compat
 type History = Record<string, Generated | false>;
 type Edit = Extract<ModelConfigurationChange, { kind: "model.edit" }>;
 const pending = new Map<string, Promise<boolean>>();
+// Keep only the last verified target and catalog identity. Pi still loads the
+// actual models on every start. External edits get reconciled on the next check.
+const REMOTE_CHECK_TTL_MS = 60_000;
+let lastCheck: { key: string; catalog: Promise<ThinkingCatalog | null>; expires: number } | undefined;
+let editRevision = 0;
+
+export function invalidateRemoteThinkingCheck() {
+  ++editRevision;
+  lastCheck = undefined;
+}
 
 // Bound read latency before launching a session. Never abandon an in-progress write.
 async function readBeforeStart<T>(read: Promise<T>): Promise<T> {
@@ -151,7 +161,7 @@ export function rememberThinkingImport(binding: ExecutionBinding, scope: string,
   writeHistory(key, history);
 }
 
-async function sync(binding: ExecutionBinding): Promise<boolean> {
+async function sync(binding: ExecutionBinding, targetKey: string): Promise<boolean> {
   const config = getPort("piConfiguration");
   if (!config.listThinkingModels) return false;
   if (binding.kind === "local") {
@@ -173,9 +183,12 @@ async function sync(binding: ExecutionBinding): Promise<boolean> {
     writeHistory(key, history);
     return changes.length > 0;
   }
+  const lookup = loadThinkingCatalog(config);
+  if (lastCheck?.key === targetKey && lastCheck.catalog === lookup && lastCheck.expires > Date.now()) return false;
+  const revision = editRevision;
   const target = getPort("createModelConfiguration")(binding);
   if (target.kind !== "ssh" || !target.port.readActiveThinking || !target.port.writeActiveThinking) return false;
-  const [catalog, snapshot] = await readBeforeStart(Promise.all([loadThinkingCatalog(config), target.port.readActiveThinking()]));
+  const [catalog, snapshot] = await readBeforeStart(Promise.all([lookup, target.port.readActiveThinking()]));
   if (!catalog) return false;
   const key = historyKey(binding, snapshot.scope, "");
   const previous = readHistory(key);
@@ -207,16 +220,20 @@ async function sync(binding: ExecutionBinding): Promise<boolean> {
   }
   if (batch.length) await target.port.writeActiveThinking(snapshot.scope, current.stateToken, batch);
   writeHistory(key, history);
+  if (revision === editRevision) {
+    lastCheck = { key: targetKey, catalog: lookup, expires: Date.now() + REMOTE_CHECK_TTL_MS };
+  }
   return changes.length > 0;
 }
 
 /** An unavailable catalog, old launcher, or concurrent edit must never prevent chat startup. */
 export function ensureThinkingDefaults(binding: ExecutionBinding = { kind: "local", targetId: "local" }): Promise<boolean> {
   if (getBackendKind() === "unconfigured") return Promise.resolve(false);
-  const key = binding.kind === "local" ? "local" : JSON.stringify([binding.profileId, binding.profileRevision, binding.remoteCwd, binding.expectedServerId]);
+  const key = binding.kind === "local" ? "local" : JSON.stringify([binding.profileId, binding.profileRevision,
+    binding.hostAlias, binding.launcherProtocolVersion, binding.remoteCwd, binding.expectedServerId]);
   const running = pending.get(key);
   if (running) return running;
-  const operation = sync(binding).catch(() => {
+  const operation = sync(binding, key).catch(() => {
     console.warn("Pi thinking defaults were not applied. Will retry on the next start.");
     return false;
   }).finally(() => { pending.delete(key); });

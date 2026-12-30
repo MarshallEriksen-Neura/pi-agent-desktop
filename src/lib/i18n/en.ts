@@ -220,6 +220,7 @@ export const en = {
   "agent.statusLine": "Pi is {status}",
   "agent.emptyTitle": "Coding Agent",
   "agent.composerBusy": "Pi is working…",
+  "agent.composerConnecting": "Connecting to remote Pi… You can type now.",
   "agent.composerIdle": "Ask Pi to code… ⏎",
   "agent.composerSteer": "Interrupt Pi mid-turn… ⌘⏎",
   "agent.composerQueue": "Queue for after this turn… ⌘⏎",
@@ -279,7 +280,7 @@ export const en = {
   // line carries pi's reason (compaction busy / no model / auth).
   "agent.promptRefused": "Pi declined the message, so it was not sent and no turn started",
   "agent.backgroundDoneTitle": "{title} finished",
-  "agent.backgroundDoneBody": "Tap to view the result",
+  "agent.backgroundDoneBody": "Task complete. View the result in Pi.",
   "agent.backgroundWorking": "working",
   "agent.backgroundWaiting": "needs your input",
   "agent.piExited": "Pi process exited (code {code}) — the run was interrupted.",
@@ -1310,7 +1311,8 @@ export const en = {
   "settings.resetAppearanceDetail":
     "Clear custom colors, background image, CSS and text size",
   "settings.notifications": "Desktop Notifications",
-  "settings.notificationsDetail": "Show OS notifications when messages complete while window is hidden",
+  "settings.notifications.taskCompletion": "AI task completion alerts",
+  "settings.notificationsDetail": "Show the conversation title and a reply preview when a task finishes, even while Pi is open. Turning this off disables all desktop notifications.",
   "settings.notifications.granted": "Enabled",
   "settings.notifications.prompt": "Tap to enable",
   "settings.notifications.denied":
@@ -1992,7 +1994,6 @@ export const en = {
   "ctx.newFolderPlaceholder": "folder name…",
 
   // pet notification reminders
-  "pet.notif.taskComplete": "Pi finished — ready for review",
   "pet.notif.needsInput": "Pi needs your input",
   "pet.notif.taskFailed": "Pi task failed",
 

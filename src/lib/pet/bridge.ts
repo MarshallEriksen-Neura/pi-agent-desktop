@@ -255,49 +255,17 @@ function syncStateToWindow() {
       }, 1000);
     });
 
-  // Fire an OS notification when the pet transitions to a terminal
-  // state (review / waiting / failed) while the main window is hidden.
-  // Passes the raw body so firePetNotification keeps its own per-state
-  // wording ("Ready for review" etc.) instead of the terser bubble fallback.
+  // Chat owns completion alerts for every task, including the focused one.
   firePetNotification(effective.state, effective.body);
 }
 
-/**
- * Fire an OS notification when the pet transitions to a terminal state
- * (review / waiting / failed) and the main window is hidden. Respects
- * the user's notification-settings toggle.
- */
 function firePetNotification(state: PetState, body?: string) {
-  // Only notify for terminal-ish states
-  if (state !== "review" && state !== "waiting" && state !== "failed") return;
-
-  // Respect the user's notification setting
-  const { notificationSettings } = useUI.getState();
-  if (!notificationSettings.enabled) return;
-
-  // Only show when the window is hidden (same pattern as chat.ts)
+  if (state !== "waiting" && state !== "failed") return;
+  if (!useUI.getState().notificationSettings.enabled) return;
   if (typeof document !== "undefined" && document.visibilityState !== "hidden") return;
 
-  let title: string;
-  let notifBody: string;
-
-  switch (state) {
-    case "review":
-      title = t("pet.notif.taskComplete");
-      notifBody = body ?? "Ready for review";
-      break;
-    case "waiting":
-      title = t("pet.notif.needsInput");
-      notifBody = body ?? "Needs approval";
-      break;
-    case "failed":
-      title = t("pet.notif.taskFailed");
-      notifBody = body ?? "Blocked";
-      break;
-    default:
-      return;
-  }
-
+  const title = t(state === "waiting" ? "pet.notif.needsInput" : "pet.notif.taskFailed");
+  const notifBody = body || title;
   showNotification(title, {
     body: notifBody.slice(0, 120),
     onClick: () => {

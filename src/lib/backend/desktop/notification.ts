@@ -4,11 +4,19 @@ import type {
   ShowNotificationInput,
 } from "../ports/notification";
 import type { NotificationPermissionState } from "../../notifications";
+import { desktopInvoke } from "./invoke";
 import { desktopWindowPort } from "./window";
 
 let cached: NotificationPermissionState = "default";
 let lastClickHandler: (() => void) | null = null;
 let actionListenerAttached = false;
+
+// In plugin 2.2.3 the Windows init script starts each webview with a denied
+// Notification.permission cache. Ask the native plugin even after a restart.
+async function readPermission(): Promise<NotificationPermissionState> {
+  const granted = await desktopInvoke<boolean | null>("plugin:notification|is_permission_granted");
+  return granted === true ? "granted" : granted === false ? "denied" : "default";
+}
 
 async function attachActionListener() {
   if (actionListenerAttached) return;
@@ -39,12 +47,10 @@ async function isWindowObscured(): Promise<boolean> {
 export const desktopNotificationPort = {
   requestPermission: async () => {
     try {
-      if (await notification.isPermissionGranted()) {
-        cached = "granted";
-        return true;
-      }
+      cached = await readPermission();
+      if (cached === "granted") return true;
       const permission = await notification.requestPermission();
-      cached = permission === "granted" ? "granted" : "denied";
+      cached = permission;
       return cached === "granted";
     } catch (err) {
       console.warn("Notification permission request failed:", err);
@@ -55,7 +61,7 @@ export const desktopNotificationPort = {
   getPermission: () => cached,
   refreshPermission: async () => {
     try {
-      cached = (await notification.isPermissionGranted()) ? "granted" : "default";
+      cached = await readPermission();
     } catch (err) {
       console.warn("Notification permission check failed:", err);
       cached = "unsupported";
@@ -64,16 +70,15 @@ export const desktopNotificationPort = {
   },
   show: (input: ShowNotificationInput) => {
     void (async () => {
-      if (!(await isWindowObscured())) return;
+      if (!input.notifyWhenVisible && !(await isWindowObscured())) return;
       try {
-        if (!(await notification.isPermissionGranted())) {
-          cached = "default";
-          return;
-        }
-        cached = "granted";
+        cached = await readPermission();
+        if (cached !== "granted") return;
         lastClickHandler = input.onClick ?? null;
-        if (input.onClick) await attachActionListener();
-        notification.sendNotification({ title: input.title, body: input.body });
+        if (input.onClick) void attachActionListener();
+        await desktopInvoke("plugin:notification|notify", {
+          options: { title: input.title, body: input.body },
+        });
       } catch (err) {
         console.warn("Failed to show notification:", err);
       }

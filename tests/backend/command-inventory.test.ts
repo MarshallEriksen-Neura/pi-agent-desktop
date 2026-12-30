@@ -73,7 +73,8 @@ test("locks the strict desktop adapter boundary and command inventory", () => {
   // Two remote operations and two image commands, minus the removed MCP package probe.
   // The offline Pi thinking catalog adds one read command.
   // Scoped removal of a Pi skill is independent of the shared Skills CLI.
-  assert.equal(result.inventory.commandUniqueCount, 119);
+  // Desktop alerts check the native permission and send through the notification plugin.
+  assert.equal(result.inventory.commandUniqueCount, 121);
 });
 
 test("locks the desktop command names and Pi process event names", () => {
@@ -129,6 +130,8 @@ test("locks the desktop command names and Pi process event names", () => {
     "pi_start",
     "pi_stop",
     "pi_thinking_models",
+    "plugin:notification|is_permission_granted",
+    "plugin:notification|notify",
     "project_open",
     // a project opened on an SSH host: recorded in recents, but nothing local moves
     "project_open_remote",

@@ -3,7 +3,7 @@ import test from "node:test";
 import { configureBrowserBackend, resetBackendContainerForTests, type BackendPorts } from "../../src/lib/backend/composition/container";
 import { createMockPiConfigurationPort } from "../../src/lib/backend/mock/pi-configuration";
 import { createDesktopRemoteModelConfiguration } from "../../src/lib/backend/desktop/model-configuration";
-import { alignThinking, ensureThinkingDefaults, rememberThinkingImport } from "../../src/lib/pi/auto-thinking";
+import { alignThinking, ensureThinkingDefaults, invalidateRemoteThinkingCheck, rememberThinkingImport } from "../../src/lib/pi/auto-thinking";
 import { indexThinkingModels, invalidateThinkingCatalog, loadThinkingCatalog, onThinkingCatalogChange,
   refreshThinkingCatalog, type ThinkingModel } from "../../src/lib/pi/thinking-catalog";
 import type { ModelsJson } from "../../src/lib/pi/models";
@@ -219,4 +219,42 @@ test("SSH auto alignment pins the server, uses the effective scope and patches o
   assert.equal(requests[1].expectedState, "token");
   assert.deepEqual(requests[1].changes, [{ kind: "model.edit", providerId: "gateway", modelType: "chat", modelId: opus.id,
     fields: { reasoning: true, thinkingLevelMap: opus.thinkingLevelMap, compat: opus.compat } }]);
+  assert.equal(await ensureThinkingDefaults({ ...binding, remoteTaskId: "next" }), false);
+  assert.equal(requests.length, 2, "a new task on the same target skips the repeated SSH check");
+  invalidateThinkingCatalog(port);
+  await ensureThinkingDefaults(binding);
+  assert.equal(requests.length, 4, "a different catalog requires realignment");
+  await ensureThinkingDefaults({ ...binding, remoteCwd: "/elsewhere" });
+  assert.equal(requests.length, 6, "a different project has its own configuration");
+});
+
+test("SSH checks expire, retry failures and honor model edits", async (t) => {
+  installStorage(t);
+  const binding = { kind: "ssh", profileId: "p", profileRevision: 1, remoteCwd: "/repo",
+    hostAlias: "example", launcherProtocolVersion: 1 } as const;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let reads = 0;
+  const port = createMockPiConfigurationPort();
+  port.listThinkingModels = async () => [opus];
+  const remote = {
+    readActiveThinking: async () => {
+      if (++reads === 1) throw new Error("offline");
+      return { scope: "global", data: { providers: {} } };
+    },
+    writeActiveThinking: async () => assert.fail("nothing needs editing"),
+  };
+  configureBrowserBackend({ piConfiguration: port, createModelConfiguration: () => ({ kind: "ssh", port: remote }) } as unknown as BackendPorts);
+  await ensureThinkingDefaults(binding);
+  await ensureThinkingDefaults(binding);
+  await ensureThinkingDefaults(binding);
+  assert.equal(reads, 2);
+  invalidateRemoteThinkingCheck();
+  await ensureThinkingDefaults(binding);
+  assert.equal(reads, 3);
+  now += 60_001;
+  await ensureThinkingDefaults(binding);
+  assert.equal(reads, 4);
+  await ensureThinkingDefaults({ ...binding, expectedServerId: "other" });
+  assert.equal(reads, 5);
 });

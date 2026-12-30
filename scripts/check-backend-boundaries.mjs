@@ -8,6 +8,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const DESKTOP_DIR = "src/lib/backend/desktop/";
 const EXPECTED_COMMAND_NAMES = [
   "app_quit",
+  "plugin:notification|is_permission_granted", "plugin:notification|notify",
   "chat_session_delete", "chat_session_load", "chat_session_rename",
   "chat_session_save", "chat_session_trash_list", "chat_session_trash_purge",
   "chat_session_trash_restore", "chat_sessions_list", "fs_create_dir", "fs_create_file",

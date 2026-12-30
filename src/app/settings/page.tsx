@@ -1080,18 +1080,18 @@ export default function PiSettingsPage() {
             header={t("settings.notifications")}
             footer={t("settings.notificationsDetail")}
           >
-            <div style={dim("notifications")}>
+            <div data-testid="desktop-notifications">
               <GroupRow
                 first
                 icon={<Bell size={15} />}
                 iconBg="var(--accent)"
-                title={t("settings.notifications")}
+                title={t("settings.notifications.taskCompletion")}
                 detail={
                   notifPermission === "denied"
                     ? t("settings.notifications.denied")
                     : notifPermission === "unsupported"
                       ? t("settings.notifications.unsupported")
-                      : notifPermission === "granted"
+                      : notifPermission === "granted" && notificationSettings.enabled
                         ? t("settings.notifications.granted")
                         : t("settings.notifications.prompt")
                 }

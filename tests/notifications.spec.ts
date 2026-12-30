@@ -1,328 +1,92 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 
-test.describe("Desktop Notifications", () => {
-  test.beforeEach(async ({ page, context }) => {
-    // Grant notification permission
-    await context.grantPermissions(["notifications"]);
-    await page.goto("/");
-    // Wait for app to initialize
-    await page.waitForSelector('[data-testid="app-shell"]', { timeout: 5000 });
+// Drive the browser preview through the same composer and settings UI as a user.
+// Record only the browser notification boundary, so tests never alert the host OS.
+async function prepare(page: Page, permission: NotificationPermission = "granted") {
+  await page.addInitScript((initialPermission) => {
+    localStorage.setItem("pi-desktop.locale", "en");
+    class RecordedNotification {
+      static permission = initialPermission;
+      static requestPermission = async () => RecordedNotification.permission;
+      static entries: RecordedNotification[] = [];
+      onclick?: () => void;
+      closed = false;
+      constructor(public title: string, public options?: NotificationOptions) {
+        RecordedNotification.entries.push(this);
+      }
+      close() { this.closed = true; }
+    }
+    Object.defineProperty(window, "Notification", { value: RecordedNotification, configurable: true });
+    Object.assign(window, { alertsForTest: RecordedNotification.entries });
+  }, permission);
+}
+
+declare global {
+  interface Window {
+    alertsForTest: { title: string; options?: NotificationOptions; onclick?: () => void; closed: boolean }[];
+  }
+}
+
+function toggle(page: Page) {
+  return page.getByTestId("desktop-notifications").getByRole("switch");
+}
+
+async function completeTask(page: Page) {
+  await page.goto("/");
+  const composer = page.locator("textarea.composer-textarea");
+  await expect(composer).toHaveAttribute("placeholder", /Ask Pi to code/);
+  await composer.fill("responses-final-only");
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await send.click();
+  await expect(page.getByText("Responses final block received", { exact: true }).last()).toBeVisible();
+  await expect(send).toBeVisible();
+}
+
+test("the visible, focused task produces one completion notification with a bounded preview", async ({ page }) => {
+  await prepare(page);
+  await page.goto("/");
+  const composer = page.locator("textarea.composer-textarea");
+  await expect(composer).toHaveAttribute("placeholder", /Ask Pi to code/);
+  await composer.fill("Review this change");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.locator('button[title="Stop"]').first()).toBeVisible();
+  expect(await page.evaluate(() => window.alertsForTest.length)).toBe(0);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 10_000 });
+  expect(await page.evaluate(() => window.alertsForTest.length)).toBe(1);
+  const result = await page.evaluate(() => {
+    const item = window.alertsForTest[0];
+    item.onclick?.();
+    return { title: item.title, body: item.options?.body, closed: item.closed };
   });
+  expect(result.title).toContain("finished");
+  const text = "(mock) pi is not connected — this is the browser preview stream. ";
+  expect(result.body).toBe(text.slice(0, 60) + "…");
+  expect(result.closed).toBe(true);
+});
 
-  test("notification fires when message_end occurs while window is hidden", async ({
-    page,
-  }) => {
-    // Enable notifications in settings
-    await page.evaluate(() => {
-      const { useUI } = require("@/lib/store");
-      useUI.getState().setNotificationEnabled(true);
-    });
+test("disabling notifications survives a reload and re-enabling restores delivery", async ({ page }) => {
+  await prepare(page);
+  await page.goto("/settings");
+  await expect(toggle(page)).toHaveAttribute("aria-checked", "true");
+  await toggle(page).click();
+  await expect(toggle(page)).toHaveAttribute("aria-checked", "false");
+  await page.reload();
+  await expect(toggle(page)).toHaveAttribute("aria-checked", "false");
+  await completeTask(page);
+  expect(await page.evaluate(() => window.alertsForTest.length)).toBe(0);
+  await page.goto("/settings");
+  await toggle(page).click();
+  await expect(toggle(page)).toHaveAttribute("aria-checked", "true");
+  await completeTask(page);
+  expect(await page.evaluate(() => window.alertsForTest.map((item) => item.options?.body)))
+    .toEqual(["Responses final block received"]);
+});
 
-    // Mock document.visibilityState to "hidden"
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        writable: true,
-        configurable: true,
-        value: "hidden",
-      });
-    });
-
-    // Set up notification spy
-    const notificationPromise = page.evaluate(() => {
-      return new Promise<{ title: string; body: string }>((resolve) => {
-        const OriginalNotification = window.Notification;
-        (window as any).Notification = class extends OriginalNotification {
-          constructor(title: string, options?: NotificationOptions) {
-            super(title, options);
-            resolve({ title, body: options?.body || "" });
-          }
-        };
-      });
-    });
-
-    // Trigger message_end event with assistant message
-    await page.evaluate(() => {
-      const { useChat } = require("@/lib/pi/chat");
-      const store = useChat.getState();
-
-      // Add an assistant message
-      store.load([
-        {
-          id: "msg-1",
-          role: "assistant",
-          text: "This is a test message that should trigger a notification when complete.",
-          thinking: "",
-          tools: [],
-          streaming: false,
-        },
-      ]);
-
-      // Trigger message_end by dispatching the event
-      const { getPiClient } = require("@/lib/pi/client");
-      const client = getPiClient();
-      client.emit("message_end", { type: "message_end" });
-    });
-
-    // Wait for notification
-    const notification = await notificationPromise;
-    expect(notification.title).toBe("Pi finished");
-    expect(notification.body).toContain("This is a test message");
-    expect(notification.body.length).toBeLessThanOrEqual(61); // 60 chars + ellipsis
-  });
-
-  test("notification does NOT fire when window is visible", async ({ page }) => {
-    // Enable notifications
-    await page.evaluate(() => {
-      const { useUI } = require("@/lib/store");
-      useUI.getState().setNotificationEnabled(true);
-    });
-
-    // Ensure document.visibilityState is "visible"
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        writable: true,
-        configurable: true,
-        value: "visible",
-      });
-    });
-
-    // Set up notification spy that will reject if called
-    let notificationCalled = false;
-    await page.evaluate(() => {
-      const OriginalNotification = window.Notification;
-      (window as any).Notification = class extends OriginalNotification {
-        constructor(title: string, options?: NotificationOptions) {
-          super(title, options);
-          (window as any).__notificationCalled = true;
-        }
-      };
-    });
-
-    // Trigger message_end event
-    await page.evaluate(() => {
-      const { useChat } = require("@/lib/pi/chat");
-      const store = useChat.getState();
-
-      store.load([
-        {
-          id: "msg-1",
-          role: "assistant",
-          text: "This message should not trigger a notification.",
-          thinking: "",
-          tools: [],
-          streaming: false,
-        },
-      ]);
-
-      const { getPiClient } = require("@/lib/pi/client");
-      const client = getPiClient();
-      client.emit("message_end", { type: "message_end" });
-    });
-
-    // Wait a bit to ensure notification would have fired if it was going to
-    await page.waitForTimeout(500);
-
-    notificationCalled = await page.evaluate(() => (window as any).__notificationCalled);
-    expect(notificationCalled).toBeFalsy();
-  });
-
-  test("notification does NOT fire when disabled in settings", async ({ page }) => {
-    // Disable notifications
-    await page.evaluate(() => {
-      const { useUI } = require("@/lib/store");
-      useUI.getState().setNotificationEnabled(false);
-    });
-
-    // Mock hidden state
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        writable: true,
-        configurable: true,
-        value: "hidden",
-      });
-    });
-
-    // Set up notification spy
-    let notificationCalled = false;
-    await page.evaluate(() => {
-      const OriginalNotification = window.Notification;
-      (window as any).Notification = class extends OriginalNotification {
-        constructor(title: string, options?: NotificationOptions) {
-          super(title, options);
-          (window as any).__notificationCalled = true;
-        }
-      };
-    });
-
-    // Trigger message_end event
-    await page.evaluate(() => {
-      const { useChat } = require("@/lib/pi/chat");
-      const store = useChat.getState();
-
-      store.load([
-        {
-          id: "msg-1",
-          role: "assistant",
-          text: "Disabled notification test.",
-          thinking: "",
-          tools: [],
-          streaming: false,
-        },
-      ]);
-
-      const { getPiClient } = require("@/lib/pi/client");
-      const client = getPiClient();
-      client.emit("message_end", { type: "message_end" });
-    });
-
-    await page.waitForTimeout(500);
-
-    notificationCalled = await page.evaluate(() => (window as any).__notificationCalled);
-    expect(notificationCalled).toBeFalsy();
-  });
-
-  test("notification click handler focuses window", async ({ page }) => {
-    await page.evaluate(() => {
-      const { useUI } = require("@/lib/store");
-      useUI.getState().setNotificationEnabled(true);
-    });
-
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        writable: true,
-        configurable: true,
-        value: "hidden",
-      });
-    });
-
-    // Track window.focus() calls
-    await page.evaluate(() => {
-      (window as any).__focusCalled = false;
-      const originalFocus = window.focus;
-      window.focus = function () {
-        (window as any).__focusCalled = true;
-        return originalFocus.apply(this);
-      };
-    });
-
-    // Capture notification instance and trigger click
-    const clickHandlerFired = await page.evaluate(() => {
-      return new Promise<boolean>((resolve) => {
-        const OriginalNotification = window.Notification;
-        (window as any).Notification = class extends OriginalNotification {
-          constructor(title: string, options?: NotificationOptions) {
-            super(title, options);
-            // Simulate click
-            setTimeout(() => {
-              if (this.onclick) {
-                this.onclick(new Event("click"));
-              }
-              setTimeout(() => resolve((window as any).__focusCalled), 100);
-            }, 100);
-          }
-        };
-
-        // Trigger message_end
-        const { useChat } = require("@/lib/pi/chat");
-        const store = useChat.getState();
-        store.load([
-          {
-            id: "msg-1",
-            role: "assistant",
-            text: "Click test message.",
-            thinking: "",
-            tools: [],
-            streaming: false,
-          },
-        ]);
-
-        const { getPiClient } = require("@/lib/pi/client");
-        const client = getPiClient();
-        client.emit("message_end", { type: "message_end" });
-      });
-    });
-
-    expect(clickHandlerFired).toBe(true);
-  });
-
-  test("notification truncates long messages to 60 characters", async ({ page }) => {
-    await page.evaluate(() => {
-      const { useUI } = require("@/lib/store");
-      useUI.getState().setNotificationEnabled(true);
-    });
-
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        writable: true,
-        configurable: true,
-        value: "hidden",
-      });
-    });
-
-    const notificationPromise = page.evaluate(() => {
-      return new Promise<{ body: string }>((resolve) => {
-        const OriginalNotification = window.Notification;
-        (window as any).Notification = class extends OriginalNotification {
-          constructor(title: string, options?: NotificationOptions) {
-            super(title, options);
-            resolve({ body: options?.body || "" });
-          }
-        };
-      });
-    });
-
-    const longMessage =
-      "This is a very long message that should be truncated to exactly 60 characters plus an ellipsis to indicate there is more content available in the full message.";
-
-    await page.evaluate((msg) => {
-      const { useChat } = require("@/lib/pi/chat");
-      const store = useChat.getState();
-      store.load([
-        {
-          id: "msg-1",
-          role: "assistant",
-          text: msg,
-          thinking: "",
-          tools: [],
-          streaming: false,
-        },
-      ]);
-
-      const { getPiClient } = require("@/lib/pi/client");
-      const client = getPiClient();
-      client.emit("message_end", { type: "message_end" });
-    }, longMessage);
-
-    const notification = await notificationPromise;
-    expect(notification.body).toBe(longMessage.slice(0, 60) + "…");
-    expect(notification.body.length).toBe(61);
-  });
-
-  test("settings toggle enables and disables notifications", async ({ page }) => {
-    // Go to settings page
-    await page.goto("/settings");
-    await page.waitForSelector("text=Desktop Notifications", { timeout: 5000 });
-
-    // Find the notification toggle
-    const notificationRow = page.locator('text="Desktop Notifications"').locator("..");
-    const toggle = notificationRow.locator('[role="switch"]');
-
-    // Check initial state (should be enabled by default)
-    await expect(toggle).toHaveAttribute("aria-checked", "true");
-
-    // Click to disable
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-checked", "false");
-
-    // Verify state in store
-    const isEnabled = await page.evaluate(() => {
-      const { useUI } = require("@/lib/store");
-      return useUI.getState().notificationSettings.enabled;
-    });
-    expect(isEnabled).toBe(false);
-
-    // Click to enable again
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-checked", "true");
-  });
+test("denied permission keeps the switch off and suppresses notification delivery", async ({ page }) => {
+  await prepare(page, "denied");
+  await page.goto("/settings");
+  await expect(page.getByTestId("desktop-notifications")).toContainText(/blocked/i);
+  await expect(toggle(page)).toHaveAttribute("aria-checked", "false");
+  await completeTask(page);
+  expect(await page.evaluate(() => window.alertsForTest.length)).toBe(0);
 });

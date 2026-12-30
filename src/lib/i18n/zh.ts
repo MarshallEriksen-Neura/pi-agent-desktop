@@ -220,6 +220,7 @@ export const zh: Record<keyof typeof en, string> = {
   "agent.statusLine": "Pi 状态：{status}",
   "agent.emptyTitle": "Coding Agent",
   "agent.composerBusy": "Pi 正在工作…",
+  "agent.composerConnecting": "正在连接远程 Pi，可以先输入…",
   "agent.composerIdle": "让 Pi 写代码… ⏎",
   "agent.composerSteer": "打断 Pi 并插话… ⌘⏎",
   "agent.composerQueue": "排队等本轮结束… ⌘⏎",
@@ -278,7 +279,7 @@ export const zh: Record<keyof typeof en, string> = {
   // 鉴权失败）在详情行里。
   "agent.promptRefused": "Pi 拒收了这条消息，未发送，也未开始新一轮",
   "agent.backgroundDoneTitle": "{title} 已完成",
-  "agent.backgroundDoneBody": "点击查看结果",
+  "agent.backgroundDoneBody": "任务已完成，可在 Pi 中查看结果。",
   "agent.backgroundWorking": "执行中",
   "agent.backgroundWaiting": "等待你的输入",
   "agent.piExited": "Pi 进程已退出（退出码 {code}），任务被中断。",
@@ -1296,7 +1297,8 @@ export const zh: Record<keyof typeof en, string> = {
   "settings.resetAppearance": "恢复默认外观",
   "settings.resetAppearanceDetail": "清除自定义颜色、背景图片、CSS 与文字大小",
   "settings.notifications": "桌面通知",
-  "settings.notificationsDetail": "窗口隐藏时消息完成后显示系统通知",
+  "settings.notifications.taskCompletion": "AI 任务完成提醒",
+  "settings.notificationsDetail": "任务完成时，前台和后台都会显示会话标题和回复预览。关闭此项会停用所有桌面通知。",
   "settings.notifications.granted": "已开启",
   "settings.notifications.prompt": "点击开启",
   "settings.notifications.denied": "已被阻止 — 请在系统设置中允许 Pi 发送通知",
@@ -1954,7 +1956,6 @@ export const zh: Record<keyof typeof en, string> = {
   "ctx.newFolderPlaceholder": "文件夹名…",
 
   // pet notification reminders
-  "pet.notif.taskComplete": "Pi 任务完成，等待查看",
   "pet.notif.needsInput": "Pi 需要你的输入",
   "pet.notif.taskFailed": "Pi 任务出错",
 

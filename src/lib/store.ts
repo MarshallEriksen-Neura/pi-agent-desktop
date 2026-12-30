@@ -54,6 +54,7 @@ function isLayoutMode(v: string | null): v is LayoutMode {
 
 const THEME_STORAGE_KEY = "pi-desktop.theme";
 const CLOSE_BEHAVIOR_STORAGE_KEY = "pi-desktop.closeBehavior";
+const NOTIFICATIONS_STORAGE_KEY = "pi-desktop.notificationsEnabled";
 const AGENT_PANEL_WIDTH_STORAGE_KEY = "pi-desktop.agentPanelWidth";
 const SUBAGENT_PANEL_WIDTH_STORAGE_KEY = "pi-desktop.subagentPanelWidth";
 const INSPECTOR_PANEL_WIDTH_STORAGE_KEY = "pi-desktop.inspectorPanelWidth";
@@ -262,6 +263,7 @@ interface UIState {
   requestReview: (r: PendingReview) => Promise<boolean>;
   resolveReview: (accept: boolean) => void;
   setNotificationEnabled: (enabled: boolean) => void;
+  initNotificationSettings: () => void;
   setCloseBehavior: (b: CloseBehavior) => void;
   /** restore the saved close behavior — call once on mount */
   initCloseBehavior: () => void;
@@ -647,10 +649,24 @@ export const useUI = create<UIState>((set) => ({
     reviewResolver?.(accept);
     reviewResolver = null;
   },
-  setNotificationEnabled: (enabled) =>
-    set((s) => ({
-      notificationSettings: { ...s.notificationSettings, enabled },
-    })),
+  setNotificationEnabled: (enabled) => {
+    try {
+      localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, String(enabled));
+    } catch {
+      // Storage unavailable — keep the choice for this session.
+    }
+    set({ notificationSettings: { enabled } });
+  },
+  initNotificationSettings: () => {
+    try {
+      const saved = localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
+      if (saved === "true" || saved === "false") {
+        set({ notificationSettings: { enabled: saved === "true" } });
+      }
+    } catch {
+      // Keep the in-memory preference.
+    }
+  },
   setCloseBehavior: (b) =>
     set(() => {
       try {

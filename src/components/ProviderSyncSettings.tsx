@@ -26,6 +26,7 @@ import {
   getAutomaticProviderSyncProviderIds,
   setAutomaticProviderSync,
 } from "@/lib/pi/remote-provider-auto-sync";
+import { invalidateRemoteThinkingCheck } from "@/lib/pi/auto-thinking";
 import { GroupRow, InsetGroup } from "./settings-ui";
 
 const PROVIDER_SYNC_ERROR_CODES = new Set([
@@ -176,6 +177,7 @@ export function ProviderSyncSettings({ profiles }: { profiles: RemotePiProfile[]
     setSyncNotice(null);
     try {
       const next = await syncPort.apply(preview.profileId, providerIds, preview.scope as RemoteProviderScope);
+      invalidateRemoteThinkingCheck();
       setResult(next);
       setAutomaticProviderSync(preview.profileId, providerIds, autoSyncAfterApply, undefined, preview.scope);
       setAutomaticProviderIds(getAutomaticProviderSyncProviderIds(preview.profileId, undefined, preview.scope));

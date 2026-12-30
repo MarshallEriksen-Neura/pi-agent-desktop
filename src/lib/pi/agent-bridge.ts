@@ -15,6 +15,7 @@
  */
 
 import { getPiClient, onAnyTaskEvent } from "./client";
+import { getPiStore } from "./store";
 import { useSessions } from "./sessions";
 import { getActiveTaskId, useTaskContext } from "./task-context";
 import { useUI } from "@/lib/store";
@@ -174,6 +175,9 @@ function bindAgentBridge(taskId: string) {
 
   const client = getPiClient(taskId);
   const remote = remoteTask(taskId);
+  // The previous task may still be running. Its settle event no longer reaches
+  // this bridge, and an already running task won't emit another start on focus.
+  useUI.setState({ agentRunning: getPiStore(taskId).getState().status === "running" });
 
   bridgeUnlisteners.push(
     client.on("agent_start", () => {

@@ -26,7 +26,7 @@ export const mockNotificationPort = {
   refreshPermission: async () => browserPermission(),
   show: (input: ShowNotificationInput) => {
     if (typeof window === "undefined" || !("Notification" in window)) return;
-    if (typeof document !== "undefined" && document.visibilityState !== "hidden") return;
+    if (!input.notifyWhenVisible && typeof document !== "undefined" && document.visibilityState !== "hidden") return;
     if (Notification.permission !== "granted") return;
     try {
       const item = new Notification(input.title, {

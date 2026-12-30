@@ -37,6 +37,7 @@ interface ComposerInputProps {
   /** true while an auto-retry is in flight — also surfaces the Stop button */
   retrying?: boolean;
   busy: boolean;
+  connecting?: boolean;
   readOnly?: boolean;
   /** `alt` swaps steer/queue for this one send (⌘⇧⏎) */
   onSubmit: (alt?: boolean) => void;
@@ -74,6 +75,7 @@ export function ComposerInput({
   streaming,
   retrying = false,
   busy,
+  connecting = false,
   readOnly = false,
   onSubmit,
   onAbort,
@@ -519,7 +521,9 @@ export function ComposerInput({
               ? t(delivery === "steer" ? "agent.composerSteer" : "agent.composerQueue")
               : busy
                 ? t("agent.composerBusy")
-                : t(imageComposer?.active ? "agent.drawPlaceholder" : "agent.composerIdle")
+                : connecting
+                  ? t("agent.composerConnecting")
+                  : t(imageComposer?.active ? "agent.drawPlaceholder" : "agent.composerIdle")
           }
           rows={2}
           className="composer-textarea"

@@ -36,7 +36,7 @@ import { piManagementTargetKey } from "../backend/ports/pi-management";
 import type { SettingsScope } from "./settings";
 import type { ThinkingLevel } from "./protocol";
 import { completeProviderThinking, THINKING_FLAGS, type ThinkingCatalog, type ThinkingCompat } from "./thinking-catalog";
-import { ensureThinkingDefaults } from "./auto-thinking";
+import { ensureThinkingDefaults, invalidateRemoteThinkingCheck } from "./auto-thinking";
 
 export type ThinkingLevelMap = Partial<Record<ThinkingLevel, string | null>>;
 export interface ModelCapabilityOverride extends ChatCapabilities {
@@ -587,6 +587,7 @@ async function save(
       if (current.generation !== state.generation || !current.remoteSnapshot) return;
       const snapshot = await remotePort.mutate(state.scope, current.remoteSnapshot.stateToken,
         [...remoteModelChanges(prev, next), ...credentialChanges]);
+      invalidateRemoteThinkingCheck();
       usePiManagement.getState().markDirty(state.scope, managementContext);
       if (get().generation === state.generation) set({ data: snapshot.data, remoteSnapshot: snapshot });
     } catch (error) {
