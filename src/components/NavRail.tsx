@@ -7,6 +7,7 @@ import {
   Sparkles,
   Boxes,
   Puzzle,
+  LoaderCircle,
   Wand2,
   Settings,
   Plug,
@@ -14,6 +15,7 @@ import {
 import { useUI } from "@/lib/store";
 import { usePi } from "@/lib/pi/store";
 import { useSessions } from "@/lib/pi/sessions";
+import { packageProgressLabel, usePackageActivity } from "@/lib/pi/package-activity";
 import { useT, type MsgKey } from "@/lib/i18n";
 import { PiMark } from "@/components/PiMark";
 import { NotificationBell } from "./NotificationDrawer";
@@ -42,6 +44,7 @@ export function NavRail() {
   const zenMode = useUI((s) => s.zenMode);
   const status = usePi((s) => s.status);
   const remoteMode = useSessions((s) => s.executionBinding.kind === "ssh");
+  const { progress } = usePackageActivity();
   const t = useT();
   const visibleItems = remoteMode
     ? ITEMS.filter((item) =>
@@ -89,8 +92,12 @@ export function NavRail() {
       <PiMark size={30} withBackground style={{ marginBottom: 8 }} />
       {visibleItems.map((item) => {
         const active = isActive(item.href);
+        const pending = item.href === "/plugins/" && progress;
+        const label = pending
+          ? `${t(item.labelKey)} · ${packageProgressLabel(t, pending)}`
+          : t(item.labelKey);
         return (
-          <Link key={item.href} href={item.href} title={t(item.labelKey)}>
+          <Link key={item.href} href={item.href} title={label} aria-label={label}>
             <motion.span
               whileTap={{ scale: 0.86 }}
               transition={{ type: "spring", stiffness: 500, damping: 24 }}
@@ -130,6 +137,14 @@ export function NavRail() {
                 }}
               >
                 {item.icon}
+                {pending && (
+                  <LoaderCircle
+                    size={13}
+                    aria-hidden
+                    className="motion-safe:animate-spin"
+                    style={{ position: "absolute", right: -9, top: -8, color: "var(--accent)", background: "var(--bg-base)", borderRadius: "50%" }}
+                  />
+                )}
               </span>
             </motion.span>
           </Link>

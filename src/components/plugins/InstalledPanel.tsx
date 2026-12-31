@@ -12,7 +12,8 @@
 
 import { useState } from "react";
 import { Button } from "@appica/ui-react/button";
-import { Command, Copy, RefreshCw, Terminal, Trash2, Wand2 } from "lucide-react";
+import { Command, Copy, Search, Terminal, Trash2, Wand2 } from "lucide-react";
+import styles from "./plugins.module.css";
 import { usePi } from "@/lib/pi/store";
 import { usePiSettings, type SettingsScope } from "@/lib/pi/settings";
 import type { InstalledPackage, PackageManager } from "@/lib/pi/package-manager";
@@ -35,7 +36,7 @@ const RESOURCE_KEYS = ["skills", "extensions", "prompts", "themes"] as const;
 const stateStyle: React.CSSProperties = {
   padding: "0 6px",
   fontSize: 11.5,
-  color: "var(--text-tertiary)",
+  color: "var(--text-secondary)",
 };
 
 export function InstalledPanel({
@@ -54,6 +55,10 @@ export function InstalledPanel({
   const settings = usePiSettings();
   const t = useT();
   const [resScope, setResScope] = useState<SettingsScope>("global");
+  const query = pm.view.installedQuery;
+  const term = query.trim().toLowerCase();
+  const visible = pm.packages.filter((pkg) => pkg.source.toLowerCase().includes(term));
+  const outdated = visible.filter((pkg) => pkg.outdated && pkg.updatable).length;
 
   const extCommands = commands.filter((c) => c.source?.startsWith("extension:"));
   const builtins = commands.filter((c) => !c.source?.startsWith("extension:"));
@@ -90,7 +95,6 @@ export function InstalledPanel({
     return [
       t(`plugins.scope.${pkg.scope}`),
       version,
-      info.updateMode === "local" && t("plugins.localPackage"),
       pkg.duplicate && t("plugins.duplicateIdentity"),
       pkg.filtered && t("plugins.filteredResources"),
     ]
@@ -100,24 +104,23 @@ export function InstalledPanel({
 
   return (
     <>
-      <InsetGroup
-        header={t("plugins.packagesHeader")}
-        footer={t("plugins.packagesFooter")}
-        action={
-          pm.hasPackages && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void pm.updateAll()}
-              disabled={pm.busy || !canMutate}
-              style={{ color: "var(--accent)", borderRadius: 8 }}
-            >
-              <RefreshCw size={13} aria-hidden />
-              {pm.updatingAll ? t("plugins.updating") : t("plugins.updateAll")}
-            </Button>
-          )
-        }
-      >
+      <InsetGroup footer={<span style={{ color: "var(--text-secondary)" }}>{t("plugins.packagesFooter")}</span>}>
+        {pm.hasPackages && (
+          <div className={styles.listHeader}>
+            <strong>{t("plugins.installedCount", { count: visible.length })}</strong>
+            {outdated > 0 && <span>{t("plugins.availableCount", { count: outdated })}</span>}
+            <label className={styles.search}>
+              <Search size={14} aria-hidden />
+              <input
+                type="search"
+                value={query}
+                onChange={(event) => pm.changeView({ installedQuery: event.target.value })}
+                aria-label={t("plugins.filter")}
+                placeholder={t("plugins.filter")}
+              />
+            </label>
+          </div>
+        )}
         {!pm.hasPackages ? (
           <GroupRow
             first
@@ -125,13 +128,17 @@ export function InstalledPanel({
             detail={t("plugins.noPackagesDetail")}
             onClick={canMutate ? onBrowse : undefined}
           />
+        ) : visible.length === 0 ? (
+          <GroupRow first title={t("store.noMatches")} detail={t("store.tryDifferent")} />
         ) : (
-          pm.packages.map((pkg, i) => (
+          visible.map((pkg, i) => (
             <PackageRow
               key={`${pkg.scope}:${pkg.source}`}
               first={i === 0}
               kind={pkg.info.kind}
               name={pkg.info.name}
+              active={pm.updating === pkg.source || pm.removing === pkg.source}
+              outdated={pkg.updatable && pkg.outdated}
               meta={metaOf(pkg)}
               trailing={
                 <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
@@ -160,7 +167,7 @@ export function InstalledPanel({
                           : t("plugins.update")}
                     </Button>
                   ) : (
-                    <span title={t("plugins.updateUnavailable")} style={stateStyle}>
+                    <span title={pkg.info.updateMode === "local" ? t("plugins.localPackage") : t("plugins.updateUnavailable")} style={stateStyle}>
                       {pkg.info.updateMode === "local"
                         ? t("plugins.localStatus")
                         : t("plugins.pinnedStatus")}

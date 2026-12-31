@@ -31,6 +31,7 @@ export const mockNotificationPort = {
     try {
       const item = new Notification(input.title, {
         body: input.body,
+        silent: !input.sound,
         icon: "/icon.png",
         badge: "/icon.png",
         tag: "pi-desktop-message",

@@ -352,7 +352,7 @@ test("capabilities advertise independently gated read and mutation support", () 
     });
     assert.equal(result.status, 0, result.stderr);
     const reply = JSON.parse(result.stdout.trim());
-    assert.equal(reply.launcherRevision, 43);
+    assert.equal(reply.launcherRevision, 45);
     for (const capability of [
       "pi-packages-read-v1",
       "pi-packages-mutate-v1",
@@ -981,6 +981,194 @@ test("chat limit overrides round-trip and clear without exposing private model f
     const cleared = update(changed.result.stateToken, { contextWindow: null, maxTokens: null });
     assert.deepEqual(cleared.result.data.providers.p.modelOverrides.m, { reasoning: true });
     assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).providers.p.modelOverrides.m, { ...hidden, reasoning: true });
+  });
+});
+
+test("remote Pi session arguments load the bundled image extension without inheriting the source", () => {
+  const source = readFileSync(launcher, "utf8");
+  const start = source.indexOf("function sessionArgs(payload)");
+  const end = source.indexOf("function addWeixinQuestionnaire", start);
+  assert.ok(start > 0 && end > start);
+  const extension = ["protocols", "runtime", "extension"].map(part =>
+    readFileSync(resolve("src-tauri/src/image_" + part + ".mjs"), "utf8")).join("\n");
+  const run = spawnSync(process.execPath, ["-e", source.slice(start, end) + [
+    "const args = sessionArgs({resumePath:'/fixture'});",
+    "const script = args[5];",
+    "const loaded = require('node:fs').readFileSync(script).toString('base64');",
+    "console.log(JSON.stringify({ args, loaded, inherited: !!process.env.PI_DESKTOP_IMAGE_SOURCE }));",
+  ].join("\n")], {
+    encoding: "utf8", env: { ...process.env, PI_DESKTOP_IMAGE_SOURCE: Buffer.from(extension).toString("base64") },
+    windowsHide: true, timeout: 5000,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const { args, inherited, loaded } = JSON.parse(run.stdout);
+  assert.deepEqual(args, ["--mode", "rpc", "-e", "builtin:mcp", "-e", args[5], "--session", "/fixture"]);
+  assert.equal(Buffer.from(loaded, "base64").toString("utf8"), extension);
+  assert.equal(inherited, false);
+  assert.equal(existsSync(args[5]), false);
+});
+
+test("installed image helper resolves remote Pi, isolates agent scopes and cancels on disconnect", { timeout: 60000 }, async t => {
+  mkdirSync(scratchRoot, { recursive: true });
+  const home = mkdtempSync(join(scratchRoot, "pi-image-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = join(home, "project");
+  const dist = join(home, "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist");
+  const bin = join(home, "bin");
+  const executable = join(bin, "pi");
+  mkdirSync(project);
+  mkdirSync(dist, { recursive: true });
+  mkdirSync(bin);
+  writeFileSync(executable, "#!/bin/sh\nexit 64\n", { mode: 0o700 });
+  writeFileSync(join(dist, "..", "package.json"), JSON.stringify({ type: "module", name: "@earendil-works/pi-coding-agent" }));
+  writeFileSync(join(dist, "index.js"), [
+    "import { writeFileSync } from 'node:fs';",
+    "import {join,resolve} from 'node:path';",
+    "export const ModelRuntime = { create: async () => ({",
+    "  getModelsOfType: () => [{provider:'fixture', id:'art', api:'openai-images', input:['image','text'], apiKey:'hidden-provider-secret'}],",
+    "  getProvider: () => ({baseUrl:'https://invalid.invalid/v1'}),",
+    "  getModelOfType: (type, provider, model) => {",
+    "    if (type !== 'image' || provider !== 'fixture') return;",
+    "    if (model === 'unknown') throw Error('hidden-provider-secret');",
+    "    if (model === 'project' && resolve(process.env.PI_CODING_AGENT_DIR ?? '.') !== join(process.env.USERPROFILE,'project','.pi','agent')) return;",
+    "    if (model === 'global' && process.env.PI_CODING_AGENT_DIR) return;",
+    "    return {api:'openai-images',id:model,input:['text','image'],baseUrl:'https://invalid.invalid/v1'};",
+    "  },",
+    "  getAuth: async model => {",
+    "    if (model.id === 'wait') {",
+    "      writeFileSync(join(process.env.USERPROFILE,'waiting'), String(process.pid));",
+    "      await new Promise(resolve => setTimeout(resolve, 30000));",
+    "    }",
+    "    return {auth:{apiKey:'hidden-provider-secret'}};",
+    "  },",
+    "}) };",
+    "globalThis.fetch = async (url, init) => {",
+    "  if (url.pathname === '/v1/models' && init.headers.get('authorization') === 'Bearer hidden-provider-secret')",
+    "    return Response.json({data:[{id:'art',supported_endpoints:['/images/generations','/images/edits']}]});",
+    "  if (url.pathname !== '/v1/images/generations' || init.headers.get('authorization') !== 'Bearer hidden-provider-secret') throw Error('wrong request');",
+    "  return Response.json({data:[{b64_json:'iVBORw0KGgo='}]});",
+    "};",
+  ].join("\n"));
+  const source = name => Buffer.from(["protocols", "runtime", name].map(part =>
+    readFileSync(resolve("src-tauri/src/image_" + part + ".mjs"), "utf8")).join("\n")).toString("base64");
+  const installed = join(home, "launcher");
+  writeFileSync(installed, readFileSync(launcher, "utf8")
+    .replace("__PI_DESKTOP_IMAGE_HELPER_SOURCE__", source("sidecar"))
+    .replace("__PI_DESKTOP_IMAGE_EXTENSION_SOURCE__", source("extension")), { mode: 0o700 });
+  const env = launcherEnv(home, bin);
+  delete env.PI_CODING_AGENT_DIR;
+  const caps = file => JSON.parse(spawnSync(shell, [file, "--capabilities"], { env, encoding: "utf8" }).stdout).capabilities;
+  const bareCaps = caps(launcher);
+  const installedCaps = caps(installed);
+  for (const capability of ["pi-image-generation-v1", "pi-image-catalog-v1"]) {
+    assert.ok(!bareCaps.includes(capability));
+    assert.ok(installedCaps.includes(capability));
+  }
+  const invoke = (request, extra = {}, file = installed) => {
+    const encoded = Buffer.from(JSON.stringify({ protocolVersion: 1, cwd: toLauncherPath(project),
+      piExecutable: "pi", resumePath: null, ...extra })).toString("base64");
+    const child = spawn(shell, [file, "--generate-image", encoded], { env, timeout: 10000, windowsHide: true });
+    let output = "";
+    let diagnostics = "";
+    child.stdout.on("data", chunk => { output += chunk; });
+    child.stderr.on("data", chunk => { diagnostics += chunk; });
+    child.stdin.on("error", () => {}); // An uninstalled launcher can close before the first write.
+    child.stdin.write(JSON.stringify(request.operation ? request : { provider: "fixture", prompt: "hello", images: [], ...request }) + "\n");
+    const result = new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", code => {
+        if (code !== 0 || /hidden-provider-secret/.test(output + diagnostics)) return reject(Error("invalid helper exit " + code));
+        try { resolve(output ? JSON.parse(output) : null); } catch (error) { reject(error); }
+      });
+    });
+    return { child, result };
+  };
+  // A dedicated fixture exercises malformed and over-limit replies.
+  const catalogLauncher = join(home, "catalog-launcher");
+  const stub = [
+    "import {readFileSync} from 'node:fs';",
+    "const request = JSON.parse(readFileSync(0, 'utf8'));",
+    "const issues = [], models = [], protocols = [];",
+    "if (request.operation === 'discover') {",
+    "  const info = { provider:request.provider, id:'art', api:'', input:true, generate:true, edit:true, known:false };",
+    "  if (request.provider === 'malformed') info.apiKey = 'hidden-provider-secret';",
+    "  if (request.provider === 'large') info.id = 'x'.repeat(2 * 1024 * 1024);",
+    "  models.push(info);",
+    "}",
+    "console.log(JSON.stringify({catalog:{models,protocols,issues}}));",
+  ].join("\n");
+  writeFileSync(catalogLauncher, readFileSync(launcher, "utf8")
+    .replace("__PI_DESKTOP_IMAGE_HELPER_SOURCE__", Buffer.from(stub).toString("base64")), { mode: 0o700 });
+  const action = request => invoke(request).result;
+  const protocol = { id: "custom-illustration", label: "Illustration", path: "/v1/paint",
+    body: { prompt: "$prompt", model: "$model" }, resultPath: "data.0.b64_json" };
+  assert.deepEqual(await action({ operation: "catalog", prompt: "do not bill" }), { error: "invalidRequest" });
+  assert.deepEqual(await action({ operation: "saveProtocol", expectedRevision: null, protocol: { ...protocol, label: "x".repeat(24576) } }),
+    { error: "tooLarge" });
+  assert.deepEqual(await invoke({ operation: "discover", provider: "malformed" }, {}, catalogLauncher).result, { error: "invalidResponse" });
+  assert.deepEqual(await invoke({ operation: "discover", provider: "large" }, {}, catalogLauncher).result, { error: "tooLarge" });
+  assert.deepEqual(await invoke({ model: "global" }, {}, catalogLauncher).result, { error: "invalidResponse" });
+  const image = { images: ["data:image/png;base64,iVBORw0KGgo="] };
+  assert.deepEqual(await invoke({ model: "global" }, {}, launcher).result, { error: "launcherUpgrade" });
+  assert.deepEqual(await invoke({ model: "global" }).result, image);
+  const agent = join(project, ".pi", "agent");
+  mkdirSync(agent, { recursive: true });
+  writeFileSync(join(agent, "models.json"), '{"providers":{}}');
+  const initial = await action({ operation: "catalog" });
+  assert.deepEqual(initial.catalog.models, [{ provider: "fixture", id: "art", api: "openai-images",
+    input: true, generate: true, edit: true, known: true }]);
+  const discovered = await action({ operation: "discover", provider: "fixture" });
+  assert.deepEqual(discovered.catalog.models, initial.catalog.models);
+  const saved = await action({ operation: "saveProtocol", protocol, expectedRevision: null });
+  assert.ok(saved.catalog, JSON.stringify(saved));
+  const revision = saved.catalog.protocols[0].revision;
+  assert.match(revision, /^[a-f0-9]{64}$/);
+  const stored = join(agent, "image-apis", protocol.id + ".json");
+  assert.ok(existsSync(stored));
+  assert.deepEqual(await action({ operation: "removeProtocol", id: protocol.id, expectedRevision: "0".repeat(64) }), { error: "conflict" });
+  assert.deepEqual((await action({ operation: "removeProtocol", id: protocol.id, expectedRevision: revision })).catalog.protocols, []);
+  assert.ok(!existsSync(stored));
+  assert.deepEqual(await invoke({ model: "project" }, { piExecutable: toLauncherPath(executable) }).result, image);
+  assert.deepEqual(await invoke({ model: "global" }).result, { error: "missingModel" });
+  assert.deepEqual(await invoke({ model: "unknown" }).result, { error: "failed" });
+  assert.deepEqual(await invoke({ model: "project", apiKey: "no" }).result, { error: "invalidRequest" });
+  assert.deepEqual(await invoke({ model: "project" }, { cwd: "relative" }).result, { error: "invalidRequest" });
+  assert.deepEqual(await invoke({ model: "project" }, { expectedServerId: "wrong" }).result, { error: "remoteUnavailable" });
+  assert.deepEqual(await invoke({ model: "project" }, { piExecutable: "pi-missing" }).result, { error: "remoteUnavailable" });
+  const waiting = join(home, "waiting");
+  const stalled = invoke({ model: "wait" });
+  for (let n = 0; !existsSync(waiting) && n < 150; n++) await new Promise(resolve => setTimeout(resolve, 40));
+  stalled.child.stdin.end();
+  assert.equal(await stalled.result, null);
+  const pid = Number(readFileSync(waiting, "utf8"));
+  assert.ok(pid > 1);
+  for (let n = 0; n < 30; n++) {
+    try { process.kill(pid, 0); } catch (error) { assert.equal(error.code, "ESRCH"); return; }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.fail("helper still running after stdin closed");
+});
+
+test("remote image models accept built-in and custom desktop APIs and retain reference support", () => {
+  withScratch(({ home, project }) => {
+    const apis = ["openai-images", "openai-responses-image", "google-generative-ai-image", "xai-images",
+      "openrouter-images", "openrouter-chat-images", "pi-image", "custom-art-v1"];
+    writeFileSync(join(home, ".pi", "agent", "models.json"), JSON.stringify({ providers: {
+      fixture: { baseUrl: "https://example.invalid/v1", api: "openai-responses", models: [{ id: "art0" }] },
+    } }));
+    const before = manage(home, project, { operation: "inspectModels", scope: "global" });
+    const changed = manage(home, project, {
+      operation: "mutateModels", scope: "global", expectedState: before.result.stateToken,
+      changes: apis.map((api, index) => ({
+        kind: "model.edit", providerId: "fixture", modelId: "art" + index, modelType: "image",
+        fields: { type: "image", api, input: ["text", "image"], output: ["image"] },
+      })),
+    });
+    assert.equal(changed.ok, true, JSON.stringify(changed));
+    const [chat, ...images] = changed.result.data.providers.fixture.models;
+    assert.deepEqual(chat, { id: "art0" });
+    assert.deepEqual(images.map(item => item.api), apis);
+    assert.ok(images.every(item => item.type === "image" && item.input.join(",") === "text,image"));
   });
 });
 

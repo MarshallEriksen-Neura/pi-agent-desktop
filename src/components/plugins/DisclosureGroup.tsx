@@ -32,22 +32,21 @@ export function DisclosureGroup({
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <section style={{ marginTop: 22 }}>
+    <section style={{ marginTop: 12 }}>
       <Collapsible open={open} onOpenChange={setOpen}>
         <CollapsibleTrigger
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 6,
+            gap: 9,
             width: "100%",
-            padding: "0 16px 7px",
+            padding: "10px 14px",
             border: "none",
-            background: "transparent",
-            fontSize: 12,
-            fontWeight: 600,
-            letterSpacing: "0.04em",
-            textTransform: "uppercase",
-            color: "var(--text-tertiary)",
+            borderRadius: "var(--radius-md)",
+            background: "var(--bg-base)",
+            fontSize: 13,
+            fontWeight: 500,
+            color: "var(--text-secondary)",
             fontFamily: "var(--font-ui)",
             cursor: "pointer",
             textAlign: "left",
@@ -62,7 +61,7 @@ export function DisclosureGroup({
           </motion.span>
           {header}
           {count !== undefined && (
-            <span style={{ opacity: 0.7, fontVariantNumeric: "tabular-nums" }}>
+            <span style={{ marginLeft: "auto", fontVariantNumeric: "tabular-nums" }}>
               {count}
             </span>
           )}
@@ -71,6 +70,7 @@ export function DisclosureGroup({
         <CollapsibleContent>
           <div
             style={{
+              marginTop: 6,
               background: "var(--bg-base)",
               borderRadius: "var(--radius-lg)",
               border: "1px solid var(--separator)",

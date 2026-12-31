@@ -134,7 +134,7 @@ pub struct ChatSessionSave {
     pub authority_session_id: Option<String>,
     #[serde(default = "cache_source")]
     pub source: String,
-    /// Serialized ChatMessage[]. Only oversized local saves project image metadata.
+    /// Serialized ChatMessage[]. Only oversized desktop saves project image metadata.
     pub messages: String,
     pub created_at: i64,
     #[serde(default)]
@@ -349,6 +349,8 @@ where
 struct ImageOptions<'a> {
     provider: &'a str,
     model: &'a str,
+    #[serde(borrow, rename = "targetKey")]
+    target_key: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -396,14 +398,18 @@ fn single_tool<'de, D: serde::Deserializer<'de>>(
     Ok(if count == 1 { tool } else { None })
 }
 
-fn direct_image_bytes(messages: &str) -> usize {
+fn direct_image_bytes(messages: &str, image_target: &str) -> usize {
     let mut bytes = 0;
     let mut de = serde_json::Deserializer::from_str(messages);
     let result = visit_array(&mut de, |message: ImageTurn<'_>| {
         let Some(options) = message.generation else {
             return;
         };
-        if options.provider.trim().is_empty() || options.model.trim().is_empty() {
+        // Images created before SSH support have no target and belong only to local.
+        if options.target_key.unwrap_or("local:") != image_target
+            || options.provider.trim().is_empty()
+            || options.model.trim().is_empty()
+        {
             return;
         }
         let images = match (message.role, message.tools) {
@@ -430,11 +436,31 @@ fn direct_image_bytes(messages: &str) -> usize {
 }
 
 fn validate_chat_save(target_key: &str, session: &ChatSessionSave) -> Result<(), String> {
-    if target_key == "local" && matches!(&session.execution_binding, ExecutionBinding::Local { target_id } if target_id == "local") {
-        validate_local_session_payload(&session.name, &session.preview, &session.messages, direct_image_bytes)
-    } else {
-        validate_session_payload(&session.name, &session.preview, &session.messages)
-    }
+    // SQLite is local even for an SSH conversation. Keep piManagementTargetKey's
+    // revision and workspace checks in addition to the database profile key.
+    let image_target = match &session.execution_binding {
+        ExecutionBinding::Local { target_id } if target_key == "local" && target_id == "local" => {
+            "local:".to_owned()
+        }
+        ExecutionBinding::Ssh {
+            profile_id,
+            profile_revision,
+            remote_cwd,
+            ..
+        } if target_key == format!("ssh:{profile_id}") => {
+            format!("ssh:{profile_id}@{profile_revision}:{remote_cwd}")
+        }
+        _ => {
+            return validate_session_payload(&session.name, &session.preview, &session.messages)
+                .map_err(|error| error.to_string());
+        }
+    };
+    validate_local_session_payload(
+        &session.name,
+        &session.preview,
+        &session.messages,
+        |messages| direct_image_bytes(messages, &image_target),
+    )
     .map_err(|error| error.to_string())
 }
 
@@ -943,7 +969,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_local_direct_image_bytes_receive_extra_storage() {
+    fn only_matching_direct_image_bytes_receive_extra_storage() {
         use pi_backend_core::chat_store::MAX_SESSION_MESSAGES_BYTES;
         let mut session: ChatSessionSave =
             serde_json::from_str(r#"{"id":"s","name":"","messages":"[]","createdAt":1}"#).unwrap();
@@ -955,14 +981,27 @@ mod tests {
             {{"id":"a","role":"assistant","imageGeneration":{{"provider":"p","model":"m"}},"tools":[{{"id":"image-a","status":"done","images":["data:image/png;base64,{data}"]}}]}}
         ]"#
         );
-        assert_eq!(direct_image_bytes(&session.messages), 2 * data.len());
+        assert_eq!(
+            direct_image_bytes(&session.messages, "local:"),
+            2 * data.len()
+        );
         assert!(validate_chat_save("local", &session).is_ok());
         assert!(validate_chat_save("ssh:host", &session).is_err());
         session.execution_binding = serde_json::from_str(
             r#"{"kind":"ssh","profileId":"p","profileRevision":1,"hostAlias":"host","remoteCwd":"/","launcherProtocolVersion":1}"#,
         ).unwrap();
         assert!(validate_chat_save("local", &session).is_err());
+        assert!(validate_chat_save("ssh:p", &session).is_err());
+        session.messages = session.messages.replace(
+            r#""provider":"p""#,
+            r#""provider":"p","targetKey":"ssh:p@1:/""#,
+        );
+        assert!(validate_chat_save("ssh:p", &session).is_ok());
+        assert!(validate_chat_save("ssh:other", &session).is_err());
+        session.messages = session.messages.replace("ssh:p@1:/", "ssh:p@2:/");
+        assert!(validate_chat_save("ssh:p", &session).is_err());
         session.execution_binding = local_execution_binding();
+        assert!(validate_chat_save("local", &session).is_err());
         session.messages = session.messages.replace("imageGeneration", "other");
         assert!(validate_chat_save("local", &session).is_err());
         session.messages = format!(
@@ -975,7 +1014,7 @@ mod tests {
     #[test]
     fn invalid_image_turns_do_not_discount_non_image_content() {
         let message = r#"[{"id":"a","role":"assistant","imageGeneration":{"provider":"p","model":"m"},"tools":[{"id":"image-a","status":"done","images":["data:image/png;base64,iVBORw0KGgo="]}]}]"#;
-        assert_eq!(direct_image_bytes(message), 12);
+        assert_eq!(direct_image_bytes(message, "local:"), 12);
         for invalid in [
             message.replace("image-a", "image-b"),
             message.replace("done", "running"),
@@ -983,7 +1022,7 @@ mod tests {
             message.replace("imageGeneration", "other"),
             format!("{message} trailing"),
         ] {
-            assert_eq!(direct_image_bytes(&invalid), 0);
+            assert_eq!(direct_image_bytes(&invalid, "local:"), 0);
         }
     }
 

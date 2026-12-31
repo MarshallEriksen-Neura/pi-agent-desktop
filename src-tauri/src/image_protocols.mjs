@@ -122,7 +122,7 @@ async function readImageResponse(response, signal) {
   }
 }
 
-function imageResults(api, response) {
+function imageResults(api, response, resultPath) {
   const result = [];
   let chars = 0;
   function add(value, type) {
@@ -131,7 +131,21 @@ function imageResults(api, response) {
     if (result.length >= 8 || chars > imageBatchChars) throw new Error("tooLarge");
     result.push(`data:${mimeType};base64,${data}`);
   }
-  if (api === "google-generative-ai-image") {
+  if (resultPath) {
+    const steps = resultPath.split(".");
+    let visited = 0;
+    const read = (node, index) => {
+      if (++visited > 4096) throw new Error("tooLarge");
+      if (index === steps.length) return add(node);
+      const key = steps[index];
+      if (key === "*") {
+        if (Array.isArray(node)) for (const item of node) read(item, index + 1);
+      } else if (node && typeof node === "object" && Object.hasOwn(node, key)) {
+        read(node[key], index + 1);
+      }
+    };
+    read(response, 0);
+  } else if (api === "google-generative-ai-image") {
     if (!Array.isArray(response?.candidates)) throw new Error("noImages");
     for (const candidate of response.candidates) {
       if (!Array.isArray(candidate?.content?.parts)) continue;
@@ -158,28 +172,25 @@ function imageResults(api, response) {
   return result;
 }
 
-/** Send exactly one billed operation. Auth and cancellation are owned by the caller. */
-export async function generateDirectImages({
-  api, baseUrl, apiKey, headers, model, mainModel, prompt, images = [], size, aspectRatio,
-  signal, fetch: requestFetch = globalThis.fetch,
-}) {
+function imageRequestRefs({ model, prompt, images = [], size, aspectRatio, signal }) {
   if (signal?.aborted) throw new Error("cancelled");
   if (typeof model !== "string" || !model.trim() || typeof prompt !== "string" || !prompt.trim() ||
     !Array.isArray(images) || (size != null && typeof size !== "string") ||
     (aspectRatio != null && typeof aspectRatio !== "string")) throw new Error("invalidRequest");
   if (images.length > 8 || prompt.length > 1024 * 1024) throw new Error("tooLarge");
   let chars = 0;
-  const refs = images.map((url) => {
+  return images.map((url) => {
     if (typeof url !== "string" || !url.startsWith("data:image/")) throw new Error("invalidImage");
     const ref = imageRaster(url);
     chars += ref.data.length;
     if (chars > imageBatchChars) throw new Error("tooLarge");
     return ref;
   });
-  const { path, body } = imagePayload({
-    api, model, mainModel, prompt, images, size: size?.trim().toUpperCase() || undefined,
-    aspectRatio: aspectRatio?.trim() || undefined,
-  }, refs);
+}
+
+/** Send exactly one billed operation. Auth and cancellation are owned by the caller. */
+async function postImagePayload({ baseUrl, apiKey, headers, signal, fetch: requestFetch = globalThis.fetch },
+  api, { path, body }, resultPath) {
   let url, requestHeaders;
   try {
     url = new URL(baseUrl);
@@ -210,5 +221,142 @@ export async function generateDirectImages({
   }
   const payload = await readImageResponse(response, signal);
   if (signal?.aborted) throw new Error("cancelled");
-  return imageResults(api, payload);
+  return imageResults(api, payload, resultPath);
+}
+
+export async function generateDirectImages(options) {
+  const refs = imageRequestRefs(options);
+  const { api, model, mainModel, prompt, images = [], size, aspectRatio } = options;
+  return postImagePayload(options, api, imagePayload({
+    api, model, mainModel, prompt, images, size: size?.trim().toUpperCase() || undefined,
+    aspectRatio: aspectRatio?.trim() || undefined,
+  }, refs));
+}
+
+const imageProtocolFields = new Set(["id", "label", "path", "editPath", "body", "editBody", "resultPath", "editResultPath"]);
+const imageTokens = new Set(["$model", "$prompt", "$images", "$image", "$imageBase64", "$size", "$aspectRatio"]);
+
+function requireImageProtocol(condition) {
+  if (!condition) throw new Error("invalidProtocol");
+}
+
+function imageTemplateObject(value) {
+  return value !== null && typeof value === "object" &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+}
+
+function safeImageField(name) {
+  const key = name.replace(/[-_]/g, "").toLowerCase();
+  return /^[A-Za-z_][\w-]{0,63}$/.test(name) &&
+    !/^(?:proto|prototype|constructor|key|auth|bearer|signature)$/.test(key) &&
+    !/(?:headers?|authorization|authentication|cookies?|apikey|token|secret|password|accesskey|privatekey|credentials?)$/.test(key);
+}
+
+function safeImageLiteral(value) {
+  // Descriptors may be displayed on a different device. Never accept connection
+  // credentials, header literals or external resource references as parameters.
+  return !/[\u0000-\u001f\u007f]|\/\/|\\\\|\b(?:data|file|javascript):/i.test(value) &&
+    !/\b(?:bearer|basic)\s+\S+|(?:authorization|cookie|api[-_]?key|token|secret|password)\s*[:=]/i.test(value) &&
+    !/\b(?:sk-|AIza|gh[pousr]_)[\w-]{6,}|eyJ[\w-]+\.[\w-]+\.[\w-]+/i.test(value);
+}
+
+function imageTemplatePath(value) {
+  requireImageProtocol(typeof value === "string" && value.length <= 256 && safeImageLiteral(value));
+  // A leading slash is cosmetic: never let URL resolution replace a provider's
+  // configured prefix, switch hosts, or decode dot segments.
+  const relative = value.replace(/^\//, "");
+  requireImageProtocol(relative.split("/").every(part => /^[\w~-][\w.~-]*$/.test(part)));
+  return relative;
+}
+
+function imageResultPath(value) {
+  requireImageProtocol(typeof value === "string" && value.length <= 256 && safeImageLiteral(value));
+  const parts = value.split(".");
+  requireImageProtocol(parts.length <= 16 &&
+    parts.every(key => key === "*" || /^(?:0|[1-9]\d{0,8})$/.test(key) || safeImageField(key)));
+  return value;
+}
+
+/** A declarative JSON POST body, never executable code or a source of authentication. */
+export function validateImageProtocol(raw) {
+  requireImageProtocol(imageTemplateObject(raw) && Object.keys(raw).every(field => imageProtocolFields.has(field)));
+  const { id, label } = raw;
+  requireImageProtocol(typeof id === "string" && /^custom-[a-z0-9][a-z0-9-]{0,47}$/.test(id));
+  requireImageProtocol(typeof label === "string" && label.trim() && label.length <= 80 && safeImageLiteral(label));
+  let nodes = 0;
+  function checkBody(body, editing) {
+    requireImageProtocol(imageTemplateObject(body));
+    const tokens = new Set();
+    function inspect(value, depth) {
+      requireImageProtocol(++nodes <= 512 && depth <= 10);
+      if (typeof value === "string") {
+        requireImageProtocol(value.length <= 4096 && safeImageLiteral(value));
+        if (value.includes("$")) {
+          requireImageProtocol(imageTokens.has(value));
+          tokens.add(value);
+        }
+      } else if (Array.isArray(value)) {
+        requireImageProtocol(value.length <= 512);
+        for (const child of value) inspect(child, depth + 1);
+      } else if (imageTemplateObject(value)) {
+        for (const [key, child] of Object.entries(value)) {
+          requireImageProtocol(safeImageField(key));
+          inspect(child, depth + 1);
+        }
+      } else {
+        requireImageProtocol(value === null || typeof value === "boolean" || Number.isFinite(value));
+      }
+    }
+    inspect(body, 0);
+    requireImageProtocol(tokens.has("$prompt"));
+    if (editing) requireImageProtocol(tokens.has("$images") || tokens.has("$image") || tokens.has("$imageBase64"));
+  }
+
+  const protocol = { id, label: label.trim(), path: imageTemplatePath(raw.path), body: raw.body,
+    resultPath: imageResultPath(raw.resultPath) };
+  checkBody(raw.body, raw.editPath !== undefined && raw.editBody === undefined);
+  if (raw.editPath !== undefined) {
+    protocol.editPath = imageTemplatePath(raw.editPath);
+    if (raw.editBody !== undefined) {
+      checkBody(raw.editBody, true);
+      protocol.editBody = raw.editBody;
+    }
+    if (raw.editResultPath !== undefined) protocol.editResultPath = imageResultPath(raw.editResultPath);
+  } else {
+    requireImageProtocol(raw.editBody === undefined && raw.editResultPath === undefined);
+  }
+  requireImageProtocol(Buffer.byteLength(JSON.stringify(protocol)) <= 16 * 1024);
+  return protocol;
+}
+
+export async function generateTemplateImages(raw, options) {
+  const protocol = validateImageProtocol(raw);
+  const refs = imageRequestRefs(options);
+  const editing = refs.length > 0;
+  if (editing && !protocol.editPath) throw new Error("unsupportedInput");
+  const values = {
+    $prompt: options.prompt, $model: options.model, $images: options.images ?? [],
+    $image: options.images?.[0], $imageBase64: refs[0]?.data,
+    $size: options.size?.trim() || undefined, $aspectRatio: options.aspectRatio?.trim() || undefined,
+  };
+  // Repeated references must not inflate a small descriptor into an unbounded request.
+  let remaining = 34 * 1024 * 1024;
+  const sizes = new Map();
+  function render(value) {
+    if (Array.isArray(value)) return value.map(render).filter(item => item !== undefined);
+    if (imageTemplateObject(value)) {
+      return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, render(child)]));
+    }
+    if (!imageTokens.has(value)) return value;
+    const resolved = values[value];
+    if (resolved === undefined) return undefined;
+    if (!sizes.has(value)) sizes.set(value, Buffer.byteLength(JSON.stringify(resolved)));
+    remaining -= sizes.get(value);
+    if (remaining < 0) throw new Error("tooLarge");
+    return resolved;
+  }
+  const path = editing ? protocol.editPath : protocol.path;
+  const body = render(editing ? protocol.editBody ?? protocol.body : protocol.body);
+  const resultPath = editing ? protocol.editResultPath ?? protocol.resultPath : protocol.resultPath;
+  return postImagePayload(options, protocol.id, { path, body }, resultPath);
 }

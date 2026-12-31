@@ -19,6 +19,7 @@ import { useExtUi } from "./ext-ui";
 import { t, type TFunc } from "../i18n";
 import type { GenerateTitleInput, SessionRepositoryPort, SessionScope } from "../backend/ports";
 import type { ExecutionBinding } from "../backend/ports/execution-target";
+import { piManagementTargetKey } from "../backend/ports/pi-management";
 import type { RemoteSessionSummary } from "../backend/ports/remote-profiles";
 import type { WeixinSessionFork } from "../backend/ports/weixin";
 import { getBackendKind, getPort } from "../backend/composition/container";
@@ -687,32 +688,49 @@ function restorePlan(taskId: string, messages: ChatMessage[]): void {
   );
 }
 
+/** Legacy direct images predate remote generation, so an absent target means local only. */
+function scopedImageTurns(cached: ChatMessage[], binding?: ExecutionBinding): ChatMessage[] {
+  const target = piManagementTargetKey(binding, null);
+  return cached.filter(({ imageGeneration }) => !imageGeneration ||
+    (imageGeneration.targetKey ?? "local:") === target);
+}
+
 /** Repaint a task's chat from a stored transcript without tripping the autosave. */
 async function repaint(taskId: string): Promise<Error | null> {
-  restoringTasks.add(taskId);
   try {
     const meta = useSessions.getState().sessions.find((session) => session.id === taskId);
     if (!meta) throw new Error(`Session ${taskId} is not in the active scope`);
-    const messages = await backendLoad(meta);
-    getChatStore(taskId).getState().load(messages);
-    restorePlan(taskId, messages);
-    if (meta.executionBinding?.kind === "ssh") recoverRemoteTitle(taskId, messages);
+    const chat = getChatStore(taskId);
+    const before = chat.getState();
+    if (before.generatingImage) return null;
+    const cached = await backendLoad(meta);
+    // Do not suppress autosave during the read, or replace a turn that completed in the meantime.
+    const current = useSessions.getState();
+    if (current.activeId !== taskId || chat.getState().messages !== before.messages ||
+        !sameExecutionScope(meta.executionBinding, current.executionBinding)) return null;
+    const messages = scopedImageTurns(cached, current.executionBinding);
+    restoringTasks.add(taskId);
+    try {
+      chat.getState().load(messages);
+      restorePlan(taskId, messages);
+      if (meta.executionBinding?.kind === "ssh") recoverRemoteTitle(taskId, messages);
+    } finally {
+      restoringTasks.delete(taskId);
+    }
     return null;
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error));
-  } finally {
-    restoringTasks.delete(taskId);
   }
 }
 
 /** Direct images are stored only in the desktop cache. Pi can split a single
  * turn into many entries, so interleave by user turn instead of message index. */
-function withImageTurns(native: ChatMessage[], cached: ChatMessage[]): ChatMessage[] {
+function withImageTurns(native: ChatMessage[], cached: ChatMessage[], binding?: ExecutionBinding): ChatMessage[] {
   if (!cached.some((m) => m.imageGeneration)) return native;
   const merged: ChatMessage[] = [];
   let offset = 0;
   let pendingUsers = 0;
-  for (const message of cached) {
+  for (const message of scopedImageTurns(cached, binding)) {
     if (!message.imageGeneration) {
       if (message.role === "user") pendingUsers++;
       continue;
@@ -854,8 +872,11 @@ async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
       const snapshot = await remoteSessionRequest(meta, "read");
       if (!current()) return;
       if (snapshot?.serverId === meta.remoteServerId && snapshot?.session?.id === meta.authoritySessionId && snapshot?.transcript) {
-        const messages = sessionEntriesToChatMessages(nativeSnapshotFromJsonl(snapshot.transcript));
-        if (messages.length > 0) {
+        const chat = getChatStore(meta.id).getState();
+        if (chat.streaming || chat.generatingImage || chat.waiting) return;
+        const native = sessionEntriesToChatMessages(nativeSnapshotFromJsonl(snapshot.transcript));
+        if (native.length > 0) {
+          const messages = withImageTurns(native, chat.messages, binding);
           restoringTasks.add(meta.id);
           try {
             getChatStore(meta.id).getState().load(messages);
@@ -991,8 +1012,7 @@ async function hydrateNativeTranscript(
     const state = useSessions.getState();
     if (epoch !== hydrationEpoch || state.activeId !== meta.id) return;
 
-    const messages = meta.executionBinding?.kind === "ssh"
-      ? nativeMessages : withImageTurns(nativeMessages, cachedMessages);
+    const messages = withImageTurns(nativeMessages, cachedMessages, meta.executionBinding);
     restoringTasks.add(meta.id);
     try {
       getChatStore(meta.id).getState().load(messages);

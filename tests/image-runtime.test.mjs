@@ -41,6 +41,8 @@ test("installed Pi resolves scoped credentials and routes direct and Agent image
   t.after(async () => {
     server.closeAllConnections();
     server.close();
+    await unlink(join(dir, "image-apis", "custom-studio.json")).catch(() => {});
+    await rmdir(join(dir, "image-apis")).catch(() => {});
     for (const file of await readdir(dir, { withFileTypes: true })) {
       if (file.isFile()) await unlink(join(dir, file.name));
     }
@@ -53,6 +55,8 @@ test("installed Pi resolves scoped credentials and routes direct and Agent image
     calls.push({ path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
     res.setHeader("content-type", "application/json");
     const result = {
+      "/v1/studio/create": { pictures: [{ pixels: png }] },
+      "/v1/studio/edit": { edited: { pixels: png } },
       "/v1/responses": { output: [{ type: "image_generation_call", result: png }] },
       "/v1/image": { output: [{ type: "image", data: png, mimeType: "image/png" }] },
       "/v1/chat/completions": { choices: [{ message: { images: [{ image_url: { url } }] } }] },
@@ -74,6 +78,7 @@ test("installed Pi resolves scoped credentials and routes direct and Agent image
       { id: "pi-art", type: "image", api: "pi-image" },
       { id: "gemini-3-pro-image", type: "image", api: "google-generative-ai-image" },
       { id: "grok-imagine-image", type: "image", api: "xai-images" },
+      { id: "studio", type: "image", api: "custom-studio", input: ["text", "image"] },
     ] } } };
   await writeFile(join(dir, "models.json"), JSON.stringify(config));
   const helper = join(dir, "request.mjs");
@@ -85,7 +90,7 @@ test("installed Pi resolves scoped credentials and routes direct and Agent image
       if (error) return reject(error);
       try { resolve(JSON.parse(stdout)); } catch (e) { reject(e); }
     });
-    child.stdin.end(JSON.stringify({ provider: "fixture", model: id, images: [], prompt: "fixture", ...extra }));
+    child.stdin.end(JSON.stringify(extra.operation ? extra : { provider: "fixture", model: id, images: [], prompt: "fixture", ...extra }));
   });
   assert.deepEqual(await run(), { images: [url] });
   assert.deepEqual(await run({ images: [url] }), { images: [url] });
@@ -103,7 +108,24 @@ test("installed Pi resolves scoped credentials and routes direct and Agent image
   assert.equal(calls[0].headers["x-test-model"], "m");
   assert.match(calls[1].headers["content-type"], /^multipart\/form-data; boundary=/);
   assert.equal(JSON.parse(calls[2].body).model, "main");
+  const protocol = { id: "custom-studio", label: "Studio", path: "studio/create", editPath: "studio/edit",
+    body: { model: "$model", request: { text: "$prompt", ratio: "$aspectRatio" } },
+    editBody: { text: "$prompt", input: "$image" }, resultPath: "pictures.*.pixels", editResultPath: "edited.pixels" };
+  const saved = await run({ operation: "saveProtocol", expectedRevision: null, protocol });
+  assert.equal(saved.catalog.protocols[0].id, "custom-studio");
+  assert.equal(saved.catalog.models.find(m => m.provider === "fixture" && m.id === "studio").edit, true);
+  assert.deepEqual(await run({ model: "studio", aspectRatio: "3:4" }), { images: [url] });
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { model: "studio", request: { text: "fixture", ratio: "3:4" } });
+  assert.deepEqual(await run({ model: "studio", images: [url] }), { images: [url] });
+  assert.equal(calls.at(-1).path, "/v1/studio/edit");
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "fixture", input: url });
 
+  const prior = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prior;
+  });
   const pi = await import(pathToFileURL(dist).href);
   const runtime = await pi.ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"),
     refreshOnCreate: false });
@@ -118,6 +140,11 @@ test("installed Pi resolves scoped credentials and routes direct and Agent image
     assert.equal(result.stopReason, "stop", result.errorMessage);
     assert.equal(result.output[0].data, png);
     assert.equal(calls.at(-1).path, "/v1/images/generations");
-    assert.equal(calls.length, 9);
+    const custom = await registry.generateImages(registry.getModelOfType("image", "fixture", "studio"),
+      { input: [{ type: "text", text: "agent" }] });
+    assert.equal(custom.stopReason, "stop", custom.errorMessage);
+    assert.equal(custom.output[0].data, png);
+    assert.equal(calls.at(-1).path, "/v1/studio/create");
+    assert.equal(calls.length, 12);
   } finally { await runtime.dispose(); }
 });

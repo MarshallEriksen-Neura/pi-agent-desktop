@@ -1,12 +1,13 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { motion } from "motion/react";
 import { Archive, Ban, Send, Smartphone, WifiOff, X } from "lucide-react";
 import type { RemoteMessage } from "@pi/remote-control-contracts";
 import { useRemoteConversations } from "@/lib/remote-conversations/store";
 import { useT } from "@/lib/i18n";
 import { AGENT_PANEL_WIDTH_DEFAULT } from "@/lib/store";
+import { useChatScroller } from "@/lib/use-chat-scroller";
 import type { ChatMessage } from "@/lib/pi/chat";
 import { MessageBubble, hasRenderableContent } from "./MessageBubble";
 import { IconButton, SectionLabel } from "./primitives";
@@ -35,7 +36,7 @@ export function RemoteConversationPanel({ width }: { width?: number } = {}) {
   const archive = useRemoteConversations((s) => s.archive);
   const deselect = useRemoteConversations((s) => s.deselect);
   const [draft, setDraft] = useState("");
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const { scroller: scrollRef, scrollerRef, contentRef, stopScroll } = useChatScroller(selected?.conversationId);
 
   const archived = selected?.status === "archived";
   const canSend = !!selected && !archived && !sending;
@@ -59,6 +60,7 @@ export function RemoteConversationPanel({ width }: { width?: number } = {}) {
     setDraft("");
     void append(prompt).then((ok) => {
       if (!ok) setDraft(prompt); // keep the text so the send can be retried
+      stopScroll();
       scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
     });
   };
@@ -161,40 +163,42 @@ export function RemoteConversationPanel({ width }: { width?: number } = {}) {
 
       {/* transcript — plain scroller, not virtualized: the gateway caps a page
           at 100 messages, well under the count that needs windowing. */}
-      <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "0 12px" }}>
-        {!selected && !error && (
-          <p style={{ fontSize: 12.5, color: "var(--text-tertiary)", padding: "10px 2px" }}>
-            {t("common.loading")}
-          </p>
-        )}
-        {selected && bubbles.length === 0 && (
-          <p style={{ fontSize: 12.5, color: "var(--text-tertiary)", padding: "10px 2px" }}>
-            {t("remoteTasks.waiting")}
-          </p>
-        )}
-        {bubbles.map((m, i) => (
-          <div key={m.id} style={{ display: "flow-root" }}>
-            <MessageBubble
-              m={m}
-              animateIn={i === bubbles.length - 1}
-              tight={bubbles[i - 1]?.role === "assistant"}
-            />
-          </div>
-        ))}
-        {/* Fidelity is a real difference, not a bug — say so once, at the end of
-            the transcript, instead of letting missing tool cards read as broken. */}
-        {selected && bubbles.length > 0 && (
-          <p
-            style={{
-              fontSize: 11,
-              color: "var(--text-tertiary)",
-              padding: "8px 2px 12px",
-              lineHeight: 1.5,
-            }}
-          >
-            {t("remoteTasks.textOnlyNote")}
-          </p>
-        )}
+      <div ref={scrollerRef} style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "0 12px" }}>
+        <div ref={contentRef} style={{ display: "flow-root" }}>
+          {!selected && !error && (
+            <p style={{ fontSize: 12.5, color: "var(--text-tertiary)", padding: "10px 2px" }}>
+              {t("common.loading")}
+            </p>
+          )}
+          {selected && bubbles.length === 0 && (
+            <p style={{ fontSize: 12.5, color: "var(--text-tertiary)", padding: "10px 2px" }}>
+              {t("remoteTasks.waiting")}
+            </p>
+          )}
+          {bubbles.map((m, i) => (
+            <div key={m.id} style={{ display: "flow-root" }}>
+              <MessageBubble
+                m={m}
+                animateIn={i === bubbles.length - 1}
+                tight={bubbles[i - 1]?.role === "assistant"}
+              />
+            </div>
+          ))}
+          {/* Fidelity is a real difference, not a bug — say so once, at the end of
+              the transcript, instead of letting missing tool cards read as broken. */}
+          {selected && bubbles.length > 0 && (
+            <p
+              style={{
+                fontSize: 11,
+                color: "var(--text-tertiary)",
+                padding: "8px 2px 12px",
+                lineHeight: 1.5,
+              }}
+            >
+              {t("remoteTasks.textOnlyNote")}
+            </p>
+          )}
+        </div>
       </div>
 
       {/* composer — append-only; queues behind a running turn */}

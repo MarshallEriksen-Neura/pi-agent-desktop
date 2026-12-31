@@ -12,6 +12,7 @@ import { getActiveTaskId, useTaskContext } from "./task-context";
 import { DEFAULT_TASK_ID } from "../backend/ports/pi-process";
 import type { ExecutionBinding } from "../backend/ports/execution-target";
 import { getChatRecoveryTarget } from "../orchestration/chat-recovery";
+import { ensureThinkingDefaults } from "./auto-thinking";
 
 // Re-export so `usePiSettings` resolves whether imported from here or from
 // "@/lib/pi/settings" — guards against stale bundler graphs.
@@ -374,6 +375,18 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
             executionBinding: opts?.executionBinding,
             attachAfter: opts?.attachAfter,
           });
+          if (binding?.kind === "ssh" && !binding.remoteTaskId) {
+            // SSH startup must not wait for a second connection to inspect settings.
+            // Pi may already have read models.json when a background patch lands.
+            const session = sessionRevision;
+            void ensureThinkingDefaults(binding).then(async (changed) => {
+              if (!changed) return;
+              const { usePiManagement } = await import("./management");
+              if (session === sessionRevision && get().status !== "disconnected") {
+                usePiManagement.setState(({ dirtyTasks }) => ({ dirtyTasks: { ...dirtyTasks, [taskId]: true } }));
+              }
+            }).catch(() => console.warn("Could not refresh remote thinking defaults."));
+          }
           if (get().status !== "disconnected") {
             set((state) => ({
               status: state.status === "connecting" ? "ready" : state.status,

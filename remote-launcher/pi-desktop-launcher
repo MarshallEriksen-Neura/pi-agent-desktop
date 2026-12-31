@@ -13,6 +13,16 @@ case "$questionnaire_source" in
   __*) questionnaire_source='' ;;
   *) questionnaire_capability=',"weixin-questionnaire-v1"' ;;
 esac
+image_helper='__PI_DESKTOP_IMAGE_HELPER_SOURCE__'
+image_extension='__PI_DESKTOP_IMAGE_EXTENSION_SOURCE__'
+image_capability=''
+case "$image_helper" in
+  __*|'') image_helper='' ;;
+  *) image_capability=',"pi-image-generation-v1","pi-image-catalog-v1"' ;;
+esac
+case "$image_extension" in
+  __*) image_extension='' ;;
+esac
 
 # Answered in `sh`, before any node discovery, and deliberately first: a desktop
 # needs to know what this launcher supports even when node is missing or broken,
@@ -44,7 +54,7 @@ if [ "$mode" = "--capabilities" ]; then
     printf '%s\n' 'capabilities_invalid_arguments' >&2
     exit 64
   fi
-  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":43,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","workspace-upload-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
+  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":45,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","workspace-upload-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability$image_capability" ']}'
   exit 0
 fi
 
@@ -104,7 +114,7 @@ elif [ "$mode" = "--stop" ] || [ "$mode" = "--send" ]; then
     exit 64
   fi
   decoded="$payload"
-elif [ "$mode" = "--run" ] || [ "$mode" = "--preflight" ] || \
+elif [ "$mode" = "--run" ] || [ "$mode" = "--preflight" ] || [ "$mode" = "--generate-image" ] || \
      [ "$mode" = "--start-detached" ] || [ "$mode" = "--supervise" ] || \
      [ "$mode" = "--attach" ] || [ "$mode" = "--workspace" ] || \
      [ "$mode" = "--repository" ] || [ "$mode" = "--fork-session" ] || [ "$mode" = "--sessions" ] || [ "$mode" = "--control" ]; then
@@ -175,8 +185,14 @@ export PI_DESKTOP_SESSIONS_SYNC="$sessions_sync"
 export PI_DESKTOP_EXPECTED_SERVER_ID="${3:-}"
 export PI_DESKTOP_TASK_CONTROLLER_ID="${4:-}"
 export PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE=''
+export PI_DESKTOP_IMAGE_SOURCE=''
 case "$mode" in
-  --run|--supervise) export PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE="$questionnaire_source" ;;
+  --run|--supervise)
+    export PI_DESKTOP_WEIXIN_QUESTIONNAIRE_SOURCE="$questionnaire_source"
+    export PI_DESKTOP_IMAGE_SOURCE="$image_extension" ;;
+  --generate-image)
+    export PI_DESKTOP_IMAGE_SOURCE="$image_helper"
+    unset NODE_OPTIONS NODE_PATH ;;
 esac
 # `--start-detached` re-enters this same file as `--supervise`, so it needs its own
 # path. `node -e` leaves nothing useful in argv, but `sh` still has $0.
@@ -187,10 +203,32 @@ const { spawn } = require("node:child_process");
 // As in pi_bridge, Pi gives a loaded /mcp extension priority over this fallback.
 function sessionArgs(payload) {
   const args = ["--mode", "rpc", "-e", "builtin:mcp"];
+  const source = process.env.PI_DESKTOP_IMAGE_SOURCE;
+  delete process.env.PI_DESKTOP_IMAGE_SOURCE;
+  if (source) {
+    try {
+      args.push("-e", prepareImageScript(source));
+    } catch {
+      process.stderr.write("image_extension_unavailable\n");
+    }
+  }
   if (typeof payload.resumePath === "string" && payload.resumePath.length > 0) {
     args.push("--session", payload.resumePath);
   }
   return args;
+}
+
+function prepareImageScript(source) {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "pi-desktop-image-"));
+  const script = path.join(directory, "images.mjs");
+  process.once("exit", () => {
+    try { fs.unlinkSync(script); } catch { /* best effort */ }
+    try { fs.rmdirSync(directory); } catch { /* best effort */ }
+  });
+  fs.writeFileSync(script, Buffer.from(source, "base64"), { flag: "wx", mode: 0o600 });
+  return script;
 }
 
 function addWeixinQuestionnaire(enabled, args, parentDirectory) {
@@ -3383,8 +3421,7 @@ function taskFail(errorCode, detail) {
   taskReply(detail === undefined ? { ok: false, errorCode } : { ok: false, errorCode, detail });
 }
 
-// `--supervise` is the one mode that returns instead of exiting, because it has to
-// stay in the event loop. That makes this an either/or rather than a fall-through.
+// Long-lived modes stay in the event loop. Never fall through into a Pi launch.
 if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--manage") runManagement();
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--provider-sync") runProviderSync();
 else if (process.env.PI_DESKTOP_LAUNCHER_MODE === "--workspace") runWorkspaceMode();
@@ -4268,16 +4305,214 @@ function runSessionForkMode() {
   taskReply(reply);
 }
 
-/** Run and preflight: the original V1 surface, now explicitly not reachable
+// Locate the package behind the configured Pi executable, never a dependency
+// discovered by importing from the user's working tree.
+function imagePiEntry(executable) {
+  const path = require("node:path");
+  const fs = require("node:fs");
+  const candidates = path.isAbsolute(executable) ? [executable]
+    : executable.includes("/") ? [] : (process.env.PATH ?? "").split(path.delimiter)
+      .filter(directory => path.isAbsolute(directory)).map(directory => path.join(directory, executable));
+  const bin = candidates.find(filename => {
+    try {
+      fs.accessSync(filename, fs.constants.X_OK);
+      return fs.statSync(filename).isFile();
+    } catch { return false; }
+  });
+  if (!bin) throw Error("remoteUnavailable");
+  const real = fs.realpathSync(bin);
+  const roots = new Set([path.resolve(path.dirname(real), "..")]);
+  const name = "@earendil-works/pi-coding-agent";
+  for (const file of new Set([real, bin])) {
+    const directory = path.dirname(file);
+    const prefix = path.dirname(directory);
+    const install = path.join(prefix, "install");
+    try {
+      const marker = JSON.parse(fs.readFileSync(path.join(install, "managed-install.json"), "utf8"));
+      const version = fs.readFileSync(path.join(install, "current-version"), "utf8").trim();
+      if (marker.kind === "pi-managed-install" && marker.schemaVersion === 1 && marker.layout === "releases-v1" &&
+          /^[a-zA-Z0-9_+-][a-zA-Z0-9._+-]*$/.test(version)) {
+        roots.add(path.join(install, "releases", version, "node_modules", name));
+      }
+    } catch { /* regular npm installation */ }
+    for (const base of [directory, prefix, path.join(prefix, "lib")]) {
+      roots.add(path.join(base, "node_modules", name));
+    }
+  }
+  for (const root of roots) {
+    const entry = path.join(root, "dist", "index.js");
+    try {
+      if (fs.statSync(entry).isFile() && JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).name === name) {
+        return entry;
+      }
+    } catch { /* another installation layout */ }
+  }
+  throw Error("remoteUnavailable");
+}
+
+function imageFields(value, keys) {
+  return value != null && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).every(key => keys.includes(key));
+}
+
+function imageId(value) {
+  return typeof value === "string" && /^custom-[a-z0-9][a-z0-9-]{0,47}$/.test(value);
+}
+
+function imageRevision(value) {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function imageProtocolShape(value, stored) {
+  const plain = item => item !== null && typeof item === "object" && !Array.isArray(item);
+  return imageFields(value, ["id", "label", "path", "editPath", "body", "editBody", "resultPath", "editResultPath", "revision"]) &&
+    imageId(value.id) && ["label", "path", "resultPath"].every(k => typeof value[k] === "string") &&
+    ["editPath", "editResultPath"].every(k => value[k] === undefined || typeof value[k] === "string") &&
+    plain(value.body) && (value.editBody === undefined || plain(value.editBody)) &&
+    (stored ? imageRevision(value.revision) : value.revision === undefined);
+}
+
+function validImageAction(request) {
+  switch (request.operation) {
+    case "catalog": return imageFields(request, ["operation"]);
+    case "discover": return imageFields(request, ["operation", "provider"]) &&
+      typeof request.provider === "string" && request.provider.length <= 512 && request.provider.trim().length > 0 &&
+      !/[\u0000-\u001f\u007f]/.test(request.provider);
+    case "saveProtocol": return imageFields(request, ["operation", "protocol", "expectedRevision"]) &&
+      imageProtocolShape(request.protocol, false) && (request.expectedRevision === null || imageRevision(request.expectedRevision));
+    case "removeProtocol": return imageFields(request, ["operation", "id", "expectedRevision"]) &&
+      imageId(request.id) && imageRevision(request.expectedRevision);
+    default: return false;
+  }
+}
+
+function validImageCatalog(catalog) {
+  return imageFields(catalog, ["models", "protocols", "issues"]) &&
+    Array.isArray(catalog.models) && catalog.models.every(m =>
+      imageFields(m, ["provider", "id", "api", "input", "generate", "edit", "known"]) &&
+      ["provider", "id", "api"].every(k => typeof m[k] === "string") &&
+      ["input", "generate", "edit"].every(k => typeof m[k] === "boolean") &&
+      (m.known === undefined || typeof m.known === "boolean")) &&
+    Array.isArray(catalog.protocols) && catalog.protocols.every(p => imageProtocolShape(p, true)) &&
+    Array.isArray(catalog.issues) && catalog.issues.every(issue =>
+      ["invalidProtocol", "conflict", "tooLarge", "unavailable", "noModels", "unsupportedApi"].includes(issue));
+}
+
+// The desktop writes one JSON line, then leaves the SSH channel open. Closing
+// it cancels this job only. The isolated helper itself receives ordinary EOF.
+function runImageMode(payload) {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = process.env.PI_DESKTOP_IMAGE_SOURCE;
+  delete process.env.PI_DESKTOP_IMAGE_SOURCE;
+  const limit = 34 * 1024 * 1024;
+  let child;
+  let done = false;
+  const deadline = setTimeout(() => finish({ error: "timeout" }), 298000);
+  function finish(reply) {
+    if (done) return;
+    done = true;
+    clearTimeout(deadline);
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (!reply) process.exit(0);
+    process.stdout.write(JSON.stringify(reply) + "\n", () => process.exit(0));
+  }
+  const disconnect = () => finish(null);
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) process.once(signal, disconnect);
+  process.stdout.once("error", () => process.exit(0));
+  process.stdin.once("end", disconnect);
+  process.stdin.once("error", disconnect);
+  if (!source) return finish({ error: "launcherUpgrade" });
+  if (payload.resumePath != null || Object.keys(payload).some(k =>
+    !["protocolVersion", "piExecutable", "cwd", "resumePath", "expectedServerId"].includes(k))) {
+    return finish({ error: "invalidRequest" });
+  }
+  let requestBytes = 0;
+  const chunks = [];
+  process.stdin.on("data", chunk => {
+    if (done) return;
+    const lf = chunk.indexOf(10);
+    requestBytes += chunk.length;
+    if (requestBytes > limit) return finish({ error: "tooLarge" });
+    if (child || (lf >= 0 && lf !== chunk.length - 1)) return finish({ error: "invalidRequest" });
+    chunks.push(chunk);
+    if (lf < 0) return;
+    const input = Buffer.concat(chunks, requestBytes);
+    chunks.length = 0;
+    let catalog = false;
+    try {
+      const request = JSON.parse(input);
+      catalog = Object.hasOwn(request, "operation");
+      if (catalog) {
+        if (requestBytes > 24 * 1024) return finish({ error: "tooLarge" });
+        if (!validImageAction(request)) return finish({ error: "invalidRequest" });
+      } else if (!imageFields(request, ["provider", "model", "api", "mainModel", "prompt", "images", "size", "aspectRatio"])) {
+        return finish({ error: "invalidRequest" });
+      }
+    } catch { return finish({ error: "invalidRequest" }); }
+    try {
+      checkRemoteServerIdentity(payload.expectedServerId);
+      if (!fs.statSync(payload.cwd).isDirectory()) throw Error("workspaceUnavailable");
+      const entry = imagePiEntry(payload.piExecutable);
+      const script = prepareImageScript(source);
+      const env = { ...projectAgentEnvironment(payload.cwd) };
+      if (env.PI_CODING_AGENT_DIR) {
+        env.PI_CODING_AGENT_DIR = path.resolve(payload.cwd, env.PI_CODING_AGENT_DIR);
+      }
+      child = spawn(process.execPath, [script, entry], {
+        cwd: path.dirname(script), env, stdio: ["pipe", "pipe", "ignore"],
+      });
+    } catch { return finish({ error: "remoteUnavailable" }); }
+    const unavailable = () => finish({ error: "remoteUnavailable" });
+    child.once("error", unavailable);
+    child.stdin.once("error", unavailable);
+    child.stdout.once("error", unavailable);
+    const output = [];
+    let bytes = 0;
+    child.stdout.on("data", data => {
+      bytes += data.length;
+      if (bytes > (catalog ? 2 * 1024 * 1024 : limit)) return finish({ error: "tooLarge" });
+      output.push(data);
+    });
+    child.once("close", code => {
+      if (done) return;
+      if (code !== 0) return unavailable();
+      try {
+        const reply = JSON.parse(Buffer.concat(output, bytes));
+        if (catalog && imageFields(reply, ["catalog"]) && validImageCatalog(reply.catalog)) {
+          return finish({ catalog: reply.catalog });
+        }
+        if (!catalog && Array.isArray(reply?.images) && reply.images.length > 0 && reply.images.length <= 8 &&
+            reply.images.every(url => typeof url === "string" && url.length <= 16 * 1024 * 1024 + 32 &&
+              /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(url))) {
+          return finish({ images: reply.images });
+        }
+        if (typeof reply?.error === "string" && /^(?:http:[45]\d\d|unsupportedOptions|noImages|invalidImage|invalidResponse|missingMainModel|unsupportedApi|network|tooLarge|missingModel|credentials|unsupportedInput|invalidRequest|invalidProtocol|conflict|inUse|noModels|unavailable|cancelled|timeout|failed)$/.test(reply.error)) {
+          return finish({ error: reply.error });
+        }
+      } catch { /* suppress unexpected runtime output */ }
+      finish({ error: "invalidResponse" });
+    });
+    child.stdin.end(input);
+  });
+}
+
+/** Run, image generation and preflight share validation and are never reachable
  *  from a task mode. Keeping it in a function is what makes the two mutually
  *  exclusive structurally — a task mode that returns instead of exiting used to
  *  fall through here and start a second pi on the same session. */
 function runLauncherMode() {
+  const mode = process.env.PI_DESKTOP_LAUNCHER_MODE;
+  const invalid = message => {
+    if (mode !== "--generate-image") fail(message);
+    writeReplySync('{"error":"invalidRequest"}\n');
+    process.exit(0);
+  };
   let payload;
   try {
     payload = JSON.parse(process.env.PI_DESKTOP_LAUNCHER_PAYLOAD);
   } catch {
-    fail("invalid launcher payload");
+    invalid("invalid launcher payload");
   }
 
   const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
@@ -4293,7 +4528,6 @@ function runLauncherMode() {
     Buffer.byteLength(value) <= MAX_REMOTE_PATH_BYTES &&
     !CONTROL_CHAR.test(value);
 
-  const mode = process.env.PI_DESKTOP_LAUNCHER_MODE;
   // `cwd` is required to run pi and optional to preflight it. A workspace is chosen
   // per conversation rather than stored on a profile, so checking a host's readiness
   // has to be possible before any directory has been picked.
@@ -4309,9 +4543,10 @@ function runLauncherMode() {
       payload.resumePath !== undefined &&
       !validRemotePath(payload.resumePath))
   ) {
-    fail("unsupported launcher payload");
+    invalid("unsupported launcher payload");
   }
 
+  if (mode === "--generate-image") return runImageMode(payload);
   if (mode === "--preflight") {
     const fs = require("node:fs");
     const path = require("node:path");

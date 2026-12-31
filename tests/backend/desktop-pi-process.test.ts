@@ -76,7 +76,7 @@ const REMOTE_BINDING: ExecutionBinding = {
   launcherProtocolVersion: 1,
 };
 
-test("Pi startup waits for automatic thinking settings and skips preparation on reattach", async () => {
+test("local startup waits for thinking settings, attached SSH starts immediately and reattach skips preparation", async () => {
   const backend = new FakeDesktopBackend();
   const gate = deferred<boolean>();
   const started = deferred<void>();
@@ -95,6 +95,9 @@ test("Pi startup waits for automatic thinking settings and skips preparation on 
   assert.equal(backend.calls[0].command, "pi_start");
   await port.stop();
   backend.startResult = Promise.resolve({ generation: 2, targetId: "ssh:work" });
+  const attached = new DesktopPiProcessPort("attached", REMOTE_BINDING, dependencies);
+  await attached.start();
+  await attached.stop();
   const remote = new DesktopPiProcessPort("reattach", { ...REMOTE_BINDING, kind: "ssh", remoteTaskId: "task" }, dependencies);
   await remote.start();
   await remote.stop();

@@ -73,9 +73,9 @@ test("locks the strict desktop adapter boundary and command inventory", () => {
   // Two remote operations and two image commands, minus the removed MCP package probe.
   // The offline Pi thinking catalog adds one read command.
   // Scoped removal of a Pi skill is independent of the shared Skills CLI.
-  // Desktop alerts check the native permission and send through the notification plugin.
+  // Desktop alerts use the plugin permission check and a sound-aware native command.
   // Native SSH file selection and upload, plus cancellation.
-  assert.equal(result.inventory.commandUniqueCount, 125);
+  assert.equal(result.inventory.commandUniqueCount, 126);
 });
 
 test("locks the desktop command names and Pi process event names", () => {
@@ -93,6 +93,7 @@ test("locks the desktop command names and Pi process event names", () => {
     "chat_session_trash_purge",
     "chat_session_trash_restore",
     "chat_sessions_list",
+    "desktop_notify",
     "fs_create_dir",
     "fs_create_file",
     "fs_delete",
@@ -125,6 +126,7 @@ test("locks the desktop command names and Pi process event names", () => {
     "pi_generate_commit_message",
     "pi_generate_image",
     "pi_generate_title",
+    "pi_image_catalog",
     "pi_image_models",
     "pi_send",
     "pi_session_read",
@@ -134,7 +136,6 @@ test("locks the desktop command names and Pi process event names", () => {
     "pi_stop",
     "pi_thinking_models",
     "plugin:notification|is_permission_granted",
-    "plugin:notification|notify",
     "project_open",
     // a project opened on an SSH host: recorded in recents, but nothing local moves
     "project_open_remote",

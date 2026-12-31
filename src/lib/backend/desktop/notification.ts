@@ -76,8 +76,8 @@ export const desktopNotificationPort = {
         if (cached !== "granted") return;
         lastClickHandler = input.onClick ?? null;
         if (input.onClick) void attachActionListener();
-        await desktopInvoke("plugin:notification|notify", {
-          options: { title: input.title, body: input.body },
+        await desktopInvoke("desktop_notify", {
+          title: input.title, body: input.body, sound: input.sound,
         });
       } catch (err) {
         console.warn("Failed to show notification:", err);

@@ -101,7 +101,7 @@ export function ComposerInput({
   const queuedCount = queue.filter((q) => q.kind === "followUp").length;
   const showLongEditor = Boolean(draft.trim()) && (isLongText(draft) || textareaOverflowing);
   const hasLongTextDraft = Boolean(longTextDraft?.trim());
-  const directImage = imageComposer?.active && !imageComposer.remote;
+  const directImage = imageComposer?.active;
   const canSend = !readOnly && !stopping && !generatingImage && !imageComposer?.blocked && !(directImage && busy)
     && Boolean(draft.trim() || hasLongTextDraft || (!directImage && attachments.length > 0));
   const documentStats = longTextDraft !== null ? longTextStats(longTextDraft) : null;

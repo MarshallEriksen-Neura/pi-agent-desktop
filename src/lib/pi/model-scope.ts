@@ -41,13 +41,15 @@ export function hasGlobEntry(entries: readonly string[]): boolean {
 
 /** Is this exact provider+model named by the scope list? */
 export function isModelEnabled(
-  entries: readonly string[],
+  entries: readonly string[] | ReadonlySet<string>,
   provider: string,
   id: string
 ): boolean {
   const ref = modelRef(provider, id);
   // `e === id` is the legacy bare-id form; it matches every provider serving it.
-  return entries.some((e) => e === ref || e === id);
+  return "has" in entries
+    ? entries.has(ref) || entries.has(id)
+    : entries.some((e) => e === ref || e === id);
 }
 
 /**
@@ -69,21 +71,18 @@ export function toggleModelEnabled(
     return entries.includes(ref) ? [...entries] : [...entries, ref];
   }
 
-  const out: string[] = [];
-  const push = (e: string) => {
-    if (!out.includes(e)) out.push(e);
-  };
+  const out = new Set<string>();
   for (const entry of entries) {
     if (entry === ref) continue; // this model's own ref — the one being removed
     if (entry === id) {
       for (const sib of allModels) {
-        if (sib.id === id && sib.provider !== provider) push(modelRef(sib.provider, sib.id));
+        if (sib.id === id && sib.provider !== provider) out.add(modelRef(sib.provider, sib.id));
       }
       continue;
     }
-    push(entry);
+    out.add(entry);
   }
-  return out;
+  return [...out];
 }
 
 /**

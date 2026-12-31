@@ -99,7 +99,31 @@ test("retrying a cached image in an SSH task never calls the local service or ch
   await chat.getState().retryLast();
   assert.equal(calls, 0);
   assert.deepEqual(sent, []);
-  assert.equal(chat.getState().messages[1].errorText, imageGenerationError("unavailable"));
+  assert.equal(chat.getState().messages[1].errorText, imageGenerationError("targetChanged"));
+});
+
+test("an SSH image retry refuses a changed profile revision and never falls back to local", async () => {
+  const { ports, sent } = setup();
+  const chat = getChatStore("ssh");
+  let calls = 0;
+  let profileRevision = 1;
+  configureChatRecovery({ getTarget: () => ({ executionBinding: {
+    kind: "ssh", profileId: "host", profileRevision, hostAlias: "host",
+    remoteCwd: "/project", launcherProtocolVersion: 1,
+  } }) });
+  ports.piConfiguration.generateImage = async (payload, _signal, binding) => {
+    calls++;
+    assert.equal(binding?.kind, "ssh");
+    assert.deepEqual(payload, request);
+    throw new Error("http:404");
+  };
+  await chat.getState().generateImage({ ...request, targetKey: "ssh:host@1:/project" });
+  assert.equal(chat.getState().messages[1].errorText, imageGenerationError("http:404"));
+  profileRevision++;
+  await chat.getState().retryLast();
+  assert.equal(chat.getState().messages[1].errorText, imageGenerationError("targetChanged"));
+  assert.equal(calls, 1);
+  assert.deepEqual(sent, []);
 });
 
 test("stopping, clearing, loading and disposing isolate delayed responses from other runs", async () => {

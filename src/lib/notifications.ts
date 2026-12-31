@@ -2,6 +2,7 @@
 
 import { getPort } from "./backend/composition/container";
 import type { ShowNotificationInput } from "./backend/ports/notification";
+import { useUI } from "./store";
 
 export type NotificationPermissionState =
   | "granted"
@@ -40,10 +41,10 @@ export async function refreshNotificationPermission(): Promise<NotificationPermi
 /** Show an OS notification. By default, only alert while the window is hidden. */
 export function showNotification(
   title: string,
-  options: Omit<ShowNotificationInput, "title">
+  options: Omit<ShowNotificationInput, "title" | "sound">
 ): void {
   if (typeof window === "undefined") return;
-  getPort("notification").show({ title, ...options });
+  getPort("notification").show({ title, ...options, sound: useUI.getState().notificationSettings.sound });
 }
 
 /** Initialize notification permission state on app load. */

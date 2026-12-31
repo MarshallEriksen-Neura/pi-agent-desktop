@@ -18,7 +18,7 @@ test("desktop task alerts follow successful settlements, even with a stale Windo
   const settings = useUI.getState().notificationSettings;
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
-  const alerts: { title: string; body: string }[] = [];
+  const alerts: { title: string; body: string; sound: boolean }[] = [];
   let granted = true;
   let line!: (data: string) => void;
   const process: PiProcessPort = {
@@ -38,9 +38,9 @@ test("desktop task alerts follow successful settlements, even with a stale Windo
       Notification: { permission: "denied" },
       __TAURI_INTERNALS__: {
         transformCallback: () => 1,
-        async invoke(command: string, args: { options: (typeof alerts)[number] }) {
+        async invoke(command: string, args: (typeof alerts)[number]) {
           if (command === "plugin:notification|is_permission_granted") return granted;
-          if (command === "plugin:notification|notify") alerts.push(args.options);
+          if (command === "desktop_notify") alerts.push(args);
         },
       },
     } });
@@ -50,7 +50,7 @@ test("desktop task alerts follow successful settlements, even with a stale Windo
     assert.equal(await desktopNotificationPort.refreshPermission(), "granted");
     setActiveTaskId(taskId);
     setSessionTitle(taskId, "Review");
-    useUI.setState({ notificationSettings: { enabled: true } });
+    useUI.setState({ notificationSettings: { enabled: true, sound: true } });
     configurePiClientForTests(process);
     const chat = getChatStore(taskId);
     chat.getState().init();
@@ -73,6 +73,7 @@ test("desktop task alerts follow successful settlements, even with a stale Windo
     assert.equal(alerts.length, 1);
     assert.match(alerts[0].title, /Review/);
     assert.equal(alerts[0].body, "final result");
+    assert.equal(alerts[0].sound, true);
 
     setActiveTaskId("other");
     emit("agent_start");
@@ -99,11 +100,13 @@ test("desktop task alerts follow successful settlements, even with a stale Windo
     assert.equal(alerts.length, 1);
 
     emit("agent_start");
+    useUI.setState({ notificationSettings: { enabled: true, sound: false } });
     const background = "a".repeat(59);
     reply(background + "🎉");
     emit("agent_settled");
     await flush();
     assert.deepEqual(alerts.map((a) => a.body), ["final result", background + "…"]);
+    assert.equal(alerts[1].sound, false);
     granted = false;
     emit("agent_start");
     reply("blocked");

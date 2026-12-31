@@ -26,6 +26,7 @@ import {
   ArrowDownToLine,
   ChevronRight,
   Bell,
+  Volume2,
   SlidersHorizontal,
   Palette,
   Bot,
@@ -1097,6 +1098,7 @@ export default function PiSettingsPage() {
                 }
                 trailing={
                   <IOSSwitch
+                    ariaLabel={t("settings.notifications.taskCompletion")}
                     checked={notificationSettings.enabled && notifPermission === "granted"}
                     disabled={notifPermission === "unsupported"}
                     onChange={async (enabled) => {
@@ -1114,6 +1116,20 @@ export default function PiSettingsPage() {
                 }
               />
             </div>
+            <GroupRow
+              icon={<Volume2 size={15} />}
+              iconBg="var(--accent)"
+              title={t("settings.notifications.sound")}
+              detail={t("settings.notifications.soundDetail")}
+              trailing={
+                <IOSSwitch
+                  ariaLabel={t("settings.notifications.sound")}
+                  checked={notificationSettings.sound}
+                  disabled={!notificationSettings.enabled || notifPermission !== "granted"}
+                  onChange={(sound) => setNotificationEnabled(sound, "sound")}
+                />
+              }
+            />
           </InsetGroup>
 
           {/* the composer's send key now lives in the Shortcuts category, with

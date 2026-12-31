@@ -243,13 +243,16 @@ export function IOSSwitch({
   checked,
   onChange,
   disabled,
+  ariaLabel,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   disabled?: boolean;
+  ariaLabel?: string;
 }) {
   return (
     <Switch
+      aria-label={ariaLabel}
       checked={checked}
       onCheckedChange={onChange}
       size="md"

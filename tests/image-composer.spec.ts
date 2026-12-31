@@ -35,7 +35,7 @@ test("image picker loads configured models on first open and requires an explici
     click("Image model");
     await ui.findByText("novol");
     assert.equal(ui.queryByText("radius"), null);
-    assert.equal(ui.queryByText("gpt-image-1"), null);
+    assert.ok(ui.getByText("gpt-image-1"));
     await pick("paint");
     assert.equal(button("Image model").textContent, "novol/paint");
     click("Ratio");

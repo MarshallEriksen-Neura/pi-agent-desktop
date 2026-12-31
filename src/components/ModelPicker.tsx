@@ -16,8 +16,7 @@ import { usePi } from "@/lib/pi/store";
 import { usePiSettings } from "@/lib/pi/settings";
 import { usePiModels } from "@/lib/pi/models";
 import { useSessions } from "@/lib/pi/sessions";
-import { remoteEnabledModels } from "@/lib/backend/ports/model-configuration";
-import { piManagementTargetKey } from "@/lib/backend/ports/pi-management";
+import { modelConfigurationKey, remoteEnabledModels } from "@/lib/backend/ports/model-configuration";
 import { hasGlobEntry, isModelEnabled, modelRef } from "@/lib/pi/model-scope";
 import { useT } from "@/lib/i18n";
 import { PROVIDER_META, fmtCtx } from "./provider-meta";
@@ -38,11 +37,11 @@ export function ModelPicker({ compact = false }: { compact?: boolean }) {
   const refresh = usePi((s) => s.refresh);
   const binding = useSessions((s) => s.executionBinding);
   const remote = binding.kind === "ssh";
-  const targetKey = remote ? piManagementTargetKey(binding, null) : "local";
+  const targetKey = modelConfigurationKey(binding);
   const loadSettings = usePiSettings((s) => s.load);
   const localEnabled = usePiSettings((s) => remote ? undefined : s.effective().enabledModels);
   const enabled = usePiModels((s) => remote && s.targetKey === targetKey && s.remoteSnapshot
-    ? remoteEnabledModels(s.remoteSnapshot)
+    ? remoteEnabledModels(s.remoteSnapshot, s.pendingEnabledModels)
     : null) ?? localEnabled;
   const t = useT();
 
@@ -52,9 +51,8 @@ export function ModelPicker({ compact = false }: { compact?: boolean }) {
       return;
     }
     const state = usePiModels.getState();
-    if (state.targetKey !== targetKey || (!state.loading && !state.remoteSnapshot)) {
-      void state.load(binding);
-    }
+    const scope = state.targetKey === targetKey ? state.scope : "global";
+    void state.load(binding, scope, { preferCached: true });
   }, [binding, loadSettings, remote, targetKey]);
 
   // Honour the merged settings view so project overrides behave the same here
@@ -64,20 +62,30 @@ export function ModelPicker({ compact = false }: { compact?: boolean }) {
   const visibleModels = useMemo(() => {
     if (!enabled || enabled.length === 0) return models;
     if (hasGlobEntry(enabled)) return models;
-    return models.filter((m) => isModelEnabled(enabled, m.provider, m.id));
+    const refs = new Set(enabled);
+    return models.filter((m) => isModelEnabled(refs, m.provider, m.id));
   }, [models, enabled]);
-
-  const providers = [...new Set(visibleModels.map((m) => m.provider))];
 
   /**
    * Two providers can serve the same model id (`anthropic/claude-opus-5` and a
    * proxy's `claude-opus-5`). The group header names the provider, but the rows
    * would read identically — so tag the ambiguous ones with their provider.
    */
-  const ambiguousIds = useMemo(() => {
-    const byId = new Map<string, number>();
-    for (const m of visibleModels) byId.set(m.id, (byId.get(m.id) ?? 0) + 1);
-    return new Set([...byId].filter(([, n]) => n > 1).map(([id]) => id));
+  const { providers, ambiguousIds } = useMemo(() => {
+    const groups = new Map<string, typeof visibleModels>();
+    const seen = new Set<string>();
+    const ambiguousIds = new Set<string>();
+    for (const model of visibleModels) {
+      if (seen.has(model.id)) ambiguousIds.add(model.id);
+      seen.add(model.id);
+      const group = groups.get(model.provider);
+      if (group) group.push(model);
+      else groups.set(model.provider, [model]);
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity));
+    }
+    return { providers: [...groups], ambiguousIds };
   }, [visibleModels]);
 
   const currentMeta = resolveModelMetaOrFallback(
@@ -204,7 +212,7 @@ export function ModelPicker({ compact = false }: { compact?: boolean }) {
           </div>
         )}
 
-        {providers.map((p) => (
+        {providers.map(([p, group]) => (
           <DropdownMenuGroup key={p}>
             <DropdownMenuGroupLabel
               style={{
@@ -219,10 +227,7 @@ export function ModelPicker({ compact = false }: { compact?: boolean }) {
               {PROVIDER_META[p]?.label ?? p}
             </DropdownMenuGroupLabel>
 
-            {visibleModels
-              .filter((m) => m.provider === p)
-              .sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity))
-              .map((m) => {
+            {group.map((m) => {
                 const active =
                   currentModel?.id === m.id &&
                   currentModel?.provider === m.provider;

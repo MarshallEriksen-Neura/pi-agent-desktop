@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::State;
@@ -293,7 +293,7 @@ struct CapabilitiesReply {
 
 /// This build's embedded launcher revision. Must equal `launcherRevision` in
 /// `remote-launcher/pi-desktop-launcher`; a test pins the two together.
-const LAUNCHER_REVISION: u32 = 43;
+const LAUNCHER_REVISION: u32 = 45;
 /// The task-state version this build's launcher reads and writes.
 const LAUNCHER_STATUS_VERSION: u32 = 1;
 
@@ -1173,6 +1173,82 @@ fn ssh_spec_for(
         .arg(shell_quote(launcher_path))
         .arg(shell_quote(mode))
         .arg(shell_quote(payload_base64))
+}
+
+// This operation never resumes or writes a Pi session. Only the workspace,
+// server identity and stored Pi executable belong on the SSH command line.
+fn ssh_image_spec(
+    profile: &RemotePiProfile,
+    binding: &ExecutionBinding,
+) -> Result<LaunchSpec, String> {
+    let ExecutionBinding::Ssh {
+        remote_cwd,
+        expected_server_id,
+        ..
+    } = binding
+    else {
+        return Err("remoteUnavailable".into());
+    };
+    validate_binding(profile, binding)?;
+    let payload = encode_launcher_payload(LauncherPayload {
+        protocol_version: profile.launcher_protocol_version,
+        cwd: Some(remote_cwd),
+        pi_executable: profile.pi_executable.as_deref().unwrap_or("pi"),
+        resume_path: None,
+        remote_task_id: None,
+        weixin_questionnaire: false,
+        expected_server_id: expected_server_id.as_deref(),
+        expected_native_session_id: None,
+    })?;
+    Ok(ssh_spec_for(
+        &profile.ssh_host,
+        &profile.launcher_path,
+        "--generate-image",
+        &payload,
+        ConnectionReuse::Dedicated,
+    ))
+}
+
+fn require_image_capability(
+    probe: &LauncherCapabilities,
+    needs_catalog: bool,
+) -> Result<(), &'static str> {
+    if probe.error_code.is_some() || probe.error.is_some() {
+        return Err("remoteUnavailable");
+    }
+    let supports = |name: &str| probe.capabilities.iter().any(|s| s == name);
+    if probe.launcher_protocol_version != LAUNCHER_PROTOCOL_VERSION
+        || !supports("pi-image-generation-v1")
+        || (needs_catalog && !supports("pi-image-catalog-v1"))
+    {
+        return Err("launcherUpgrade");
+    }
+    Ok(())
+}
+
+pub(crate) fn remote_image_command(
+    binding: &ExecutionBinding,
+    needs_catalog: bool,
+) -> Result<Command, String> {
+    let ExecutionBinding::Ssh { profile_id, .. } = binding else {
+        return Err("remoteUnavailable".into());
+    };
+    let profile = load_profile(profile_id).map_err(|_| "remoteUnavailable")?;
+    validate_binding(&profile, binding).map_err(|_| "remoteUnavailable")?;
+    let probe = probe_launcher_capabilities(&profile.ssh_host, &profile.launcher_path)
+        .map_err(|_| "remoteUnavailable")?;
+    require_image_capability(&probe, needs_catalog)?;
+    // A profile can be edited or deleted during the SSH handshake.
+    let current = load_profile(profile_id).map_err(|_| "remoteUnavailable")?;
+    let spec = ssh_image_spec(&current, binding).map_err(|_| "remoteUnavailable")?;
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_headless_if(&mut command, spec.create_no_window);
+    Ok(command)
 }
 
 pub(crate) fn ssh_provider_sync_spec(profile: &RemotePiProfile) -> LaunchSpec {
@@ -3675,6 +3751,84 @@ pub fn remote_pi_cli_request(
     )
 }
 
+// On Windows each --capabilities call opens another SSH connection. Share only
+// launcher metadata, never model snapshots, state tokens or management replies.
+// The launcher still validates expectedServerId and the write token per request.
+const MODEL_PROBE_TTL: Duration = Duration::from_secs(60);
+const MAX_MODEL_PROBES: usize = 32;
+static MODEL_PROBES: ModelProbeCache = ModelProbeCache(Mutex::new(Vec::new()));
+
+struct ModelProbeCache(Mutex<Vec<Arc<ModelProbe>>>);
+
+struct ModelProbe {
+    id: String,
+    revision: u64,
+    host: String,
+    path: String,
+    result: OnceLock<(Instant, Result<LauncherCapabilities, String>)>,
+}
+
+impl ModelProbeCache {
+    fn invalidate(&self, host: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| p.host != host);
+    }
+
+    fn get(
+        &self,
+        profile: &RemotePiProfile,
+        probe: impl FnOnce() -> Result<LauncherCapabilities, String>,
+    ) -> Result<LauncherCapabilities, String> {
+        let entry = {
+            let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|p| {
+                !p.result
+                    .get()
+                    .is_some_and(|(at, _)| at.elapsed() >= MODEL_PROBE_TTL)
+            });
+            if let Some(entry) = entries.iter().find(|p| {
+                p.id == profile.id
+                    && p.revision == profile.revision
+                    && p.host == profile.ssh_host
+                    && p.path == profile.launcher_path
+            }) {
+                Arc::clone(entry)
+            } else {
+                if entries.len() == MAX_MODEL_PROBES {
+                    entries.remove(0);
+                }
+                let entry = Arc::new(ModelProbe {
+                    id: profile.id.clone(),
+                    revision: profile.revision,
+                    host: profile.ssh_host.clone(),
+                    path: profile.launcher_path.clone(),
+                    result: OnceLock::new(),
+                });
+                entries.push(Arc::clone(&entry));
+                entry
+            }
+        };
+        // Wait only for this target. Invalidation removes the entry even while
+        // SSH is in flight, so a late completion cannot repopulate the cache.
+        let (_, result) = entry.result.get_or_init(|| {
+            let result = probe();
+            (Instant::now(), result)
+        });
+        if !matches!(result, Ok(p) if p.supports_capability_query
+            && p.error.is_none() && p.error_code.is_none()
+            && p.launcher_protocol_version == LAUNCHER_PROTOCOL_VERSION)
+        {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|p| !Arc::ptr_eq(p, &entry));
+        }
+        result.clone()
+    }
+}
+
 /// Executes one bounded, semantic package/skill management request on the target host.
 /// SSH details and launcher arguments remain backend-owned; the JSON request is validated
 /// again by the launcher and cannot contain a command, argv, environment, HOME, or path.
@@ -3736,8 +3890,17 @@ pub async fn remote_pi_management_request(
             "mutateModels" | "setEnabledModels" => Some("pi-models-mutate-v1"),
             _ => None,
         };
+        let model_request = matches!(
+            operation,
+            "inspectModels" | "fetchProviderModels" | "mutateModels" | "setEnabledModels"
+        );
         if let Some(required) = required_capability {
-            let probe = probe_launcher_capabilities(&profile.ssh_host, &profile.launcher_path)?;
+            let query = || probe_launcher_capabilities(&profile.ssh_host, &profile.launcher_path);
+            let probe = if model_request {
+                MODEL_PROBES.get(&profile, query)?
+            } else {
+                query()?
+            };
             if let Some(error) = probe.error {
                 return Err(error);
             }
@@ -3797,7 +3960,12 @@ pub async fn remote_pi_management_request(
                 ));
             }
         }
-        run_remote_management(&profile, Some(&remote_cwd), request, timeout)
+        let reply = run_remote_management(&profile, Some(&remote_cwd), request, timeout);
+        if model_request && !matches!(&reply, Ok(value) if value["ok"] == true) {
+            // Recheck on the next operation. Never retry a possibly committed write.
+            MODEL_PROBES.invalidate(&profile.ssh_host);
+        }
+        reply
     })
     .await
     .map_err(|error| format!("remote management task failed: {error}"))?
@@ -4602,6 +4770,33 @@ pub async fn remote_profile_install_launcher(
     .map_err(|error| format!("remote launcher install task failed: {error}"))?
 }
 
+/// Bundle the same transports used by local direct generation and the local Pi extension.
+fn bundled_launcher() -> String {
+    let image_extension = concat!(
+        include_str!("image_protocols.mjs"),
+        "\n",
+        include_str!("image_runtime.mjs"),
+        "\n",
+        include_str!("image_extension.mjs")
+    );
+    LAUNCHER_SOURCE
+        .replacen(
+            "__PI_DESKTOP_QUESTIONNAIRE_SOURCE__",
+            &STANDARD.encode(WEIXIN_QUESTIONNAIRE_SOURCE),
+            1,
+        )
+        .replacen(
+            "__PI_DESKTOP_IMAGE_HELPER_SOURCE__",
+            &STANDARD.encode(crate::provider_auth::images::SOURCE),
+            1,
+        )
+        .replacen(
+            "__PI_DESKTOP_IMAGE_EXTENSION_SOURCE__",
+            &STANDARD.encode(image_extension),
+            1,
+        )
+}
+
 /// The install itself, shared by the button and the auto-upgrade.
 ///
 /// Extracted rather than duplicated so there is exactly one way the launcher reaches a
@@ -4639,17 +4834,16 @@ fn install_launcher_to(
         .arg("pi-desktop-launcher-install")
         .arg(shell_quote(&requested));
 
-    let source = LAUNCHER_SOURCE.replacen(
-        "__PI_DESKTOP_QUESTIONNAIRE_SOURCE__",
-        &STANDARD.encode(WEIXIN_QUESTIONNAIRE_SOURCE),
-        1,
-    );
+    let source = bundled_launcher();
     let output = run_bounded_command(
         &spec,
         INSTALL_TIMEOUT,
         Some(&source),
         PREFLIGHT_OUTPUT_MAX_BYTES,
-    )?;
+    );
+    // Even a lost acknowledgement can follow a successful replacement.
+    MODEL_PROBES.invalidate(&host);
+    let output = output?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if output.timed_out {
         return Err(format!(
@@ -5128,6 +5322,108 @@ mod tests {
             launcher_protocol_version: 1,
             lifecycle: "attached".into(),
         }
+    }
+
+    fn model_probe_result() -> super::LauncherCapabilities {
+        super::LauncherCapabilities {
+            host: profile().ssh_host,
+            launcher_path: profile().launcher_path,
+            launcher_protocol_version: super::LAUNCHER_PROTOCOL_VERSION,
+            launcher_revision: LAUNCHER_REVISION,
+            status_version: LAUNCHER_STATUS_VERSION,
+            capabilities: vec!["pi-models-read-v1".into()],
+            supports_capability_query: true,
+            error_code: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn model_probe_shares_inflight_and_warm_reads_without_crossing_targets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = super::ModelProbeCache(Default::default());
+        let calls = AtomicUsize::new(0);
+        let read = |target: &RemotePiProfile| {
+            cache
+                .get(target, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(model_probe_result())
+                })
+                .unwrap()
+        };
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(read(&profile()).capabilities, ["pi-models-read-v1"]);
+                });
+            }
+        });
+        read(&profile());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        read(&RemotePiProfile {
+            revision: 3,
+            ..profile()
+        });
+        read(&RemotePiProfile {
+            id: "p2".into(),
+            ..profile()
+        });
+        read(&RemotePiProfile {
+            ssh_host: "other".into(),
+            ..profile()
+        });
+        read(&RemotePiProfile {
+            launcher_path: "/new".into(),
+            ..profile()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        cache.invalidate("prod");
+        read(&profile());
+        read(&RemotePiProfile {
+            ssh_host: "other".into(),
+            ..profile()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        for revision in 4..4 + super::MAX_MODEL_PROBES as u64 {
+            read(&RemotePiProfile { revision, ..profile() });
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), super::MAX_MODEL_PROBES);
+    }
+
+    #[test]
+    fn model_probe_discards_failures_expired_and_invalidated_inflight_results() {
+        let cache = super::ModelProbeCache(Default::default());
+        let target = profile();
+        assert!(cache.get(&target, || Err("offline".into())).is_err());
+        for reply in [
+            super::LauncherCapabilities {
+                error: Some("timeout".into()),
+                ..model_probe_result()
+            },
+            super::LauncherCapabilities {
+                supports_capability_query: false,
+                ..model_probe_result()
+            },
+        ] {
+            cache.get(&target, || Ok(reply)).unwrap();
+            assert!(cache.0.lock().unwrap().is_empty());
+        }
+        cache
+            .get(&target, || {
+                cache.invalidate(&target.ssh_host);
+                Ok(model_probe_result())
+            })
+            .unwrap();
+        assert!(cache.0.lock().unwrap().is_empty());
+        cache.get(&target, || Ok(model_probe_result())).unwrap();
+        {
+            let mut entries = cache.0.lock().unwrap();
+            let entry = super::Arc::get_mut(&mut entries[0]).unwrap();
+            entry.result.get_mut().unwrap().0 -= super::MODEL_PROBE_TTL;
+        }
+        assert!(cache.get(&target, || Err("expired".into())).is_err());
     }
 
     fn readiness_report(
@@ -5652,6 +5948,84 @@ exit 1
             remote_task_pending: false,
             expected_server_id: None,
         }
+    }
+
+    #[test]
+    fn image_ssh_payload_is_dedicated_scoped_and_has_no_prompt_or_task_state() {
+        let mut profile = detached_profile();
+        profile.pi_executable = Some("/opt/example/pi".into());
+        let mut binding = detached_binding(&profile, Some("t-123456"));
+        if let ExecutionBinding::Ssh {
+            expected_server_id,
+            remote_cwd,
+            ..
+        } = &mut binding
+        {
+            *expected_server_id = Some("account-id".into());
+            *remote_cwd = "/srv/other project".into();
+        }
+        let spec = super::ssh_image_spec(&profile, &binding).unwrap();
+        let args = argv(&spec);
+        assert_reuse_shape(&args, ConnectionReuse::Dedicated);
+        assert_eq!(args[args.len() - 2], "'--generate-image'");
+        let data = STANDARD
+            .decode(args.last().unwrap().trim_matches('\''))
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "protocolVersion": 1, "cwd": "/srv/other project",
+                "expectedServerId": "account-id", "piExecutable": "/opt/example/pi",
+                "resumePath": null,
+            })
+        );
+        profile.revision += 1;
+        assert!(super::ssh_image_spec(&profile, &binding).is_err());
+        assert!(super::ssh_image_spec(
+            &profile,
+            &ExecutionBinding::Local {
+                target_id: "local".into()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn image_launcher_is_bundled_and_requires_explicit_capability() {
+        let source = super::bundled_launcher();
+        assert!(!source.contains("__PI_DESKTOP_IMAGE_"));
+        assert!(source.contains(&STANDARD.encode(crate::provider_auth::images::SOURCE)));
+        assert!(source.contains("pi-image-generation-v1"));
+        assert!(source.contains(&format!("\"launcherRevision\":{LAUNCHER_REVISION}")));
+        let mut probe = super::LauncherCapabilities {
+            host: "test".into(),
+            launcher_path: "/opt/launcher".into(),
+            launcher_protocol_version: 1,
+            launcher_revision: LAUNCHER_REVISION,
+            status_version: 1,
+            capabilities: vec!["pi-models-types-v1".into()],
+            supports_capability_query: true,
+            error_code: None,
+            error: None,
+        };
+        assert_eq!(
+            super::require_image_capability(&probe, false),
+            Err("launcherUpgrade")
+        );
+        probe.capabilities.push("pi-image-generation-v1".into());
+        assert_eq!(super::require_image_capability(&probe, false), Ok(()));
+        assert_eq!(
+            super::require_image_capability(&probe, true),
+            Err("launcherUpgrade")
+        );
+        probe.capabilities.push("pi-image-catalog-v1".into());
+        assert_eq!(super::require_image_capability(&probe, true), Ok(()));
+        probe.error_code = Some("timeout".into());
+        assert_eq!(
+            super::require_image_capability(&probe, true),
+            Err("remoteUnavailable")
+        );
     }
 
     #[test]

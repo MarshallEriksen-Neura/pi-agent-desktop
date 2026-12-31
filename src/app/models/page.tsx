@@ -1,7 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
+import { Button } from "@appica/ui-react/button";
+import { Input } from "@appica/ui-react/input";
+import { Switch } from "@appica/ui-react/switch";
 import {
   ArrowUp,
   Bot,
@@ -20,13 +23,20 @@ import {
 import {
   GroupRow,
   InsetGroup,
+  Segmented,
   SettingsPage,
 } from "@/components/settings-ui";
-import { IMAGE_APIS, IMAGE_ENDPOINTS, PI_IMAGE_APIS } from "@/lib/pi/image-generation";
+import { ImageApiPicker } from "@/components/ImageApiPicker";
+import { ImageProtocolEditor } from "@/components/ImageProtocolEditor";
+import { useImageCatalog } from "@/lib/pi/image-catalog";
+import {
+  IMAGE_APIS, IMAGE_ENDPOINTS, imageCandidate, imageGenerationError, imageModelInput, recommendImageApi,
+  type ImageCatalog, type ImageCatalogModel, type ImageProtocol,
+} from "@/lib/pi/image-generation";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ProviderMeta, PROVIDER_META } from "@/components/provider-meta";
 import { ModelIcon } from "@/components/icons";
-import { modelKey, type ChatCapabilities } from "@/lib/backend/ports/model-configuration";
+import { modelConfigurationKey, modelKey, type ChatCapabilities } from "@/lib/backend/ports/model-configuration";
 import { getPort } from "@/lib/backend/composition/container";
 import {
   completeProviderThinking, fillThinking, indexThinkingModels, invalidateThinkingCatalog, loadThinkingCatalog,
@@ -62,7 +72,6 @@ import {
 
 import { ExecutionTargetPicker } from "@/components/ExecutionTargetPicker";
 import { useSessions } from "@/lib/pi/sessions";
-import { piManagementTargetKey } from "@/lib/backend/ports/pi-management";
 import type { ExecutionBinding } from "@/lib/backend/ports/execution-target";
 const EMPTY_PROVIDERS: Record<string, CustomProvider> = {};
 const NO_MODELS: PiModel[] = [];
@@ -104,6 +113,8 @@ type PendingRemoval =
  */
 interface FetchDiff {
   providerId: string;
+  images: ImageCatalogModel[];
+  protocols: ImageCatalog["protocols"];
   /** how many models the endpoint reported — 0 means "don't trust the diff" */
   upstreamCount: number;
   /** upstream ids we don't store yet */
@@ -116,7 +127,7 @@ interface FetchDiff {
 
 export default function ModelsPage() {
   const binding = useSessions((state) => state.executionBinding);
-  const targetKey = piManagementTargetKey(binding, null);
+  const targetKey = modelConfigurationKey(binding);
   const [selection, setSelection] = useState<{ targetKey: string; scope: SettingsScope }>();
   const remoteSnapshot = usePiModels((s) => s.targetKey === targetKey ? s.remoteSnapshot : null);
   const preferredScope = remoteSnapshot &&
@@ -132,7 +143,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
   binding: ExecutionBinding; scope: SettingsScope; onScopeChange: (scope: SettingsScope) => void;
 }) {
   const remote = binding.kind === "ssh";
-  const targetKey = remote ? piManagementTargetKey(binding, null) : "local";
+  const targetKey = modelConfigurationKey(binding);
   const t = useT();
 
   const piStatus = usePi((s) => s.status);
@@ -154,6 +165,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
       ? ((pendingEnabled?.scope === scope ? pendingEnabled.models : remoteSnapshot?.enabledModels[scope]) ?? [])
       : [])
     : piSettings.effective().enabledModels ?? [];
+  const enabledRefs = useMemo(() => new Set(enabledModels), [enabledModels]);
 
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -247,7 +259,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
   );
 
   useEffect(() => {
-    void usePiModels.getState().load(binding, scope);
+    void usePiModels.getState().load(binding, scope, { preferCached: true });
     if (!remote) void usePiSettings.getState().load();
   }, [binding, scope, remote]);
 
@@ -288,7 +300,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     return list;
   }, [piModels, customProviders]);
 
-  const setEnabled = async (providerId: string, modelId: string) => {
+  const setEnabled = useCallback(async (providerId: string, modelId: string) => {
     if (remote) {
       const state = usePiModels.getState();
       if (state.targetKey !== targetKey || state.scope !== scope) return;
@@ -298,13 +310,14 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
       await state.setRemoteEnabledModels(scope, next.length > 0 || scope === "project" ? next : null);
       return;
     }
-    const next = toggleModelEnabled(enabledModels, providerId, modelId, scopeModels);
-    await piSettings.setKey(
+    const settings = usePiSettings.getState();
+    const next = toggleModelEnabled(settings.effective().enabledModels ?? [], providerId, modelId, scopeModels);
+    await settings.setKey(
       "global",
       "enabledModels",
       next.length > 0 ? next : undefined
     );
-  };
+  }, [remote, targetKey, scope, scopeModels]);
 
   /**
    * Drop deleted models out of `enabledModels`. Both scope files are swept, not
@@ -420,14 +433,37 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     setFetchError(null);
     try {
       const own = providerModels(provider);
-      const list = await piModelsStore.fetchModels(
+      const port = getPort("piConfiguration");
+      let discovered: ImageCatalog | undefined;
+      // The discovery reader uses the active Pi profile. A shadowed global file
+      // must continue using the scope-specific provider management endpoint.
+      if (port.imageCatalog && !globalIsolated) {
+        try {
+          discovered = await port.imageCatalog({ operation: "discover", provider: providerId }, binding);
+        } catch (error) {
+          const code = error instanceof Error ? error.message : String(error);
+          if (!["launcherUpgrade", "unavailable", "missingModel", "unsupportedApi"].includes(code)) {
+            setFetchError(imageGenerationError(error));
+            return;
+          }
+        }
+      }
+      const list = discovered?.models.map(m => m.id) ?? await piModelsStore.fetchModels(
         provider.baseUrl,
         provider.api ?? API_TYPES[0],
         remote ? undefined : provider.apiKey,
         providerId
       );
+      const state = usePiModels.getState();
+      if (state.targetKey !== targetKey || state.scope !== scope || state.data.providers[providerId] !== provider) return;
       const upstream = new Set(list);
       const existing = new Set(own.filter((m) => (m.type ?? "chat") === "chat").map((m) => m.id));
+      const registered = new Set(own.filter(m => m.type === "image").map(m => m.id));
+      const records = discovered?.models ?? list.map(id => ({
+        provider: providerId, id, api: "", input: false, edit: false, generate: false, known: false,
+      }));
+      const candidates = records.filter(m => m.provider === providerId && imageCandidate(m));
+      const imageIds = new Set(candidates.map(m => m.id));
       const fresh = list.filter((id) => !existing.has(id));
       // An empty upstream list is far more often a bad key or a proxy that
       // doesn't implement /models than a provider that really dropped
@@ -436,10 +472,12 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
         list.length > 0 ? own.filter((m) => !m.type || m.type === "chat").map((m) => m.id).filter((id) => !upstream.has(id)) : [];
       setFetchResult({
         providerId,
+        images: candidates.filter(m => !registered.has(m.id)),
+        protocols: discovered?.protocols ?? [],
         upstreamCount: list.length,
         fresh,
         stale,
-        selectedAdd: fresh,
+        selectedAdd: fresh.filter(id => !imageIds.has(id)),
         // Removal is opt-in: plenty of endpoints under-report (per-key model
         // allowlists, gateways that only list what's warm), and a stale entry
         // may be a hand-tuned one worth keeping.
@@ -452,11 +490,18 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     }
   };
 
-  const handleApplyFetch = async (useCatalog: boolean) => {
+  const handleApplyFetch = async (useCatalog: boolean, imageModels: CustomModelDef[]) => {
     if (!fetchResult) return;
     const { providerId, selectedAdd, selectedRemove } = fetchResult;
     const provider = customProviders[providerId];
-    if (!provider) return;
+    const state = usePiModels.getState();
+    if (!provider || state.targetKey !== targetKey || state.scope !== scope || state.busy) return;
+    const currentImages = new Set(providerModels(provider).filter(m => m.type === "image").map(m => m.id));
+    if (imageModels.some(m => currentImages.has(m.id))) {
+      setFetchError(t("imageError.conflict"));
+      setFetchResult(null);
+      return;
+    }
     await piModelsStore.syncModels(
       providerId,
       {
@@ -464,8 +509,8 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
         api: provider.api ?? "",
         apiKey: provider.apiKey,
       },
-      selectedAdd.map((id) => fillThinking({ id, name: id }, provider,
-        useCatalog ? lookup(providerId, provider.api, id) : undefined)),
+      [...selectedAdd.map((id) => fillThinking({ id, name: id }, provider,
+        useCatalog ? lookup(providerId, provider.api, id) : undefined)), ...imageModels],
       selectedRemove
     );
     const saved = usePiModels.getState();
@@ -631,7 +676,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
               ({ providerId, provider, allModels, localIds, matchedModels, builtin }) => {
               const isOpen = !!expanded[providerId];
               const enabledCount = allModels.filter((m) =>
-                (!m.type || m.type === "chat") && isModelEnabled(enabledModels, providerId, m.id)
+                (!m.type || m.type === "chat") && isModelEnabled(enabledRefs, providerId, m.id)
               ).length;
               const cardQuery = (cardFilter[providerId] ?? "").trim().toLowerCase();
               const visibleModels = cardQuery
@@ -844,126 +889,23 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
                             </div>
                           ) : (
                             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 xl:grid-cols-3">
-                              {visibleModels.map((model, rowIndex) => {
-                                const chat = !model.type || model.type === "chat";
-                                const enabled = chat && isModelEnabled(
-                                  enabledModels,
-                                  providerId,
-                                  model.id
-                                );
-                                // Only a models.json definition can be edited or
-                                // deleted — a built-in row has nothing local
-                                // behind it, even on an editable provider card.
-                                const editable = localIds.has(modelKey(model));
-                                const meta = resolveModelMetaOrFallback(model.id, providerId);
-                                return (
-                                  <div
-                                    key={modelKey(model)}
-                                    ref={(el) => {
-                                      (modelRowEls.current[providerId] ??= [])[rowIndex] = el;
-                                    }}
-                                    data-letter={firstLetter(model.id)}
-                                    className="group flex items-center gap-2 rounded-xl border px-2.5 py-1.5 transition-colors"
-                                    style={{
-                                      background: enabled
-                                        ? "rgba(44,90,160,0.06)"
-                                        : "var(--input-bg)",
-                                      borderColor: enabled
-                                        ? "rgba(44,90,160,0.35)"
-                                        : "var(--ink-border)",
-                                      scrollMarginTop: 8,
-                                    }}
-                                  >
-                                    {chat ? <button
-                                      type="button"
-                                      disabled={Boolean(pendingEnabled && pendingEnabled.scope !== scope)}
-                                      aria-pressed={enabled}
-                                      aria-label={model.name ?? model.id}
-                                      onClick={() => void setEnabled(providerId, model.id)}
-                                      className="flex shrink-0 items-center justify-center rounded-md transition-colors"
-                                      style={{
-                                        width: 19,
-                                        height: 19,
-                                        background: enabled
-                                          ? "var(--ink-accent)"
-                                          : "var(--card-bg)",
-                                        border: "1.5px solid",
-                                        borderColor: enabled
-                                          ? "var(--ink-accent)"
-                                          : "var(--ink-border)",
-                                        color: enabled ? "#fff" : "transparent",
-                                      }}
-                                    >
-                                      <Check size={11} strokeWidth={3} />
-                                    </button> : <span className="text-xs">{t(model.type === "image" ? "models.image" : "models.classifier")}</span>}
-                                    <span style={{ flexShrink: 0, display: "inline-flex" }}>
-                                      <ModelIcon iconKey={meta.iconKey} size={13} color={meta.color} />
-                                    </span>
-                                    <div
-                                      className={
-                                        editable
-                                          ? "min-w-0 flex-1 cursor-pointer"
-                                          : "min-w-0 flex-1"
-                                      }
-                                      title={model.id}
-                                      onClick={
-                                        editable
-                                          ? () => {
-                                              // The catalog includes Pi's resolved defaults. Only edit the source definition.
-                                              const definition = providerModels(provider).find((m) => modelKey(m) === modelKey(model));
-                                              if (definition) setEditingModel({ providerId, model: definition });
-                                            }
-                                          : undefined
-                                      }
-                                    >
-                                      <p
-                                        className="truncate text-[13px] font-medium leading-tight"
-                                        style={{ color: "var(--ink-title)" }}
-                                      >
-                                        {model.name || model.id}{model.label ? " · " + model.label : ""}
-                                      </p>
-                                      <p
-                                        className="truncate text-[10.5px] leading-tight"
-                                        style={{ color: "var(--muted-foreground)" }}
-                                      >
-                                        {model.id}
-                                      </p>
-                                    </div>
-                                    {chat && <button
-                                      onClick={() =>
-                                        setEditingCapabilities({
-                                          providerId,
-                                          model,
-                                        })
-                                      }
-                                      aria-label={t("models.editCapabilitiesFor", {
-                                        model: model.name || model.id,
-                                      })}
-                                      title={t("models.editCapabilities")}
-                                      className="opacity-60 transition-opacity hover:opacity-100"
-                                      style={{ color: "var(--muted-foreground)" }}
-                                    >
-                                      <Settings2 size={13} />
-                                    </button>}
-                                    {editable && (
-                                      <button
-                                        onClick={() =>
-                                          setPendingRemoval({
-                                            kind: "model",
-                                            providerId,
-                                            modelId: model.id,
-                                            modelType: model.type ?? "chat",
-                                          })
-                                        }
-                                        className="opacity-0 transition-opacity group-hover:opacity-100"
-                                        style={{ color: "var(--muted-foreground)" }}
-                                      >
-                                        <X size={13} />
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })}
+                              {visibleModels.map((model, rowIndex) => (
+                                <ModelRow
+                                  key={modelKey(model)}
+                                  providerId={providerId}
+                                  provider={provider}
+                                  model={model}
+                                  rowIndex={rowIndex}
+                                  modelRowEls={modelRowEls}
+                                  enabled={isModelEnabled(enabledRefs, providerId, model.id)}
+                                  disabled={Boolean(pendingEnabled && pendingEnabled.scope !== scope)}
+                                  editable={localIds.has(modelKey(model))}
+                                  setEnabled={setEnabled}
+                                  setEditingModel={setEditingModel}
+                                  setEditingCapabilities={setEditingCapabilities}
+                                  setPendingRemoval={setPendingRemoval}
+                                />
+                              ))}
                             </div>
                           )}
                         </div>
@@ -1120,6 +1062,7 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
       {fetchResult && (
         <FetchDialog
           result={fetchResult}
+          provider={customProviders[fetchResult.providerId]}
           catalogLoading={catalog === undefined}
           matches={fetchResult.selectedAdd.filter((id) => lookup(fetchResult.providerId, customProviders[fetchResult.providerId]?.api, id)?.reasoning).length}
           onClose={() => setFetchResult(null)}
@@ -1171,6 +1114,129 @@ function ModelsTargetPage({ binding, scope, onScopeChange }: {
     </SettingsPage>
   );
 }
+
+// Keep icon resolution and DOM refs stable for unchanged rows during rapid toggles.
+const ModelRow = memo(function ModelRow({
+  providerId, provider, model, rowIndex, modelRowEls, enabled: selected, disabled, editable,
+  setEnabled, setEditingModel, setEditingCapabilities, setPendingRemoval,
+}: {
+  providerId: string;
+  provider: CustomProvider;
+  model: CustomModelDef;
+  rowIndex: number;
+  modelRowEls: React.RefObject<Record<string, (HTMLElement | null)[]>>;
+  enabled: boolean;
+  disabled: boolean;
+  editable: boolean;
+  setEnabled: (providerId: string, modelId: string) => void;
+  setEditingModel: (value: { providerId: string; model: CustomModelDef }) => void;
+  setEditingCapabilities: (value: { providerId: string; model: CustomModelDef }) => void;
+  setPendingRemoval: (value: PendingRemoval) => void;
+}) {
+  const t = useT();
+  const chat = !model.type || model.type === "chat";
+  const enabled = chat && selected;
+  const meta = resolveModelMetaOrFallback(model.id, providerId);
+  return (
+    <div
+      ref={(el) => {
+        (modelRowEls.current[providerId] ??= [])[rowIndex] = el;
+      }}
+      data-letter={firstLetter(model.id)}
+      className="group flex items-center gap-2 rounded-xl border px-2.5 py-1.5 transition-colors"
+      style={{
+        background: enabled
+          ? "rgba(44,90,160,0.06)"
+          : "var(--input-bg)",
+        borderColor: enabled
+          ? "rgba(44,90,160,0.35)"
+          : "var(--ink-border)",
+        scrollMarginTop: 8,
+      }}
+    >
+      {chat ? <button
+        type="button"
+        disabled={disabled}
+        aria-pressed={enabled}
+        aria-label={model.name ?? model.id}
+        onClick={() => void setEnabled(providerId, model.id)}
+        className="flex shrink-0 items-center justify-center rounded-md transition-colors"
+        style={{
+          width: 19,
+          height: 19,
+          background: enabled
+            ? "var(--ink-accent)"
+            : "var(--card-bg)",
+          border: "1.5px solid",
+          borderColor: enabled
+            ? "var(--ink-accent)"
+            : "var(--ink-border)",
+          color: enabled ? "#fff" : "transparent",
+        }}
+      >
+        <Check size={11} strokeWidth={3} />
+      </button> : <span className="text-xs">{t(model.type === "image" ? "models.image" : "models.classifier")}</span>}
+      <span style={{ flexShrink: 0, display: "inline-flex" }}>
+        <ModelIcon iconKey={meta.iconKey} size={13} color={meta.color} />
+      </span>
+      <div
+        className={
+          editable
+            ? "min-w-0 flex-1 cursor-pointer"
+            : "min-w-0 flex-1"
+        }
+        title={model.id}
+        onClick={
+          editable
+            ? () => {
+                // The catalog includes Pi's resolved defaults. Only edit the source definition.
+                const definition = providerModels(provider).find((m) => modelKey(m) === modelKey(model));
+                if (definition) setEditingModel({ providerId, model: definition });
+              }
+            : undefined
+        }
+      >
+        <p
+          className="truncate text-[13px] font-medium leading-tight"
+          style={{ color: "var(--ink-title)" }}
+        >
+          {model.name || model.id}{model.label ? " · " + model.label : ""}
+        </p>
+        <p
+          className="truncate text-[10.5px] leading-tight"
+          style={{ color: "var(--muted-foreground)" }}
+        >
+          {model.id}
+        </p>
+      </div>
+      {chat && <button
+        onClick={() => setEditingCapabilities({ providerId, model })}
+        aria-label={t("models.editCapabilitiesFor", { model: model.name || model.id })}
+        title={t("models.editCapabilities")}
+        className="opacity-60 transition-opacity hover:opacity-100"
+        style={{ color: "var(--muted-foreground)" }}
+      >
+        <Settings2 size={13} />
+      </button>}
+      {editable && (
+        <button
+          onClick={() =>
+            setPendingRemoval({
+              kind: "model",
+              providerId,
+              modelId: model.id,
+              modelType: model.type ?? "chat",
+            })
+          }
+          className="opacity-0 transition-opacity group-hover:opacity-100"
+          style={{ color: "var(--muted-foreground)" }}
+        >
+          <X size={13} />
+        </button>
+      )}
+    </div>
+  );
+});
 
 function ProviderRail({
   entries,
@@ -1579,7 +1645,8 @@ function ModelDialog({
 }) {
   const t = useT();
   const isEdit = !!model;
-  const remote = useSessions((s) => s.executionBinding.kind === "ssh");
+  const binding = useSessions((state) => state.executionBinding);
+  const [editor, setEditor] = useState<ImageProtocol | null>();
   const [id, setId] = useState(model?.id ?? "");
   const [name, setName] = useState(model?.name ?? "");
   const [kind, setKind] = useState(model?.type ?? "chat");
@@ -1594,6 +1661,15 @@ function ModelDialog({
   const [draft, setDraft] = useState<ChatCapabilities>();
   const thinking = draft ?? model ?? fillThinking({ id: id.trim() }, provider, source);
   const loadingDefaults = !isEdit && kind === "chat" && catalog === undefined && !draft;
+  const missingApi = kind !== "chat" && !api.trim() && (!isEdit || !!model?.api);
+  const imageApi = kind === "image" ? IMAGE_APIS.find((item) => item === api) : undefined;
+  const imageCatalog = useImageCatalog(open && kind === "image", binding);
+  const selectedProtocol = imageCatalog.catalog.protocols.find((item) => item.id === api);
+  const textOnly = !!selectedProtocol && !selectedProtocol.editPath;
+  const acceptsImages = vision && !textOnly;
+  const recommendation = kind === "image" ? recommendImageApi(providerId, id.trim(), provider, imageCatalog.catalog) : undefined;
+
+  useEffect(() => { setEditor(undefined); }, [binding, open, model]);
 
   useEffect(() => {
     if (open) {
@@ -1611,11 +1687,13 @@ function ModelDialog({
 
   const submit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (loadingDefaults) return;
-    if (!id.trim() || (kind !== "chat" && !api.trim() && (!isEdit || model?.api))) { setInvalid(true); return; }
+    if (loadingDefaults || editor !== undefined) return;
+    if (!id.trim() || missingApi) { setInvalid(true); return; }
     const next: CustomModelDef = { ...model, id: id.trim(), name: name.trim() || undefined,
       type: kind === "chat" && !model?.type ? undefined : kind, api: api.trim() || undefined };
-    if (vision !== (model?.input?.includes("image") ?? false)) next.input = vision ? ["text", "image"] : ["text"];
+    if (textOnly || acceptsImages !== (model?.input?.includes("image") ?? false)) {
+      next.input = acceptsImages ? ["text", "image"] : ["text"];
+    }
     if (kind === "image") next.output = outputText ? ["text", "image"] : ["image"];
     if (kind === "chat") {
       try {
@@ -1642,57 +1720,90 @@ function ModelDialog({
       onClose={onClose}
       actions={
         <>
-          <GroupButton onClick={onClose}>{t("models.cancel")}</GroupButton>
-          <GroupButton primary onClick={() => submit()} disabled={!id.trim() || loadingDefaults || (kind === "chat" && tokens.invalid)}>
+          <Button type="button" variant="outline" size="sm" onClick={onClose}>{t("models.cancel")}</Button>
+          <Button type="submit" form="model-form" size="sm"
+            disabled={!id.trim() || missingApi || loadingDefaults || (kind === "chat" && tokens.invalid)}>
             {isEdit ? t("models.editConfirm") : t("models.addConfirm")}
-          </GroupButton>
+          </Button>
         </>
       }
     >
-      <form id="model-form" onSubmit={submit} className="space-y-3">
-        <Field label={t("models.kind")}>
-          <select value={kind} disabled={isEdit} className="pi-native-select w-full rounded-xl border p-2" onChange={(e) => {
-            const value = e.target.value as NonNullable<CustomModelDef["type"]>;
-            setDraft(undefined);
-            setKind(value);
-            setVision(value === "image");
-            setApi(value === "classifier" ? "typesafe-system-one" : "");
-          }}>{(["chat", "image", "classifier"] as const).map((k) => <option value={k} key={k}>{t(`models.${k}`)}</option>)}</select>
-        </Field>
-        <Field label={t("models.apiType")}>
-          <input className="w-full rounded-xl border bg-transparent p-2" value={api}
-            list={kind === "image" ? "image-api-options" : undefined}
-            placeholder={kind === "image" ? t("models.apiType") : provider.api || t("models.reasoningInherit")} onChange={(e) => {
-            if (!isEdit) setDraft(undefined);
-            setApi(e.target.value);
-          }} />
-        </Field>
-        {kind === "image" && <>
-          <datalist id="image-api-options">{(remote ? PI_IMAGE_APIS : IMAGE_APIS).map((item) =>
-            <option key={item} value={item} label={IMAGE_ENDPOINTS[item]} />)}</datalist>
-          <p className="text-xs">{t("models.imageApiHelp")}</p>
-        </>}
-        <label className="text-sm"><input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} /> {t("models.inputImage")}</label>
-        {kind === "image" && <label className="ml-3 text-sm"><input type="checkbox" checked={outputText} onChange={(e) => setOutputText(e.target.checked)} /> {t("models.outputText")}</label>}
+      <form id="model-form" onSubmit={submit} className="space-y-4">
+        <fieldset className="min-w-0">
+          <legend className="mb-1.5 text-xs font-medium text-[var(--muted-foreground)]">{t("models.kind")}</legend>
+          <Segmented
+            options={["chat", "image", "classifier"] as const}
+            compact
+            value={kind}
+            disabled={isEdit}
+            labelOf={(value) => t(`models.${value}`)}
+            onChange={(value) => {
+              setDraft(undefined);
+              setInvalid(false);
+              setKind(value);
+              setVision(value === "image");
+              setApi(value === "classifier" ? "typesafe-system-one" : "");
+            }}
+          />
+        </fieldset>
         <Field label={t("models.modelId")}>
-          <input
+          <Input
             value={id}
             onChange={(e) => { setDraft(undefined); setId(e.target.value); }}
             disabled={isEdit}
-            placeholder="gpt-4o"
-            className="w-full rounded-xl border bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--ink-accent)]"
-            style={{ borderColor: "var(--ink-border)", color: "var(--foreground)" }}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={kind === "image" ? t("models.imageIdPlaceholder") : "gpt-4o"}
           />
         </Field>
         <Field label={t("models.modelName")}>
-          <input
+          <Input
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder={t("models.namePlaceholder")}
-            className="w-full rounded-xl border bg-transparent px-3 py-2 text-sm outline-none focus:border-[var(--ink-accent)]"
-            style={{ borderColor: "var(--ink-border)", color: "var(--foreground)" }}
           />
         </Field>
+        {kind === "image" ? (
+          <div>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
+              <span className="text-xs font-medium text-[var(--muted-foreground)]">{t("models.apiType")}</span>
+              <div className="flex items-center gap-1">
+                {selectedProtocol && <Button type="button" size="sm" variant="ghost" disabled={imageCatalog.loading}
+                  onClick={() => setEditor(selectedProtocol)}>{t("imageEditor.edit")}</Button>}
+                <Button type="button" size="sm" variant="ghost" disabled={imageCatalog.loading || !!imageCatalog.error}
+                  onClick={() => setEditor(null)}>
+                  <Plus size={13} />{t("imageEditor.create")}
+                </Button>
+              </div>
+            </div>
+            <ImageApiPicker value={api} onChange={setApi} catalog={imageCatalog.catalog} recommended={recommendation} />
+            {(imageApi || selectedProtocol) && <p className="mt-1.5 break-all font-mono text-xs text-[var(--text-secondary)]">
+              {imageApi ? IMAGE_ENDPOINTS[imageApi] : [selectedProtocol?.path, selectedProtocol?.editPath].filter(Boolean).join(" · ")}
+            </p>}
+            {imageCatalog.error && <div role="alert" className="mt-1 flex items-center justify-between gap-2 text-xs text-[var(--danger)]">
+              {t(imageCatalog.error === "launcherUpgrade" ? "imageError.launcherUpgrade" : "imageEditor.loadFailed")}
+              <Button type="button" size="sm" variant="ghost" onClick={imageCatalog.refresh}>{t("imageEditor.refresh")}</Button>
+            </div>}
+          </div>
+        ) : (
+          <Field label={t("models.apiType")}>
+            <Input value={api} autoComplete="off" spellCheck={false}
+              placeholder={provider.api || t("models.reasoningInherit")} onChange={(e) => {
+                if (!isEdit) setDraft(undefined);
+                setApi(e.target.value);
+              }} />
+          </Field>
+        )}
+        <InsetGroup>
+          <GroupRow first title={t("models.inputImage")} detail={textOnly ? t("imageEditor.textOnly") : undefined} trailing={
+            <Switch aria-label={t("models.inputImage")} checked={acceptsImages} disabled={textOnly} onCheckedChange={setVision}
+              size="md" className="data-checked:bg-(--success)" />
+          } />
+          {kind === "image" && <GroupRow title={t("models.outputText")} trailing={
+            <Switch aria-label={t("models.outputText")} checked={outputText} onCheckedChange={setOutputText}
+              size="md" className="data-checked:bg-(--success)" />
+          } />}
+        </InsetGroup>
         {kind === "chat" && <>
         {tokens.fields}
         {(override?.contextWindow !== undefined || override?.maxTokens !== undefined) && (
@@ -1708,6 +1819,13 @@ function ModelDialog({
         </>}
         {invalid && <p role="alert">{t("models.invalidSettings")}</p>}
       </form>
+      {kind === "image" && editor !== undefined && <ImageProtocolEditor
+        protocol={editor}
+        saveProtocol={imageCatalog.saveProtocol}
+        removeProtocol={imageCatalog.removeProtocol}
+        onSelect={setApi}
+        onClose={() => setEditor(undefined)}
+      />}
     </Dialog>
   );
 }
@@ -1942,6 +2060,7 @@ function CapabilityDialog({
 
 function FetchDialog({
   result,
+  provider,
   matches,
   catalogLoading,
   onClose,
@@ -1950,12 +2069,13 @@ function FetchDialog({
   onApply,
 }: {
   result: FetchDiff;
+  provider?: CustomProvider;
   matches: number;
   catalogLoading: boolean;
   onClose: () => void;
   onChangeAdd: (ids: string[]) => void;
   onChangeRemove: (ids: string[]) => void;
-  onApply: (useCatalog: boolean) => void;
+  onApply: (useCatalog: boolean, images: CustomModelDef[]) => void;
 }) {
   const t = useT();
   const [useCatalog, setUseCatalog] = useState(true);
@@ -1966,9 +2086,18 @@ function FetchDialog({
   const visibleFresh = useMemo(() => match(result.fresh), [result.fresh, query]);
   const visibleStale = useMemo(() => match(result.stale), [result.stale, query]);
 
-  const addCount = result.selectedAdd.length;
+  const [selectedImages, setSelectedImages] = useState(() => new Map<string, string>());
+  const imageCatalog: ImageCatalog = { models: [], protocols: result.protocols, issues: [] };
+  const imageAdds = result.images.filter(m => selectedImages.has(m.id)).map((m): CustomModelDef => {
+    const api = selectedImages.get(m.id)!;
+    return { type: "image", id: m.id, api, output: ["image"], input: imageModelInput({
+      canGenerate: m.known ? m.generate : undefined, canEdit: m.known ? m.edit : undefined,
+      acceptsImages: m.known ? m.input : undefined,
+    }, api, imageCatalog) };
+  });
+  const addCount = result.selectedAdd.length + imageAdds.length;
   const removeCount = result.selectedRemove.length;
-  const inSync = result.fresh.length === 0 && result.stale.length === 0;
+  const inSync = !result.images.length && !result.fresh.length && !result.stale.length;
 
   return (
     <Dialog
@@ -1981,8 +2110,9 @@ function FetchDialog({
           <GroupButton onClick={onClose}>{t("models.cancel")}</GroupButton>
           <GroupButton
             primary
-            onClick={() => onApply(useCatalog)}
-            disabled={(addCount === 0 && removeCount === 0) || (addCount > 0 && catalogLoading && useCatalog)}
+            onClick={() => onApply(useCatalog, imageAdds)}
+            disabled={(addCount === 0 && removeCount === 0) || (result.selectedAdd.length > 0 && catalogLoading && useCatalog)
+              || imageAdds.some(m => !m.api)}
           >
             {t("models.applyChanges", { add: addCount, remove: removeCount })}
           </GroupButton>
@@ -1997,7 +2127,7 @@ function FetchDialog({
         })}
       </p>
 
-      {addCount > 0 && (catalogLoading || matches > 0) && <label className="mb-3 flex items-center gap-2 text-xs">
+      {result.selectedAdd.length > 0 && (catalogLoading || matches > 0) && <label className="mb-3 flex items-center gap-2 text-xs">
         <input type="checkbox" checked={useCatalog} onChange={(event) => setUseCatalog(event.target.checked)} />
         {catalogLoading ? t("models.catalogLoading") : t("models.importThinking", { count: matches })}
       </label>}
@@ -2036,9 +2166,37 @@ function FetchDialog({
           </div>
 
           <div className="max-h-[46vh] overflow-y-auto pr-1">
+            {result.images.length > 0 && <section className="mb-4">
+              <h3 className="text-sm font-medium">{t("imageApi.found", { count: result.images.length })}</h3>
+              <p className="my-1 text-xs text-[var(--text-secondary)]">{t("imageApi.importHint")}</p>
+              {result.images.filter(m => m.id.toLowerCase().includes(query)).map(m => {
+                const recommended = recommendImageApi(m.provider, m.id, provider, imageCatalog, m);
+                const enabled = selectedImages.has(m.id);
+                const change = (api?: string) => setSelectedImages(prev => {
+                  const next = new Map(prev);
+                  if (api === undefined) next.delete(m.id);
+                  else next.set(m.id, api);
+                  return next;
+                });
+                return <div key={m.id} className="border-b border-[var(--separator)] py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-sm" title={m.id}>{m.id}</div>
+                      <div className="text-xs text-[var(--text-secondary)]">{m.known
+                        ? [m.input && t("imageApi.input"), m.generate && t("imageApi.generate"), m.edit && t("imageApi.edit")].filter(Boolean).join(" · ")
+                        : t("imageApi.unconfirmed")}</div>
+                    </div>
+                    <Switch size="sm" checked={enabled} aria-label={t("imageApi.import", { id: m.id })}
+                      onCheckedChange={on => change(on ? recommended ?? "" : undefined)} />
+                  </div>
+                  {enabled && <div className="mt-2"><ImageApiPicker value={selectedImages.get(m.id) ?? ""}
+                    catalog={imageCatalog} recommended={recommended} onChange={change} /></div>}
+                </div>;
+              })}
+            </section>}
             {result.fresh.length > 0 && (
               <FetchSection
-                heading={t("models.newUpstream", { n: result.fresh.length })}
+                heading={(result.images.length ? t("imageApi.chatList") + " · " : "") + t("models.newUpstream", { n: result.fresh.length })}
                 ids={visibleFresh}
                 selected={result.selectedAdd}
                 onChange={onChangeAdd}

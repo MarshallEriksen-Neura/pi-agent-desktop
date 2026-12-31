@@ -3,6 +3,11 @@ import test from "node:test";
 
 import { DEFAULT_TASK_ID } from "../../src/lib/backend/ports/pi-process";
 import { MockPiProcessPort } from "../../src/lib/backend/mock/pi-process";
+import { createBrowserBackendPorts } from "../../src/lib/backend/composition/browser";
+import { configureBrowserBackend, resetBackendContainerForTests } from "../../src/lib/backend/composition/container";
+import type { RemoteModelSnapshot } from "../../src/lib/backend/ports/model-configuration";
+import { usePiModels } from "../../src/lib/pi/models";
+import { usePiManagement } from "../../src/lib/pi/management";
 import type {
   PiProcessExit,
   PiProcessPort,
@@ -190,6 +195,65 @@ function installMemoryStorage(): { values: Map<string, string>; restore: () => v
     },
   };
 }
+
+test("attached SSH shows live models during alignment and the editor obtains a fresh token after a patch", { timeout: 3000 }, async () => {
+  const binding = { kind: "ssh", profileId: "slow", profileRevision: 1, remoteCwd: "/app",
+    hostAlias: "example", launcherProtocolVersion: 1 } as const;
+  const gate = deferredSignal();
+  const storage = installMemoryStorage();
+  const previous = usePiModels.getState();
+  const management = usePiManagement.getState();
+  const requests: string[] = [];
+  let token = "before";
+  const snapshot = (): RemoteModelSnapshot => ({
+    scope: "global", stateToken: token, enabledModels: { global: null, project: null },
+    data: { providers: { test: { remoteManaged: true, api: "openai-responses", models: [{ id: "reasoning" }] } } },
+  });
+  const ports = createBrowserBackendPorts();
+  ports.piConfiguration.listThinkingModels = async () => [
+    { provider: "test", id: "reasoning", api: "openai-responses", reasoning: true },
+  ];
+  ports.createModelConfiguration = () => ({ kind: "ssh", port: {
+    read: async () => { requests.push("read:" + token); return snapshot(); },
+    readActiveThinking: async () => {
+      requests.push("automatic");
+      await gate.promise;
+      return { ...snapshot(), stateToken: "automatic-token" };
+    },
+    writeActiveThinking: async (_scope, expected) => {
+      requests.push("patch:" + expected);
+      token = "after";
+      return { ...snapshot(), stateToken: "new-automatic-token" };
+    },
+    mutate: async () => assert.fail("unexpected model mutation"),
+    setEnabled: async () => assert.fail("unexpected filter mutation"),
+    fetchModels: async () => [],
+  } });
+  configureBrowserBackend(ports);
+  configurePiClientForTests(new ThinkingProcess());
+  try {
+    const store = getPiStore(TASK);
+    await store.getState().connect({ executionBinding: binding });
+    assert.deepEqual(store.getState().models, MODELS);
+    assert.deepEqual(requests, ["automatic"]);
+    const loading = previous.load(binding, "global", { preferCached: true });
+    assert.deepEqual(requests, ["automatic", "read:before"]);
+    gate.resolve();
+    await loading;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(requests, ["automatic", "read:before", "patch:automatic-token", "read:after"]);
+    assert.equal(usePiModels.getState().remoteSnapshot?.stateToken, "after");
+    assert.equal(usePiManagement.getState().dirtyTasks[TASK], true);
+  } finally {
+    gate.resolve();
+    usePiModels.setState(previous, true);
+    usePiManagement.setState(management, true);
+    resetPiStoreForTests();
+    resetPiClientForTests();
+    resetBackendContainerForTests();
+    storage.restore();
+  }
+});
 
 test("a resumed session shows its model before slow commands and thinking levels", { timeout: 3000 }, async () => {
   const process = new ThinkingProcess();

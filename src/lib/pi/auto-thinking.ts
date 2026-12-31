@@ -1,6 +1,6 @@
 import { getBackendKind, getPort } from "../backend/composition/container";
 import type { ExecutionBinding } from "../backend/ports/execution-target";
-import type { ModelConfigurationChange, ModelFields } from "../backend/ports/model-configuration";
+import { modelConfigurationKey, type ModelConfigurationChange, type ModelFields } from "../backend/ports/model-configuration";
 import type { CustomModelDef, CustomProvider, ModelsJson, ThinkingLevelMap } from "./models";
 import { fillThinking, loadThinkingCatalog, THINKING_FLAGS, type ThinkingCatalog, type ThinkingCompat } from "./thinking-catalog";
 
@@ -229,8 +229,7 @@ async function sync(binding: ExecutionBinding, targetKey: string): Promise<boole
 /** An unavailable catalog, old launcher, or concurrent edit must never prevent chat startup. */
 export function ensureThinkingDefaults(binding: ExecutionBinding = { kind: "local", targetId: "local" }): Promise<boolean> {
   if (getBackendKind() === "unconfigured") return Promise.resolve(false);
-  const key = binding.kind === "local" ? "local" : JSON.stringify([binding.profileId, binding.profileRevision,
-    binding.hostAlias, binding.launcherProtocolVersion, binding.remoteCwd, binding.expectedServerId]);
+  const key = modelConfigurationKey(binding);
   const running = pending.get(key);
   if (running) return running;
   const operation = sync(binding, key).catch(() => {

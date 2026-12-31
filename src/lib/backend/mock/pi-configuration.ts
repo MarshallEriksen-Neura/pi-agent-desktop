@@ -6,7 +6,8 @@ import type {
   SettingsScopeFileDto,
   SkillCatalogHitDto,
 } from "../ports";
-import type { ProviderConfig } from "../../pi/models";
+import type { ModelsJson, ProviderConfig } from "../../pi/models";
+import type { ImageCatalogModel, ImageProtocol } from "../../pi/image-generation";
 import type { SettingsScope } from "../../pi/settings";
 import type { PiCliUpdateInfo } from "../../pi/cli-update";
 
@@ -176,7 +177,37 @@ export function createMockPiConfigurationPort(
   ]);
   const skillFiles = new Map(Object.entries(options.skillFiles ?? {}));
   const skillDirectories = new Map(Object.entries(options.skillDirectories ?? {}));
+  const protocols = new Map<string, ImageProtocol>();
+  let protocolRevision = 0;
   return {
+    async imageCatalog(action, binding) {
+      if (binding?.kind === "ssh") throw Error("remoteUnavailable");
+      if (action.operation === "discover") throw Error("unavailable");
+      const config: ModelsJson = JSON.parse(settings.get("models")?.content || "{}");
+      const models: ImageCatalogModel[] = [];
+      for (const [provider, entry] of Object.entries(config.providers ?? {})) {
+        for (const model of entry.models ?? []) {
+          if (model.type !== "image" || !model.api) continue;
+          const input = !!model.input?.includes("image");
+          models.push({ provider, id: model.id, api: model.api, input, generate: true, edit: input });
+        }
+      }
+      if (action.operation === "saveProtocol" || action.operation === "removeProtocol") {
+        const id = action.operation === "saveProtocol" ? action.protocol.id : action.id;
+        if ((protocols.get(id)?.revision ?? null) !== action.expectedRevision) throw Error("conflict");
+        if (action.operation === "removeProtocol") {
+          if (models.some(model => model.api === id)) throw Error("inUse");
+          protocols.delete(id);
+        } else {
+          const revision = (++protocolRevision).toString(16).padStart(64, "0");
+          protocols.set(id, structuredClone({ ...action.protocol, revision }));
+        }
+      }
+      for (const model of models) {
+        if (model.api.startsWith("custom-")) model.edit = model.input && !!protocols.get(model.api)?.editPath;
+      }
+      return { models, protocols: structuredClone([...protocols.values()]), issues: [] };
+    },
     listThinkingModels: async () => [
       { provider: "anthropic", api: "anthropic-messages", id: "claude-opus-4-8", reasoning: true,
         thinkingLevelMap: { xhigh: "xhigh", max: "max" }, compat: { forceAdaptiveThinking: true } },

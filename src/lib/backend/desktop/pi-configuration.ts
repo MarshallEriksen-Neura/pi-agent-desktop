@@ -15,13 +15,14 @@ import { desktopInvoke } from "./invoke";
 export const desktopPiConfigurationPort: PiConfigurationPort = {
   saveToolImage: (dataUrl) => desktopInvoke<void>("save_tool_image", { dataUrl }),
   listImageModels: () => desktopInvoke<string[]>("pi_image_models"),
-  async generateImage(request, signal) {
+  imageCatalog: (action, binding) => desktopInvoke("pi_image_catalog", { action, binding }),
+  async generateImage(request, signal, binding) {
     if (signal.aborted) throw new Error("cancelled");
     const requestId = crypto.randomUUID();
     const cancel = () => { void desktopInvoke("pi_cancel_image", { requestId }).catch(() => {}); };
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      return await desktopInvoke<string[]>("pi_generate_image", { requestId, request });
+      return await desktopInvoke<string[]>("pi_generate_image", { requestId, request, binding });
     } finally {
       signal.removeEventListener("abort", cancel);
     }

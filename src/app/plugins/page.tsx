@@ -11,8 +11,10 @@
  * screens, so they are one screen now: Installed maintains, Discover adds.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
 import { motion } from "motion/react";
+import { Button } from "@appica/ui-react/button";
+import styles from "@/components/plugins/plugins.module.css";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { usePi } from "@/lib/pi/store";
 import { usePiSettings } from "@/lib/pi/settings";
@@ -20,6 +22,7 @@ import { useSessions } from "@/lib/pi/sessions";
 import { usePackageManager } from "@/lib/pi/package-manager";
 import { usePiManagement } from "@/lib/pi/management";
 import { useWorkspace } from "@/lib/workspace";
+import { piManagementTargetKey } from "@/lib/backend/ports/pi-management";
 import { useT } from "@/lib/i18n";
 import { Skeleton } from "@appica/ui-react/skeleton";
 import { GroupRow, InsetGroup, SettingsPage, Segmented } from "@/components/settings-ui";
@@ -39,8 +42,10 @@ export default function PluginsPage() {
   const remote = binding.kind === "ssh";
   const root = useWorkspace((state) => state.root);
   const management = usePiManagement();
-  const [mode, setMode] = useState<Mode>("installed");
-  const routed = useRef(false);
+  const ready = management.loaded && management.targetKey === piManagementTargetKey(binding, root);
+  const { view, changeView } = pm;
+  const mode = view.mode ?? "installed";
+  const setMode = (mode: Mode) => changeView({ mode });
 
   useEffect(() => {
     if (!remote) void settings.load();
@@ -59,24 +64,16 @@ export default function PluginsPage() {
    * so it can never yank the panel out from under someone mid-session.
    */
   useEffect(() => {
-    if (routed.current || !management.loaded) return;
-    routed.current = true;
-    if (!pm.hasPackages) setMode("discover");
-  }, [management.loaded, pm.hasPackages]);
-
-  // the banner reports a pending restart; once pi has restarted (from any entry
-  // point) the "installed/removed" line is no longer telling the user anything
-  useEffect(() => {
-    if (!settings.dirtyRestart) pm.clearStatus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.dirtyRestart]);
+    if (ready && !view.mode) changeView({ mode: pm.hasPackages ? "installed" : "discover" });
+  }, [ready, view.mode, changeView, pm.hasPackages]);
 
   const canReadRemote = management.availability?.capabilities.includes("pi-packages-read-v1") ?? false;
   const canMutate = !remote ||
     (management.availability?.capabilities.includes("pi-packages-mutate-v1") ?? false);
-  if (remote && !management.loaded) {
+  if (!ready) {
     return (
-      <SettingsPage title={t("plugins.title")}>
+      <SettingsPage title={t("plugins.title")} maxWidth={800}>
+        <StatusBanner status={pm.status} progress={pm.progress} onDismiss={pm.clearStatus} />
         <div role="status" aria-label={t("common.loading")} aria-busy="true">
           <Skeleton
             style={{ width: "42%", height: 13, borderRadius: 7, margin: "0 0 20px" }}
@@ -106,7 +103,9 @@ export default function PluginsPage() {
       <SettingsPage
         title={t("plugins.title")}
         subtitle={t("remoteManagement.unavailableSubtitle")}
+        maxWidth={800}
       >
+        <StatusBanner status={pm.status} progress={pm.progress} onDismiss={pm.clearStatus} />
         <StatusBanner
           status={{
             ok: false,
@@ -122,6 +121,7 @@ export default function PluginsPage() {
   return (
     <SettingsPage
       title={t("plugins.title")}
+      maxWidth={800}
       subtitle={
         mock
           ? t("plugins.subtitleMock")
@@ -131,8 +131,8 @@ export default function PluginsPage() {
             })
       }
     >
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <div style={{ flex: 1, minWidth: 0 }}>
+      <div className={styles.toolbar}>
+        <div className={styles.tabs}>
           <Segmented
             options={["installed", "discover"] as const}
             value={mode}
@@ -151,25 +151,25 @@ export default function PluginsPage() {
           disabled={pm.busy}
           aria-label={t("plugins.refreshDetail")}
           title={t("plugins.refreshDetail")}
-          style={{
-            display: "grid",
-            placeItems: "center",
-            width: 32,
-            height: 32,
-            flexShrink: 0,
-            border: "1px solid var(--separator)",
-            borderRadius: 9,
-            background: "var(--bg-base)",
-            color: "var(--text-secondary)",
-            cursor: pm.busy ? "default" : "pointer",
-            opacity: pm.busy ? 0.45 : 1,
-          }}
+          className={styles.iconButton}
         >
-          <RefreshCw size={14} />
+          <RefreshCw size={15} className={management.loading ? "motion-safe:animate-spin" : undefined} />
         </motion.button>
+        {mode === "installed" && pm.hasPackages && (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={pm.busy || !canMutate}
+            onClick={() => void pm.updateAll()}
+            style={{ borderRadius: 9, height: 34, background: "var(--accent)", color: "var(--text-on-accent)" }}
+          >
+            <RotateCcw size={14} aria-hidden className={pm.updatingAll ? "motion-safe:animate-spin" : undefined} />
+            {pm.updatingAll ? t("plugins.updating") : t("plugins.updateAll")}
+          </Button>
+        )}
       </div>
 
-      <StatusBanner status={pm.status} />
+      <StatusBanner status={pm.status} progress={pm.progress} onDismiss={pm.clearStatus} />
       {remote && !canMutate && (
         <StatusBanner status={{ ok: false, text: t("remoteManagement.mutationUnavailable") }} />
       )}

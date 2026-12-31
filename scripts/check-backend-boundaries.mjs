@@ -8,7 +8,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const DESKTOP_DIR = "src/lib/backend/desktop/";
 const EXPECTED_COMMAND_NAMES = [
   "app_quit",
-  "plugin:notification|is_permission_granted", "plugin:notification|notify",
+  "plugin:notification|is_permission_granted", "desktop_notify",
   "chat_session_delete", "chat_session_load", "chat_session_rename",
   "chat_session_save", "chat_session_trash_list", "chat_session_trash_purge",
   "chat_session_trash_restore", "chat_sessions_list", "fs_create_dir", "fs_create_file",
@@ -17,7 +17,7 @@ const EXPECTED_COMMAND_NAMES = [
   "pet_window_hide",
   "pet_window_prewarm",
   "pet_window_set_position", "pet_window_show", "pet_window_toggle", "pi_cli",
-  "pi_cancel_image", "pi_cli_update_apply", "pi_cli_update_check", "pi_fetch_models", "pi_generate_commit_message", "pi_generate_image", "pi_generate_title", "pi_image_models", "pi_send", "pi_session_read", "pi_thinking_models",
+  "pi_cancel_image", "pi_cli_update_apply", "pi_cli_update_check", "pi_fetch_models", "pi_generate_commit_message", "pi_generate_image", "pi_generate_title", "pi_image_catalog", "pi_image_models", "pi_send", "pi_session_read", "pi_thinking_models",
   "pi_settings_read", "pi_settings_write", "pi_start", "pi_stop", "project_open", "project_open_remote",
   "repository_diff", "repository_phase3", "repository_phase4", "repository_phase4b", "repository_mutate", "repository_status",
   "mcp_config_discover", "mcp_config_open_dir", "mcp_config_read", "mcp_config_write",

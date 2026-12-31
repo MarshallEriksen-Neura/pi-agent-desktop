@@ -3,7 +3,7 @@ import type { PackageEntry, PiSettings, SettingsScope } from "../../pi/settings"
 import type { PiCliUpdateInfo } from "../../pi/cli-update";
 import type { ThinkingModel } from "../../pi/thinking-catalog";
 import type { ExecutionBinding } from "./execution-target";
-import type { ImageGenerationRequest } from "../../pi/image-generation";
+import type { ImageCatalog, ImageCatalogAction, ImageGenerationRequest } from "../../pi/image-generation";
 
 export interface SettingsScopeFileDto {
   path: string;
@@ -45,7 +45,8 @@ export interface SkillCatalogHitDto {
 export interface PiConfigurationPort {
   saveToolImage?(dataUrl: string): Promise<void>;
   listImageModels?(): Promise<string[]>;
-  generateImage?(request: ImageGenerationRequest, signal: AbortSignal): Promise<string[]>;
+  imageCatalog?(action: ImageCatalogAction, binding?: ExecutionBinding): Promise<ImageCatalog>;
+  generateImage?(request: ImageGenerationRequest, signal: AbortSignal, binding?: ExecutionBinding): Promise<string[]>;
   listThinkingModels?(): Promise<ThinkingModel[]>;
   /** Returns the updated catalog, or null when no new snapshot was published. */
   refreshThinkingModels?(): Promise<ThinkingModel[] | null>;

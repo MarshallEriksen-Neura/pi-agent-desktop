@@ -4,8 +4,9 @@ export default function registerDesktopImageApis(pi) {
   pi.on("session_start", (_event, ctx) => {
     const registry = ctx.modelRegistry;
     const byProvider = new Map();
+    const custom = new Set(readImageProtocols().protocols.map(p => p.id));
     for (const model of registry.getModelsOfType?.("image") ?? []) {
-      if (!directImageApis.has(model.api)) continue;
+      if (!directImageApis.has(model.api) && !custom.has(model.api)) continue;
       const provider = model.provider;
       if (registry.getRegisteredNativeProvider?.(provider)) continue;
       const images = byProvider.get(provider) ?? { ...registry.getRegisteredProviderConfig?.(provider)?.images };
@@ -18,6 +19,7 @@ export default function registerDesktopImageApis(pi) {
           try {
             const refs = context.input.filter(block => block.type === "image");
             if (refs.length && !selected.input.includes("image")) throw Error("unsupportedInput");
+            if (!refs.length && !selected.input.includes("text")) throw Error("unsupportedInput");
             const output = await invokeImageAdapter(selected, options, {
               prompt: context.input.filter(block => block.type === "text").map(block => block.text).join("\n\n"),
               images: refs.map(imageDataUrl),

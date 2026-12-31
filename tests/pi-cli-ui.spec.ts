@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildImageGenerationPrompt, imageModelOptions, normalizeImageGenerationOptions } from "../src/lib/pi/image-generation";
+import { IMAGE_APIS, imageModelOptions } from "../src/lib/pi/image-generation";
 
 test("image menu intersects the catalog with current models and separates setup from registered images", () => {
   const providers = {
@@ -13,30 +13,27 @@ test("image menu intersects the catalog with current models and separates setup 
   };
   const runtime = [{ provider: "openrouter", id: "vendor/art" }, { provider: "openrouter", id: "google/painter" }];
   const catalog = ["radius/gpt-image-1", "openrouter/vendor/art", "openrouter/google/painter", "openrouter/other"];
-  const options = imageModelOptions(providers, runtime, catalog, ["novol/gpt-image-2.5-sunburst", "openrouter/google/painter"]);
+  const options = imageModelOptions(providers, runtime, catalog);
   assert.deepEqual(options.map((m) => [m.ref, m.needsSetup]), [
-    ["novol/gpt-image-2.5-sunburst", true], ["novol/art", false],
+    ["novol/gpt-image-2.5-sunburst", true], ["novol/gpt-image-1", true], ["novol/art", false],
+    ["proxy/gpt-image-2.5-sunburst", true],
     ["openrouter/vendor/art", false], ["openrouter/google/painter", false],
   ]);
-  assert.deepEqual(imageModelOptions(providers, [], [], ["gpt-image-1"]).filter((m) => m.needsSetup).map((m) => m.id), ["gpt-image-1"]);
-  assert.equal(imageModelOptions(providers, [], [], []).some((m) => m.id === "vision" || m.id === "gpt-image-3"), false);
+  assert.equal(imageModelOptions(providers, [], []).some((m) => m.id === "vision" || m.id === "gpt-image-3"), false);
   assert.deepEqual(imageModelOptions({}, [], catalog), []);
 });
 
-test("image generation options match Pi codemode contract", () => {
-  assert.deepEqual(normalizeImageGenerationOptions({ model: "  openrouter/paint ", aspectRatio: " 16:9 ", size: " 2K " }), {
-    model: "openrouter/paint",
-    aspectRatio: "16:9",
-    size: "2K",
-  });
-  const prompt = buildImageGenerationPrompt("a red fox", { aspectRatio: "16:9", size: "2K" }, [
-    { type: "image", data: "abc", mimeType: "image/png" },
+test("Gemini image models remain visible when the chat runtime exposes no enabled models", () => {
+  const id = "google/gemini-3-pro-image";
+  const providers = {
+    openrouter: { models: [{ id }, { id: "google/gemini-nano-banana-3" }] },
+    google: { models: [{ id: "gemini-2.5-flash-image" }, { id: "gemini-2.5-flash" }] },
+  };
+  const options = imageModelOptions(providers, [], ["openrouter/" + id]);
+  assert.deepEqual(options.map((m) => [m.ref, m.needsSetup]), [
+    ["openrouter/" + id, false], ["openrouter/google/gemini-nano-banana-3", true],
+    ["google/gemini-2.5-flash-image", true],
   ]);
-  assert.match(prompt, /models\.generateImages/);
-  assert.match(buildImageGenerationPrompt("a red fox", { model: "openrouter/paint" }), /getModelOfType/);
-  assert.match(prompt, /aspectRatio/);
-  assert.match(prompt, /"timeout_ms":300000/);
-  assert.match(prompt, /Attached reference images: 1/);
 });
 import { cliCompatibility } from "../src/lib/pi/compatibility";
 
@@ -64,17 +61,40 @@ test("create an image model and preview and save a tool image", async () => {
     const ui = render(React.createElement(page.default));
     fireEvent.click(await ui.findByRole("button", { name: "Add model" }));
     const form = document.querySelector("#model-form")!;
-    fireEvent.change(form.querySelector("select")!, { target: { value: "image" } });
-    const imageApi = form.querySelector('input[list="image-api-options"]')!;
-    assert.equal((imageApi as HTMLInputElement).value, "");
-    fireEvent.change(imageApi, { target: { value: "openai-images" } });
-    fireEvent.change(form.querySelector('input[placeholder="gpt-4o"]')!, { target: { value: "test-art" } });
-    fireEvent.submit(form);
+    fireEvent.click(ui.getByRole("button", { name: "Image generation" }));
+    assert.equal(form.querySelector("select, datalist"), null);
+    fireEvent.change(ui.getByLabelText("Model ID"), { target: { value: "test-art" } });
+    const confirm = ui.getByRole("button", { name: "Add" }) as HTMLButtonElement;
+    assert.equal(confirm.disabled, true);
+    const picker = ui.getByRole("button", { name: "API type" });
+    fireEvent.click(picker);
+    for (const api of IMAGE_APIS) await ui.findByText(api);
+    fireEvent.click(ui.getByText("openai-images"));
+    assert.match(picker.title, /images\/generations/);
+    assert.equal(confirm.disabled, false);
+    assert.equal(ui.getByRole("switch", { name: "Accepts reference images" }).getAttribute("aria-checked"), "true");
+    assert.equal(ui.getByRole("switch", { name: "Also returns text" }).getAttribute("aria-checked"), "false");
+    fireEvent.click(confirm);
     await waitFor(async () => {
       const file = await ports.piConfiguration.readSettings("models");
       const models = JSON.parse(file.content).providers["my-proxy"].models;
       assert.deepEqual(models.find((m: { id: string }) => m.id === "test-art"), {
         id: "test-art", type: "image", api: "openai-images", input: ["text", "image"], output: ["image"],
+      });
+    });
+    fireEvent.click(await ui.findByTitle("test-art"));
+    const edited = await ui.findByRole("button", { name: "API type" });
+    assert.match(edited.title, /openai-images/);
+    fireEvent.click(edited);
+    fireEvent.click(await ui.findByText("google-generative-ai-image"));
+    fireEvent.click(ui.getByRole("switch", { name: "Also returns text" }));
+    fireEvent.click(ui.getByRole("switch", { name: "Accepts reference images" }));
+    fireEvent.click(ui.getByRole("button", { name: "Save changes" }));
+    await waitFor(async () => {
+      const file = await ports.piConfiguration.readSettings("models");
+      const models = JSON.parse(file.content).providers["my-proxy"].models;
+      assert.deepEqual(models.find((m: { id: string }) => m.id === "test-art"), {
+        id: "test-art", type: "image", api: "google-generative-ai-image", input: ["text"], output: ["text", "image"],
       });
     });
     ui.unmount();

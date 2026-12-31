@@ -10,6 +10,7 @@ import {
 } from "@appica/ui-react/collapsible";
 import { Spinner } from "@appica/ui-react/spinner";
 import { AGENT_PANEL_WIDTH_DEFAULT, useUI } from "@/lib/store";
+import { useChatScroller } from "@/lib/use-chat-scroller";
 import {
   effectiveBindings,
   isMacPlatform,
@@ -27,7 +28,6 @@ import { useRemoteConversations } from "@/lib/remote-conversations/store";
 import { useSubagents } from "@/lib/pi/subagents";
 import { useExtUi } from "@/lib/pi/ext-ui";
 import { useT } from "@/lib/i18n";
-import { buildImageGenerationPrompt } from "@/lib/pi/image-generation";
 import { useImageComposer } from "./ImageGenerationControls";
 import { composeLongTextPrompt, isLongText } from "@/lib/long-text";
 import {
@@ -113,6 +113,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const [isAtTop, setIsAtTop] = useState(true);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
+  const { scrollerRef, totalListHeightChanged, stopScroll } = useChatScroller(taskId);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // "Waiting for first token": streaming is on, but the AI hasn't produced any
@@ -180,6 +181,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
 
   useEffect(() => {
     if (lastUserId === null) return;
+    stopScroll();
     /* Three jumps across successive frames, not one: this commit only adds the
        bubble. The row's real height lands when Virtuoso measures it, and the
        composer collapsing back to 2 rows (its own effect, on the cleared draft)
@@ -195,7 +197,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
       cancelAnimationFrame(first);
       cancelAnimationFrame(second);
     };
-  }, [lastUserId]);
+  }, [lastUserId, stopScroll]);
 
   /* an extension pushed text into the editor (set_editor_text) — pi treats this
      as replacing the draft, so mirror that and consume it so it applies once. */
@@ -304,11 +306,12 @@ function LocalAgentPanel({ width }: { width?: number }) {
     if (remoteReadOnly || stopping || generatingImage) return;
     const prompt = composeLongTextPrompt(longTextDraft, draft);
     if (imageComposer.blocked || (imageComposer.active && !prompt && !attachments.length)) return;
-    if (imageComposer.active && !remote) {
+    if (imageComposer.active) {
       const { selected, options, mainModel, presets } = imageComposer;
       if (busy || !prompt.trim() || !selected) return;
       void generateImage({
         provider: selected.provider, model: selected.id, api: selected.api,
+        ...(remote ? { targetKey: imageComposer.executionKey } : {}),
         prompt: prompt.trim(), images: attachments,
         mainModel: mainModel?.trim(), size: options.size || undefined,
         aspectRatio: presets.ratios.length ? options.aspectRatio || undefined : undefined,
@@ -319,15 +322,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
       setAttachments([]);
       return;
     }
-    // SSH uses its own Pi and credentials. Never forward a remote turn to the local helper.
-    const text = imageComposer.active
-      ? buildImageGenerationPrompt(prompt, imageComposer.options, attachments.map((data) => ({
-          type: "image" as const,
-          data: data.split(",", 2)[1] ?? "",
-          mimeType: data.match(/^data:([^;]+);/)?.[1] ?? "image/png",
-        })))
-      : prompt;
-    imageComposer.setActive(false);
+    const text = prompt;
     const images = attachments;
     if (!text && images.length === 0) return;
     setDraft("");
@@ -409,6 +404,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
 
   const canScroll = !(isAtTop && isAtBottom);
   const scrollToEdge = () => {
+    stopScroll();
     virtuosoRef.current?.scrollTo({
       top: isAtBottom ? 0 : Number.MAX_SAFE_INTEGER,
       behavior: "smooth",
@@ -509,6 +505,8 @@ function LocalAgentPanel({ width }: { width?: number }) {
       >
         <Virtuoso<ChatMessage>
           ref={virtuosoRef}
+          scrollerRef={scrollerRef}
+          totalListHeightChanged={totalListHeightChanged}
           data={visible}
           atTopStateChange={setIsAtTop}
           atBottomStateChange={setIsAtBottom}

@@ -11,6 +11,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { create } from "zustand";
 import { usePi } from "./store";
 import {
   usePiSettings,
@@ -23,12 +24,12 @@ import { packageSourceInfo, type PackageSourceInfo } from "./package-update";
 import { fetchLatestVersions, isOutdated, parseLockVersions } from "./package-versions";
 import { cliError } from "./cli-error";
 import { useWorkspace } from "../workspace";
-import { usePiManagement, type ManagementContext } from "./management";
+import { usePiManagement } from "./management";
+import {
+  runPackageAction, setPackageStatus, usePackageActivity,
+  type PackageAction, type PackageProgress,
+} from "./package-activity";
 import { useT, type TFunc } from "../i18n";
-
-function isCurrentManagementTarget(context: ManagementContext): boolean {
-  return usePiManagement.getState().context().targetKey === context.targetKey;
-}
 
 function updateSummary(title: string, before: Record<SettingsScope, string | null>, after: Record<SettingsScope, string | null>) {
   const changed = new Set<string>();
@@ -99,9 +100,24 @@ const MOCK_REGISTRY: RegistryPkg[] = [
  * page is navigated away from and back to constantly; without this every visit
  * re-asked the registry about every installed package.
  */
-const latestVersionCache = new Map<string, string>();
+// A lookup started by a previous mount must also update the current list.
+const useLatestVersions = create<{ versions: Map<string, string> }>(() => ({ versions: new Map() }));
 /** names already looked up, successfully or not, so a mount does not re-ask. */
 const latestVersionsRequested = new Set<string>();
+
+interface PackageView {
+  mode?: "installed" | "discover";
+  scope: SettingsScope;
+  installedQuery: string;
+  discoverQuery: string;
+}
+
+// Remember the last view across route changes, but never copy a search or
+// install scope to another project. Source drafts and confirmations stay local.
+const defaultView: PackageView = { scope: "global", installedQuery: "", discoverQuery: "" };
+const useLastPackageView = create<{ key: string | null; view: PackageView }>(() => ({
+  key: null, view: defaultView,
+}));
 
 /** One row of the installed list — a settings entry plus everything derived. */
 export interface InstalledPackage {
@@ -136,6 +152,8 @@ type BasePackage = Omit<
 >;
 
 export interface PackageManager {
+  view: PackageView;
+  changeView: (patch: Partial<PackageView>) => void;
   scope: SettingsScope;
   setScope: (scope: SettingsScope) => void;
   /** `scope`, forced back to global when no project is open */
@@ -151,6 +169,7 @@ export interface PackageManager {
   removing: string | null;
   updating: string | null;
   updatingAll: boolean;
+  progress?: PackageProgress;
   /** any mutation in flight — every action is mutually exclusive */
   busy: boolean;
 
@@ -198,41 +217,41 @@ export function usePackageManager(): PackageManager {
   const t = useT();
   const root = useWorkspace((state) => state.root);
 
-  const [scope, setScope] = useState<SettingsScope>("global");
-  const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  const [installing, setInstalling] = useState<string | null>(null);
-  const [removing, setRemoving] = useState<string | null>(null);
-  const [updating, setUpdating] = useState<string | null>(null);
-  const [updatingAll, setUpdatingAll] = useState(false);
+  const { targetKey, progress, status } = usePackageActivity();
+  const view = useLastPackageView((state) => state.key === targetKey ? state.view : defaultView);
+  const changeView = useCallback((patch: Partial<PackageView>) => {
+    useLastPackageView.setState(({ key, view }) => ({
+      key: targetKey,
+      view: { ...(key === targetKey ? view : defaultView), ...patch },
+    }));
+  }, [targetKey]);
+  const { scope } = view;
+  const action = progress?.action;
   const [pendingUpdate, setPendingUpdate] = useState<InstalledPackage | null>(null);
   const [registry, setRegistry] = useState<RegistryPkg[] | null>(null);
   const [registryError, setRegistryError] = useState<string | null>(null);
   const registryRequested = useRef(false);
-  /** `<scope>:<npm name>` → version on disk */
-  const [installedVersions, setInstalledVersions] = useState<Map<string, string>>(new Map());
-  /** npm name → `dist-tags.latest`; the registry is scope-independent */
-  const [latestVersions, setLatestVersions] = useState<Map<string, string>>(
-    () => new Map(latestVersionCache)
-  );
+  const latestVersions = useLatestVersions((state) => state.versions);
+  const installedVersions = useMemo(() => {
+    const locks = management.snapshot?.packageLocks;
+    const versions = new Map<string, string>();
+    for (const scope of ["global", "project"] as const) {
+      const raw = locks?.[scope];
+      if (!raw) continue;
+      for (const [name, version] of parseLockVersions(raw)) {
+        versions.set(`${scope}:${name}`, version);
+      }
+    }
+    return versions;
+  }, [management.snapshot]);
 
   useEffect(() => {
-    setStatus(null);
-    setInstalling(null);
-    setRemoving(null);
-    setUpdating(null);
-    setUpdatingAll(false);
     setPendingUpdate(null);
-  }, [management.targetKey]);
+  }, [targetKey]);
 
   const hasProject = management.context().binding.kind === "ssh" || root !== null;
   const activeScope: SettingsScope = hasProject ? scope : "global";
-  const busy =
-    settings.busy ||
-    management.loading ||
-    installing !== null ||
-    removing !== null ||
-    updating !== null ||
-    updatingAll;
+  const busy = settings.busy || management.loading || management.targetKey !== targetKey || !!progress;
 
   const globalData = management.snapshot
     ? parseSnapshotSettings(management.snapshot.globalSettings.content)
@@ -315,23 +334,6 @@ export function usePackageManager(): PackageManager {
     [basePackages, installedVersions, latestVersions]
   );
 
-  const refreshInstalledVersions = useCallback(async () => {
-    const locks = management.snapshot?.packageLocks;
-    if (!locks) {
-      setInstalledVersions(new Map());
-      return;
-    }
-    const next = new Map<string, string>();
-    for (const scope of ["global", "project"] as const) {
-      const raw = locks[scope];
-      if (!raw) continue;
-      for (const [name, version] of parseLockVersions(raw)) {
-        next.set(`${scope}:${name}`, version);
-      }
-    }
-    setInstalledVersions(next);
-  }, [management.snapshot]);
-
   /** Look up `dist-tags.latest` for names not asked about yet. */
   const refreshLatestVersions = useCallback(async (names: string[]) => {
     const pending = names.filter((name) => !latestVersionsRequested.has(name));
@@ -340,8 +342,7 @@ export function usePackageManager(): PackageManager {
 
     const record = (found: Map<string, string>) => {
       if (found.size === 0) return;
-      for (const [name, version] of found) latestVersionCache.set(name, version);
-      setLatestVersions((prev) => new Map([...prev, ...found]));
+      useLatestVersions.setState(({ versions }) => ({ versions: new Map([...versions, ...found]) }));
     };
 
     if (usePiSettings.getState().mock) {
@@ -366,10 +367,6 @@ export function usePackageManager(): PackageManager {
     record(fetched);
   }, []);
 
-  useEffect(() => {
-    void refreshInstalledVersions();
-  }, [refreshInstalledVersions]);
-
   // a joined key rather than the Set itself: the memo's identity changes on
   // every settings reload, its contents rarely do, and each change would
   // otherwise be another round of registry lookups
@@ -379,208 +376,95 @@ export function usePackageManager(): PackageManager {
     void refreshLatestVersions(npmNameKey.split("\n"));
   }, [npmNameKey, refreshLatestVersions]);
 
-  const afterMutation = useCallback(async (
-    result: { snapshot: import("../backend/ports/pi-management").PiManagementSnapshot },
-    dirtyScope: SettingsScope,
-    mutationContext: ManagementContext,
-  ): Promise<boolean> => {
+  const mutate = useCallback(async (action: PackageAction) => {
     const state = usePiManagement.getState();
-    const applied = state.applySnapshot(mutationContext.targetKey, result.snapshot);
-    state.markDirty(dirtyScope, mutationContext);
-    if (!applied) return false;
-    if (mutationContext.binding.kind === "local") {
-      usePiSettings.setState({ dirtyRestart: true });
-      await usePiSettings.getState().load();
+    const { snapshot, availability } = management;
+    const context = state.context();
+    if (busy || context.targetKey !== targetKey) return false;
+    if (
+      !snapshot || state.snapshot !== snapshot || state.targetKey !== targetKey || snapshot.targetKey !== targetKey ||
+      (context.binding.kind === "ssh" &&
+        !availability?.capabilities.includes("pi-packages-mutate-v1"))
+    ) {
+      setPackageStatus(targetKey, { ok: false, text: t("remoteManagement.mutationUnavailable") });
+      return false;
     }
-    if (!isCurrentManagementTarget(mutationContext)) return false;
-    void refresh();
-    return true;
-  }, [refresh]);
-  const install = useCallback(
-    async (rawSource: string) => {
-      const source = normalizePackageSource(rawSource);
-      const snapshot = management.snapshot;
-      const context = management.context();
-      if (!source) {
-        setStatus({ ok: false, text: t("plugins.installSourceInvalid") });
-        return false;
-      }
-      if (
-        !snapshot ||
-        management.targetKey !== context.targetKey ||
-        snapshot.targetKey !== context.targetKey ||
-        (context.binding.kind === "ssh" &&
-          !management.availability?.capabilities.includes("pi-packages-mutate-v1"))
-      ) {
-        setStatus({ ok: false, text: t("remoteManagement.mutationUnavailable") });
-        return false;
-      }
-      setInstalling(source);
-      setStatus(null);
-      try {
-        const result = await context.port.mutatePackage({
-          operation: "install",
-          scope: activeScope,
-          source,
-          expectedState: snapshot.stateToken,
-        });
-        if (!isCurrentManagementTarget(context)) return false;
-        if (!(await afterMutation(result, activeScope, context))) return false;
-        if (result.code !== 0) {
-          setStatus({ ok: false, text: failure(t, "plugins.installFailed", result) });
-          return false;
-        }
-        setStatus({ ok: true, text: t("plugins.installed", { source }) });
-        return true;
-      } catch (error) {
-        if (isCurrentManagementTarget(context)) {
-          setStatus({ ok: false, text: thrown(t, "plugins.installUnexpected", error) });
-        }
-        return false;
-      } finally {
-        if (isCurrentManagementTarget(context)) setInstalling(null);
-      }
-    },
-    [activeScope, afterMutation, management, t]
-  );
 
-  const remove = useCallback(
-    async (pkg: InstalledPackage) => {
-      const snapshot = management.snapshot;
-      const context = management.context();
-      if (
-        !snapshot ||
-        management.targetKey !== context.targetKey ||
-        snapshot.targetKey !== context.targetKey ||
-        (context.binding.kind === "ssh" &&
-          !management.availability?.capabilities.includes("pi-packages-mutate-v1"))
-      ) {
-        setStatus({ ok: false, text: t("remoteManagement.mutationUnavailable") });
-        return;
-      }
-      setRemoving(pkg.source);
-      setStatus(null);
+    return runPackageAction(targetKey, action, async (refreshing) => {
+      const verb = action.operation === "updateAll" ? "update" : action.operation;
       try {
         const result = await context.port.mutatePackage({
-          operation: "remove",
-          scope: pkg.scope,
-          source: pkg.source,
+          ...action,
           expectedState: snapshot.stateToken,
         });
-        if (!isCurrentManagementTarget(context)) return;
-        if (!(await afterMutation(result, pkg.scope, context))) return;
+        refreshing();
+        // Only the originating target may receive this snapshot. Its result
+        // remains available even if the user is now viewing a different host.
+        const applied = state.applySnapshot(targetKey, result.snapshot);
+        if (!applied && usePiManagement.getState().targetKey === targetKey) {
+          // The user switched targets outside a management page. Don't reuse
+          // the old, pre-mutation snapshot when they eventually come back.
+          usePiManagement.setState({ loaded: false, snapshot: null });
+        }
+        state.markDirty("scope" in action ? action.scope : "global", context);
+        if (applied && context.binding.kind === "local") {
+          usePiSettings.setState({ dirtyRestart: true });
+          await usePiSettings.getState().load();
+        }
+        if (applied && state.context().targetKey === targetKey) void refresh();
         if (result.code !== 0) {
-          setStatus({ ok: false, text: failure(t, "plugins.removeFailed", result) });
-          return;
+          return { ok: false, text: failure(t, `plugins.${verb}Failed`, result) };
         }
-        setStatus({ ok: true, text: t("plugins.removed", { source: pkg.source }) });
+        if (action.operation === "install" || action.operation === "remove") {
+          const key = action.operation === "install" ? "plugins.installed" : "plugins.removed";
+          return { ok: true, text: t(key, { source: action.source }) };
+        }
+        const title = action.operation === "updateAll"
+          ? t("plugins.updatedAll")
+          : t("plugins.updated", { source: action.source });
+        return { ok: true, text: updateSummary(title, snapshot.packageLocks, result.snapshot.packageLocks) };
       } catch (error) {
-        if (isCurrentManagementTarget(context)) {
-          setStatus({ ok: false, text: thrown(t, "plugins.removeUnexpected", error) });
-        }
-      } finally {
-        if (isCurrentManagementTarget(context)) setRemoving(null);
+        return { ok: false, text: thrown(t, `plugins.${verb}Unexpected`, error) };
       }
-    },
-    [afterMutation, management, t]
-  );
+    });
+  }, [busy, management, refresh, t, targetKey]);
 
-  const performUpdate = useCallback(
-    async (pkg: InstalledPackage) => {
-      if (!pkg.updatable) return;
-      const snapshot = management.snapshot;
-      const context = management.context();
-      if (
-        !snapshot ||
-        management.targetKey !== context.targetKey ||
-        snapshot.targetKey !== context.targetKey ||
-        (context.binding.kind === "ssh" &&
-          !management.availability?.capabilities.includes("pi-packages-mutate-v1"))
-      ) {
-        setStatus({ ok: false, text: t("remoteManagement.mutationUnavailable") });
-        return;
-      }
-      setUpdating(pkg.source);
-      setStatus(null);
-      try {
-        const result = await context.port.mutatePackage({
-          operation: "update",
-          source: pkg.source,
-          expectedState: snapshot.stateToken,
-        });
-        if (!isCurrentManagementTarget(context)) return;
-        if (!(await afterMutation(result, "global", context))) return;
-        if (result.code !== 0) {
-          setStatus({ ok: false, text: failure(t, "plugins.updateFailed", result) });
-          return;
-        }
-        setStatus({ ok: true, text: updateSummary(t("plugins.updated", { source: pkg.source }), snapshot.packageLocks, result.snapshot.packageLocks) });
-      } catch (error) {
-        if (isCurrentManagementTarget(context)) {
-          setStatus({ ok: false, text: thrown(t, "plugins.updateUnexpected", error) });
-        }
-      } finally {
-        if (isCurrentManagementTarget(context)) setUpdating(null);
-      }
-    },
-    [afterMutation, management, t]
-  );
+  const install = useCallback(async (rawSource: string) => {
+    const source = normalizePackageSource(rawSource);
+    if (!source) {
+      setPackageStatus(targetKey, { ok: false, text: t("plugins.installSourceInvalid") });
+      return false;
+    }
+    return mutate({ operation: "install", scope: activeScope, source });
+  }, [activeScope, mutate, t, targetKey]);
+
+  const remove = useCallback(async (pkg: InstalledPackage) => {
+    await mutate({ operation: "remove", scope: pkg.scope, source: pkg.source });
+  }, [mutate]);
 
   const requestUpdate = useCallback(
     (pkg: InstalledPackage) => {
-      if (busy) return;
+      if (busy || !pkg.updatable) return;
       // one `pi update <source>` rewrites every entry sharing that identity, so
       // a package declared in both scopes needs the user to agree to both
       if (pkg.duplicate) {
         setPendingUpdate(pkg);
         return;
       }
-      void performUpdate(pkg);
+      void mutate({ operation: "update", source: pkg.source });
     },
-    [busy, performUpdate]
+    [busy, mutate]
   );
 
   const confirmPendingUpdate = useCallback(async () => {
-    const pending = pendingUpdate;
-    if (!pending) return;
-    await performUpdate(pending);
+    if (!pendingUpdate) return;
     setPendingUpdate(null);
-  }, [pendingUpdate, performUpdate]);
+    await mutate({ operation: "update", source: pendingUpdate.source });
+  }, [pendingUpdate, mutate]);
 
   const updateAll = useCallback(async () => {
-    const snapshot = management.snapshot;
-    const context = management.context();
-    if (
-      busy ||
-      packages.length === 0 ||
-      !snapshot ||
-      management.targetKey !== context.targetKey ||
-      snapshot.targetKey !== context.targetKey ||
-      (context.binding.kind === "ssh" &&
-        !management.availability?.capabilities.includes("pi-packages-mutate-v1"))
-    ) return;
-    setUpdatingAll(true);
-    setStatus(null);
-    try {
-      const result = await context.port.mutatePackage({
-        operation: "updateAll",
-        expectedState: snapshot.stateToken,
-      });
-      if (!isCurrentManagementTarget(context)) return;
-      if (!(await afterMutation(result, "global", context))) return;
-      if (result.code !== 0) {
-        setStatus({ ok: false, text: failure(t, "plugins.updateFailed", result) });
-        return;
-      }
-      setStatus({ ok: true, text: updateSummary(t("plugins.updatedAll"), snapshot.packageLocks, result.snapshot.packageLocks) });
-    } catch (error) {
-      if (isCurrentManagementTarget(context)) {
-        setStatus({ ok: false, text: thrown(t, "plugins.updateUnexpected", error) });
-      }
-    } finally {
-      if (isCurrentManagementTarget(context)) setUpdatingAll(false);
-    }
-  }, [activeScope, afterMutation, busy, management, packages.length, t]);
+    if (packages.length) await mutate({ operation: "updateAll" });
+  }, [mutate, packages.length]);
 
   /**
    * Fetched on Discover's first paint, not on page load: the registry is a
@@ -619,8 +503,10 @@ export function usePackageManager(): PackageManager {
   }, []);
 
   return {
+    view,
+    changeView,
     scope,
-    setScope,
+    setScope: (scope) => changeView({ scope }),
     activeScope,
     hasProject,
 
@@ -628,15 +514,16 @@ export function usePackageManager(): PackageManager {
     hasPackages: packages.length > 0,
     installedNpmNames,
 
-    installing,
-    removing,
-    updating,
-    updatingAll,
+    installing: action?.operation === "install" ? action.source : null,
+    removing: action?.operation === "remove" ? action.source : null,
+    updating: action?.operation === "update" ? action.source : null,
+    updatingAll: action?.operation === "updateAll",
+    progress,
     busy,
 
     status,
-    clearStatus: useCallback(() => setStatus(null), []),
-    notify: useCallback((ok: boolean, text: string) => setStatus({ ok, text }), []),
+    clearStatus: useCallback(() => setPackageStatus(targetKey, null), [targetKey]),
+    notify: useCallback((ok: boolean, text: string) => setPackageStatus(targetKey, { ok, text }), [targetKey]),
 
     install,
     remove,

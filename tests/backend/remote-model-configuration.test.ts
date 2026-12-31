@@ -70,6 +70,68 @@ test("remote chat selection follows project settings and the active agent direct
   assert.equal(remoteEnabledModels({ ...snapshot, projectAgent: { enabledModels: null } }), null);
   assert.deepEqual(remoteEnabledModels({ ...snapshot, projectAgent: { enabledModels: project } }), project);
   assert.deepEqual(remoteEnabledModels({ ...snapshot, enabledModels: { global, project: [] } }), []);
+  assert.equal(remoteEnabledModels(snapshot, { scope: "global", models: null }), null);
+  assert.deepEqual(remoteEnabledModels(snapshot, { scope: "project", models: [] }), []);
+  assert.equal(remoteEnabledModels({ ...snapshot, enabledModels: { global, project } },
+    { scope: "global", models: null }), project);
+  assert.equal(remoteEnabledModels({ ...snapshot, projectAgent: { enabledModels: project } },
+    { scope: "global", models: [] }), project);
+});
+
+test("SSH model remounts reuse only fresh same-account snapshots and ignore stale refreshes after a toggle", async (t) => {
+  const binding = { kind: "ssh", profileId: "cache", profileRevision: 2, hostAlias: "host",
+    remoteCwd: "/work", launcherProtocolVersion: 1, expectedServerId: "first" } as const;
+  const previous = usePiModels.getState();
+  const management = usePiManagement.getState();
+  const reads: string[] = [];
+  const snapshot: RemoteModelSnapshot = { scope: "global", stateToken: "initial",
+    data: { providers: {} }, enabledModels: { global: ["p/a"], project: null } };
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  usePiManagement.setState({ markDirty: () => {} });
+  configureBrowserBackend({
+    piConfiguration: {},
+    createPiManagement: () => ({}),
+    createModelConfiguration: () => ({ kind: "ssh", port: {
+      read: async (scope: string) => {
+        reads.push(scope);
+        if (reads.length === 2) await held;
+        return { ...snapshot, scope };
+      },
+      setEnabled: async () => ({ ...snapshot, stateToken: "saved", enabledModels: { global: ["p/b"], project: null } }),
+    } }),
+  } as unknown as BackendPorts);
+  try {
+    const { load, setRemoteEnabledModels } = previous;
+    const mount = { preferCached: true };
+    await load(binding, "global", mount);
+    await load({ ...binding, remoteTaskId: "other" }, "global", mount);
+    assert.equal(reads.length, 1);
+    now += 60_001;
+    const refresh = load(binding, "global", mount);
+    assert.equal(reads.length, 2);
+    assert.equal(usePiModels.getState().loaded, true);
+    assert.equal(usePiModels.getState().data, snapshot.data);
+    await setRemoteEnabledModels("global", ["p/b"]);
+    release();
+    await refresh;
+    assert.equal(usePiModels.getState().remoteSnapshot?.stateToken, "saved");
+    await load(binding, "global", mount);
+    assert.equal(reads.length, 2);
+    await load(binding, "global");
+    await load(binding, "project", mount);
+    await load({ ...binding, expectedServerId: "second" }, "project", mount);
+    await load({ ...binding, remoteCwd: "/other" }, "project", mount);
+    await load({ ...binding, profileRevision: 3 }, "project", mount);
+    assert.deepEqual(reads, ["global", "global", "global", "project", "project", "project", "project"]);
+  } finally {
+    release();
+    usePiModels.setState(previous, true);
+    usePiManagement.setState(management, true);
+    resetBackendContainerForTests();
+  }
 });
 
 test("SSH model selections update immediately, coalesce and roll back to the last saved list", async () => {

@@ -54,7 +54,10 @@ function isLayoutMode(v: string | null): v is LayoutMode {
 
 const THEME_STORAGE_KEY = "pi-desktop.theme";
 const CLOSE_BEHAVIOR_STORAGE_KEY = "pi-desktop.closeBehavior";
-const NOTIFICATIONS_STORAGE_KEY = "pi-desktop.notificationsEnabled";
+const NOTIFICATION_KEYS = {
+  enabled: "pi-desktop.notificationsEnabled",
+  sound: "pi-desktop.notificationSound",
+};
 const AGENT_PANEL_WIDTH_STORAGE_KEY = "pi-desktop.agentPanelWidth";
 const SUBAGENT_PANEL_WIDTH_STORAGE_KEY = "pi-desktop.subagentPanelWidth";
 const INSPECTOR_PANEL_WIDTH_STORAGE_KEY = "pi-desktop.inspectorPanelWidth";
@@ -136,6 +139,7 @@ const clampInspectorPanelWidth = (px: number) =>
 
 export interface NotificationSettings {
   enabled: boolean;
+  sound: boolean;
 }
 
 export interface PendingReview {
@@ -262,7 +266,7 @@ interface UIState {
   finishDemo: () => void;
   requestReview: (r: PendingReview) => Promise<boolean>;
   resolveReview: (accept: boolean) => void;
-  setNotificationEnabled: (enabled: boolean) => void;
+  setNotificationEnabled: (enabled: boolean, key?: keyof NotificationSettings) => void;
   initNotificationSettings: () => void;
   setCloseBehavior: (b: CloseBehavior) => void;
   /** restore the saved close behavior — call once on mount */
@@ -301,7 +305,7 @@ function persistShortcuts(overrides: ShortcutOverrides): Pick<UIState, "shortcut
   return { shortcutOverrides: overrides };
 }
 
-export const useUI = create<UIState>((set) => ({
+export const useUI = create<UIState>((set, get) => ({
   // matches the SSR <html> default; initTheme() reconciles with storage/OS
   theme: "dark",
   themeSource: "system",
@@ -328,7 +332,7 @@ export const useUI = create<UIState>((set) => ({
   agentRunning: false,
   demoTick: 0,
   pendingReview: null,
-  notificationSettings: { enabled: true },
+  notificationSettings: { enabled: true, sound: true },
   closeBehavior: "ask",
   closeDialogOpen: false,
   sendShortcut: SEND_SHORTCUT_DEFAULT,
@@ -649,20 +653,22 @@ export const useUI = create<UIState>((set) => ({
     reviewResolver?.(accept);
     reviewResolver = null;
   },
-  setNotificationEnabled: (enabled) => {
+  setNotificationEnabled: (enabled, key = "enabled") => {
     try {
-      localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, String(enabled));
+      localStorage.setItem(NOTIFICATION_KEYS[key], String(enabled));
     } catch {
       // Storage unavailable — keep the choice for this session.
     }
-    set({ notificationSettings: { enabled } });
+    set((s) => ({ notificationSettings: { ...s.notificationSettings, [key]: enabled } }));
   },
   initNotificationSettings: () => {
     try {
-      const saved = localStorage.getItem(NOTIFICATIONS_STORAGE_KEY);
-      if (saved === "true" || saved === "false") {
-        set({ notificationSettings: { enabled: saved === "true" } });
+      const notificationSettings = { ...get().notificationSettings };
+      for (const key of Object.keys(NOTIFICATION_KEYS) as (keyof NotificationSettings)[]) {
+        const saved = localStorage.getItem(NOTIFICATION_KEYS[key]);
+        if (saved === "true" || saved === "false") notificationSettings[key] = saved === "true";
       }
+      set({ notificationSettings });
     } catch {
       // Keep the in-memory preference.
     }

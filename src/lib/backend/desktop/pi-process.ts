@@ -167,8 +167,9 @@ export class DesktopPiProcessPort implements PiProcessPort {
     let startedGeneration: number | undefined;
     try {
       await this.ensureListeners();
+      // Attached SSH sessions check defaults alongside startup in the Pi store.
       // Detached tasks are prepared before ensureTask. Reattaching never mutates settings.
-      if (!detached && startStopEpoch === this.stopEpoch && this.dependencies.prepareThinking) {
+      if (binding.kind === "local" && startStopEpoch === this.stopEpoch && this.dependencies.prepareThinking) {
         await this.dependencies.prepareThinking(binding);
       }
       if (startStopEpoch !== this.stopEpoch) {

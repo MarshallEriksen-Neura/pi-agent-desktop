@@ -18,6 +18,8 @@ import { getPiStore } from "./store";
 import { useExtUi, MODAL_METHODS } from "./ext-ui";
 import { t } from "../i18n";
 import { restoreFromTray } from "../window-close";
+import { piManagementTargetKey } from "../backend/ports/pi-management";
+import { useRemoteTaskControl } from "./remote-task-control";
 import { getChatRecoveryTarget } from "../orchestration/chat-recovery";
 import {
   getActiveTaskId,
@@ -29,6 +31,8 @@ import { DEFAULT_TASK_ID } from "../backend/ports/pi-process";
 import { toolMedia } from "./tool-media";
 import { getPort } from "../backend/composition/container";
 import { imageGenerationError, type ImageGenerationRequest } from "./image-generation";
+
+type ImageTurnRequest = ImageGenerationRequest & { targetKey?: string };
 
 export interface ChatToolCall {
   id: string;
@@ -55,7 +59,7 @@ export interface ChatMessage {
   /** pasted image attachments as data URLs — rendered in the bubble, persisted with the transcript */
   images?: string[];
   /** A desktop-only turn. Keep the prompt and references in text/images exactly once. */
-  imageGeneration?: Omit<ImageGenerationRequest, "prompt" | "images">;
+  imageGeneration?: Omit<ImageTurnRequest, "prompt" | "images">;
   thinking: string;
   tools: ChatToolCall[];
   streaming: boolean;
@@ -109,7 +113,7 @@ interface ChatStore {
   messages: ChatMessage[];
   streaming: boolean;
   generatingImage: boolean;
-  generateImage: (request: ImageGenerationRequest) => Promise<void>;
+  generateImage: (request: ImageTurnRequest) => Promise<void>;
   initialized: boolean;
   /** true while this task is waiting on the user (extension approval/input) */
   waiting: boolean;
@@ -670,7 +674,7 @@ export function createChatStore(taskId: string) {
     };
 
     // This request belongs to the task, but never enters Pi's prompt or control queue.
-    const runImage = async (request: ImageGenerationRequest, retryAt?: number) => {
+    const runImage = async (request: ImageTurnRequest, retryAt?: number) => {
       const state = get();
       if (state.streaming || state.stopping || imageRun || !request.prompt.trim()) return;
       const { prompt, images, ...options } = request;
@@ -709,10 +713,17 @@ export function createChatStore(taskId: string) {
       try {
         if (controller.signal.aborted) return;
         const port = getPort("piConfiguration");
-        if (!port.generateImage || getChatRecoveryTarget(taskId)?.executionBinding?.kind === "ssh") {
-          throw new Error("unavailable");
+        if (!port.generateImage) throw new Error("unavailable");
+        const { targetKey, ...payload } = request;
+        const binding = getChatRecoveryTarget(taskId)?.executionBinding;
+        // Never reroute a cached or delayed request to a different host or to local credentials.
+        if ((targetKey ?? "local:") !== piManagementTargetKey(binding, null)) throw new Error("targetChanged");
+        if (binding?.kind === "ssh") {
+          const control = useRemoteTaskControl.getState().tasks[taskId];
+          if ((control && control !== "owned") ||
+              (binding.remoteTaskId && binding.expectedServerId && control !== "owned")) throw new Error("remoteUnavailable");
         }
-        const urls = await port.generateImage(request, controller.signal);
+        const urls = await port.generateImage(payload, controller.signal, binding);
         if (controller !== imageRun) return;
         const media = toolMedia({ content: urls.map(dataUrlToPiImage) }, Date.now() - started);
         if (!media.images?.length) throw new Error(urls.length ? "invalidImage" : "noImages");

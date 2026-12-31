@@ -4,6 +4,12 @@ import type { CustomModelDef, CustomProvider, ModelKind, ModelsJson } from "../.
 import type { SettingsScope } from "../../pi/settings";
 import { THINKING_FLAGS, type ThinkingFlag } from "../../pi/thinking-catalog";
 
+/** Sessions may share a model catalog only within one pinned server and project. */
+export function modelConfigurationKey(binding?: ExecutionBinding): string {
+  return binding?.kind === "ssh" ? JSON.stringify([binding.profileId, binding.profileRevision,
+    binding.hostAlias, binding.launcherProtocolVersion, binding.remoteCwd, binding.expectedServerId]) : "local";
+}
+
 /** A provider can use the same ID for different model catalogs. */
 export function modelKey(model: Pick<CustomModelDef, "type" | "id">): string {
   return (model.type ?? "chat") + ":" + model.id;
@@ -41,10 +47,14 @@ export interface RemoteModelSnapshot {
   projectAgent?: { enabledModels: string[] | null } | null;
 }
 
-export function remoteEnabledModels(snapshot: RemoteModelSnapshot): string[] | null {
+export function remoteEnabledModels(
+  snapshot: RemoteModelSnapshot,
+  pending?: { scope: SettingsScope; models: string[] | null } | null,
+): string[] | null {
   const enabled = snapshot.enabledModels;
-  const agentModels = snapshot.projectAgent ? snapshot.projectAgent.enabledModels : enabled.global;
-  return enabled.project ?? agentModels;
+  const project = pending?.scope === "project" ? pending.models : enabled.project;
+  const global = pending?.scope === "global" ? pending.models : enabled.global;
+  return project ?? (snapshot.projectAgent ? snapshot.projectAgent.enabledModels : global);
 }
 export interface RemoteModelConfigurationPort {
   readActiveThinking?(): Promise<RemoteModelSnapshot>;

@@ -34,6 +34,7 @@ import { InsetGroup, GroupRow, Segmented } from "@/components/settings-ui";
 import { Skeleton } from "@/components/primitives";
 import { PackageRow } from "./PackageRow";
 import { DisclosureGroup } from "./DisclosureGroup";
+import styles from "./plugins.module.css";
 
 const fieldStyle: React.CSSProperties = {
   flex: 1,
@@ -53,7 +54,7 @@ function matches(pkg: RegistryPkg, term: string): boolean {
 
 export function DiscoverPanel({ pm, canMutate = true }: { pm: PackageManager; canMutate?: boolean }) {
   const t = useT();
-  const [query, setQuery] = useState("");
+  const query = pm.view.discoverQuery;
   const [source, setSource] = useState("");
   const [reranked, setReranked] = useState<RegistryPkg[] | null>(null);
   const rerankReq = useRef(0);
@@ -120,17 +121,16 @@ export function DiscoverPanel({ pm, canMutate = true }: { pm: PackageManager; ca
 
   return (
     <>
-      <InsetGroup
-        header={t("plugins.installTarget")}
-        footer={
-          !pm.hasProject
+      <section className={styles.target}>
+        <div>
+          <strong>{t("plugins.installTarget")}</strong>
+          <p>{!pm.hasProject
             ? t("plugins.installFooterNoProject")
             : pm.activeScope === "global"
               ? t("plugins.installFooterGlobal")
-              : t("plugins.installFooterProject")
-        }
-      >
-        <div style={{ padding: "12px 14px" }}>
+              : t("plugins.installFooterProject")}</p>
+        </div>
+        <div className={styles.scope}>
           <Segmented
             options={["global", "project"] as const}
             value={pm.activeScope}
@@ -139,31 +139,23 @@ export function DiscoverPanel({ pm, canMutate = true }: { pm: PackageManager; ca
             labelOf={(scope) => t(`plugins.scope.${scope}`)}
           />
         </div>
-      </InsetGroup>
+      </section>
 
       <InsetGroup
-        header={
-          all ? t("store.packagesCount", { n: visible.length }) : t("store.packages")
-        }
-        footer={t("store.packagesFooter")}
+        footer={<span style={{ color: "var(--text-secondary)" }}>{t("store.packagesFooter")}</span>}
       >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "12px 14px",
-            borderBottom: "1px solid var(--separator)",
-          }}
-        >
-          <Search size={15} aria-hidden style={{ color: "var(--text-tertiary)", flexShrink: 0 }} />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            aria-label={t("store.filterPlaceholder")}
-            placeholder={t("store.filterPlaceholder")}
-            style={{ ...fieldStyle, fontFamily: "var(--font-ui)" }}
-          />
+        <div className={styles.listHeader}>
+          <strong>{all ? t("store.packagesCount", { n: visible.length }) : t("store.packages")}</strong>
+          <label className={styles.search}>
+            <Search size={14} aria-hidden />
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => pm.changeView({ discoverQuery: event.target.value })}
+              aria-label={t("store.filterPlaceholder")}
+              placeholder={t("store.filterPlaceholder")}
+            />
+          </label>
         </div>
 
         {pm.registryError ? (
@@ -195,6 +187,7 @@ export function DiscoverPanel({ pm, canMutate = true }: { pm: PackageManager; ca
                 first={i === 0}
                 kind="npm"
                 name={pkg.name}
+                active={pm.installing === `npm:${pkg.name}`}
                 meta={[`v${pkg.version}`, pkg.publisher].filter(Boolean).join(" · ")}
                 description={pkg.description}
                 trailing={

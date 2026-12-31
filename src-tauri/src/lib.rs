@@ -1,6 +1,7 @@
 mod chat_store;
 mod fs_bridge;
 mod mcp_config;
+mod notification;
 mod pet_window;
 mod pi_bridge;
 mod pi_command;
@@ -369,6 +370,7 @@ pub fn run() {
         .manage(remote_provider_sync::RemoteProviderSyncState::default())
         .manage(chat_store::ChatDb::default())
         .invoke_handler(tauri::generate_handler![
+            notification::desktop_notify,
             weixin::weixin_targets,
             weixin::weixin_connect,
             weixin::weixin_pin,
@@ -473,6 +475,7 @@ pub fn run() {
             pi_models::pi_fetch_models,
             provider_auth::provider_auth_list,
             provider_auth::pi_image_models,
+            provider_auth::images::pi_image_catalog,
             provider_auth::images::pi_generate_image,
             provider_auth::images::pi_cancel_image,
             provider_auth::pi_thinking_models,

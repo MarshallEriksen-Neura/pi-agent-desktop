@@ -30,7 +30,7 @@ import {
 } from "./remote-provider-auto-sync";
 
 import type { ExecutionBinding } from "../backend/ports/execution-target";
-import { CHAT_CAPABILITY_KEYS, modelKey, remoteModelChanges, type ChatCapabilities, type ModelConfigurationChange, type RemoteModelConfigurationPort, type RemoteModelSnapshot } from "../backend/ports/model-configuration";
+import { CHAT_CAPABILITY_KEYS, modelConfigurationKey, modelKey, remoteModelChanges, type ChatCapabilities, type ModelConfigurationChange, type RemoteModelConfigurationPort, type RemoteModelSnapshot } from "../backend/ports/model-configuration";
 import { usePiManagement, type ManagementContext } from "./management";
 import { piManagementTargetKey } from "../backend/ports/pi-management";
 import type { SettingsScope } from "./settings";
@@ -121,11 +121,12 @@ interface PiModelsStore {
   busy: boolean;
   remotePort: RemoteModelConfigurationPort | null;
   remoteSnapshot: RemoteModelSnapshot | null;
+  remoteFreshUntil: number;
   pendingEnabledModels: { scope: SettingsScope; models: string[] | null } | null;
   managementContext: ManagementContext | null;
   setRemoteEnabledModels: (scope: SettingsScope, models: string[] | null) => Promise<void>;
 
-  load: (binding?: ExecutionBinding, scope?: SettingsScope, options?: { readOnly?: boolean }) => Promise<void>;
+  load: (binding?: ExecutionBinding, scope?: SettingsScope, options?: { readOnly?: boolean; preferCached?: boolean }) => Promise<void>;
   fillProviderThinking: (providerId: string, catalog: ThinkingCatalog) => Promise<void>;
   /**
    * Add (or replace, same provider+id) a model. If the provider already
@@ -186,6 +187,7 @@ interface PiModelsStore {
 }
 
 const EMPTY: ModelsJson = { providers: {} };
+const REMOTE_SNAPSHOT_TTL_MS = 60_000;
 const enabledWrites = new Map<string, {
   generation: number;
   pending: NonNullable<PiModelsStore["pendingEnabledModels"]>;
@@ -246,6 +248,7 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
   busy: false,
   remotePort: null,
   remoteSnapshot: null,
+  remoteFreshUntil: 0,
   pendingEnabledModels: null,
   managementContext: null,
 
@@ -253,28 +256,47 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
     const previous = get();
     const generation = previous.generation + 1;
     const remote = binding?.kind === "ssh";
-    const targetKey = remote ? piManagementTargetKey(binding, null) : "local";
-    if (previous.loading && previous.targetKey === targetKey && previous.scope === scope) return;
+    const targetKey = modelConfigurationKey(binding);
     const sameTarget = previous.targetKey === targetKey;
-    if (sameTarget && previous.scope === scope && previous.pendingEnabledModels) return;
+    const sameScope = sameTarget && previous.scope === scope;
+    if (sameScope && (previous.loading || previous.pendingEnabledModels || previous.busy)) return;
+    // Reuse only the current in-memory snapshot. Explicit reload bypasses the TTL.
+    const retain = remote && sameScope && options?.preferCached && previous.loaded && !!previous.remoteSnapshot;
+    if (retain && !previous.lastError && previous.remoteFreshUntil > Date.now()) return;
     const pendingWrite = enabledWrites.get(targetKey)?.done;
-    set({ generation, targetKey, scope, loaded: false, loading: true, busy: false, data: structuredClone(EMPTY),
-      path: "", parseError: null, lastError: null, remotePort: null,
-      remoteSnapshot: sameTarget ? previous.remoteSnapshot : null, pendingEnabledModels: null, managementContext: null });
+    if (retain) {
+      set({ generation, loading: true });
+    } else {
+      set({ generation, targetKey, scope, loaded: false, loading: true, busy: false, data: structuredClone(EMPTY),
+        path: "", parseError: null, lastError: null, remotePort: null,
+        remoteSnapshot: sameTarget ? previous.remoteSnapshot : null, remoteFreshUntil: 0,
+        pendingEnabledModels: null, managementContext: null });
+    }
+    // A background read must never replace a more recent edit or its error.
+    const canPublish = () => {
+      const current = get();
+      return current.generation === generation && (!retain || (!current.busy && !current.pendingEnabledModels &&
+        current.remoteSnapshot === previous.remoteSnapshot && current.lastError === previous.lastError));
+    };
     try {
       if (remote) {
         if (pendingWrite) await pendingWrite;
         if (get().generation !== generation) return;
         const target = getPort("createModelConfiguration")(binding);
         if (target.kind !== "ssh") throw new Error("remote-model-configuration-target-mismatch");
-        const managementContext: ManagementContext = { binding, projectRoot: null, targetKey,
+        const managementContext: ManagementContext = { binding, projectRoot: null, targetKey: piManagementTargetKey(binding, null),
           port: getPort("createPiManagement")(binding, null) };
-        // The launcher selects the active agent directory. Never auto-edit a shadowed scope.
-        if (!options?.readOnly) await ensureThinkingDefaults(binding);
-        if (get().generation !== generation) return;
-        const snapshot = await target.port.read(scope);
-        if (get().generation !== generation) return;
+        // The automatic check has a distinct CAS token. Overlap the two reads,
+        // then obtain a new editable token only if alignment changed the file.
+        const [initial, changed] = await Promise.all([
+          target.port.read(scope),
+          options?.readOnly ? false : ensureThinkingDefaults(binding),
+        ]);
+        if (!canPublish()) return;
+        const snapshot = changed ? await target.port.read(scope) : initial;
+        if (!canPublish()) return;
         set({ loaded: true, mock: false, data: snapshot.data, remoteSnapshot: snapshot,
+          remoteFreshUntil: Date.now() + REMOTE_SNAPSHOT_TTL_MS, lastError: null,
           remotePort: target.port, managementContext });
         return;
       }
@@ -285,7 +307,9 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
       const data = !raw.exists || !raw.content.trim() ? structuredClone(EMPTY) : normalize(JSON.parse(raw.content));
       set({ loaded: true, mock: getBackendKind() === "browser-preview", path: raw.path, data });
     } catch (error) {
-      if (get().generation === generation) set({ loaded: false, parseError: String(error), lastError: String(error) });
+      if (!canPublish()) return;
+      if (retain) set({ lastError: String(error), remoteFreshUntil: 0 });
+      else set({ loaded: false, parseError: String(error), lastError: String(error) });
     } finally {
       if (get().generation === generation) set({ loading: false });
     }
@@ -318,12 +342,13 @@ export const usePiModels = create<PiModelsStore>((set, get) => ({
           snapshot = await remotePort.setEnabled(scope, snapshot.stateToken, sent.models);
           usePiManagement.getState().markDirty(scope, managementContext);
           if (get().generation === generation && scope === state.scope) {
-            set({ remoteSnapshot: snapshot });
+            set({ remoteSnapshot: snapshot, remoteFreshUntil: Date.now() + REMOTE_SNAPSHOT_TTL_MS });
           }
         } while (write.pending !== sent);
         if (scope !== state.scope && get().generation === generation) {
           snapshot = await remotePort.read(state.scope);
-          if (get().generation === generation) set({ data: snapshot.data, remoteSnapshot: snapshot });
+          if (get().generation === generation) set({ data: snapshot.data, remoteSnapshot: snapshot,
+            remoteFreshUntil: Date.now() + REMOTE_SNAPSHOT_TTL_MS });
         }
       } catch (error) {
         if (get().generation === generation) set({ lastError: String(error) });
@@ -589,7 +614,8 @@ async function save(
         [...remoteModelChanges(prev, next), ...credentialChanges]);
       invalidateRemoteThinkingCheck();
       usePiManagement.getState().markDirty(state.scope, managementContext);
-      if (get().generation === state.generation) set({ data: snapshot.data, remoteSnapshot: snapshot });
+      if (get().generation === state.generation) set({ data: snapshot.data, remoteSnapshot: snapshot,
+        remoteFreshUntil: Date.now() + REMOTE_SNAPSHOT_TTL_MS });
     } catch (error) {
       if (get().generation === state.generation) set({ lastError: String(error) });
     } finally {
