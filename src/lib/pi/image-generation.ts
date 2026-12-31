@@ -1,16 +1,68 @@
 import type { PiImage, PiModel } from "./protocol";
 import type { ModelsJson } from "./models";
 import { hasGlobEntry, isModelEnabled, modelRef } from "./model-scope";
+import { t } from "../i18n";
 
 export const IMAGE_GENERATION_TIMEOUT_MS = 300_000;
 export const IMAGE_ASPECT_RATIO_PRESETS = ["1:1", "16:9", "4:3", "9:16", "3:4"] as const;
 export const IMAGE_SIZE_PRESETS = ["1K", "2K", "4K"] as const;
+export const PI_IMAGE_APIS = ["openrouter-images", "openrouter-chat-images", "pi-image"] as const;
+export const IMAGE_APIS = [
+  "openai-images", "openai-responses-image", "google-generative-ai-image", "xai-images", ...PI_IMAGE_APIS,
+] as const;
+export const IMAGE_ENDPOINTS: Record<typeof IMAGE_APIS[number], string> = {
+  "openai-images": "/images/generations · /images/edits",
+  "openai-responses-image": "/responses · image_generation",
+  "google-generative-ai-image": "/models/{model}:generateContent",
+  "xai-images": "/images/generations · /images/edits",
+  "openrouter-images": "/images",
+  "openrouter-chat-images": "/chat/completions",
+  "pi-image": "/image",
+};
+
+export interface ImageGenerationRequest {
+  provider: string;
+  model: string;
+  api?: string;
+  mainModel?: string;
+  prompt: string;
+  images: string[];
+  aspectRatio?: string;
+  size?: string;
+}
+
+export function imageGenerationError(error: unknown): string {
+  const code = error instanceof Error ? error.message : String(error);
+  const http = /^http:(\d{3})$/.exec(code);
+  if (http) return t("imageError.http", { status: http[1] });
+  const known = ["unsupportedOptions", "noImages", "invalidImage", "invalidResponse", "missingMainModel",
+    "unsupportedApi", "network", "tooLarge", "missingModel", "credentials", "timeout", "unsupportedInput",
+    "busy", "unavailable", "invalidRequest", "cancelled"];
+  return t(known.includes(code) ? `imageError.${code}` : "imageError.failed");
+}
+
+export function imagePresets(api?: string, id = "", references = 0, options: ImageGenerationOptions = {}) {
+  const openai = api === "openai-images" || api === "openai-responses-image";
+  const legacy = openai && /(?:^|\/)gpt-image-1(?:[.-]|$)/i.test(id);
+  const ratios = legacy ? ["1:1", "3:2", "2:3"] : openai ? [...IMAGE_ASPECT_RATIO_PRESETS, "3:2", "2:3"]
+    : api === "xai-images" && references === 1 ? [] : IMAGE_ASPECT_RATIO_PRESETS;
+  const sizes = legacy || (api === "google-generative-ai-image" && /2\.5-flash-image/.test(id))
+    ? ["1K"] : api === "xai-images" ? ["1K", "2K"] : IMAGE_SIZE_PRESETS;
+  if (!openai || legacy) return { ratios, sizes };
+  const wide = ["16:9", "9:16"];
+  return {
+    ratios: options.size === "4K" ? wide : ratios,
+    sizes: options.aspectRatio && !wide.includes(options.aspectRatio) ? ["1K", "2K"] : sizes,
+  };
+}
 
 export interface ImageModelOption {
   provider: string;
   id: string;
   ref: string;
   needsSetup: boolean;
+  api?: string;
+  acceptsImages?: boolean;
 }
 
 // A fetched provider list often contains only ids. Vision input alone never
@@ -26,7 +78,7 @@ export function imageModelOptions(
   const registered = new Set(catalog);
   const options = new Map<string, ImageModelOption>();
   const scoped = enabled?.length && !hasGlobEntry(enabled) ? enabled : null;
-  function include(provider: string, id: string, explicit: boolean, custom: boolean) {
+  function include(provider: string, id: string, explicit: boolean, custom: boolean, api?: string, acceptsImages?: boolean) {
     if (!provider || typeof id !== "string" || !id.trim()) return;
     const ref = modelRef(provider, id);
     // enabledModels scopes chat entries. Dedicated image entries have no
@@ -34,16 +86,22 @@ export function imageModelOptions(
     if (!explicit && scoped && !isModelEnabled(scoped, provider, id)) return;
     const needsSetup = !explicit && !registered.has(ref);
     if (needsSetup && (!custom || !IMAGE_ID.test(id))) return;
-    if (!needsSetup || !options.has(ref)) options.set(ref, { provider, id, ref, needsSetup });
+    if (!options.has(ref) || (explicit && (api || !options.get(ref)?.api))) {
+      options.set(ref, { provider, id, ref, needsSetup, api, acceptsImages });
+    }
   }
   for (const [provider, config] of Object.entries(providers)) {
     if (Array.isArray(config?.models)) {
       for (const model of config.models) {
         if (!model || model.type === "classifier") continue;
-        include(provider, model.id, model.type === "image", true);
+        const image = model.type === "image";
+        include(provider, model.id, image, true, image ? model.api : undefined,
+          image ? !!model.input?.includes("image") : undefined);
       }
     }
-    for (const id of Object.keys(config?.imageModelOverrides ?? {})) include(provider, id, true, true);
+    for (const [id, override] of Object.entries(config?.imageModelOverrides ?? {})) {
+      include(provider, id, true, true, undefined, override?.input?.includes("image"));
+    }
   }
   // The static catalog is evidence of capability only. It must never add
   // providers or ids absent from the user's current list.
@@ -53,6 +111,7 @@ export function imageModelOptions(
 
 export interface ImageGenerationOptions {
   model?: string;
+  mainModel?: string;
   aspectRatio?: string;
   size?: string;
 }

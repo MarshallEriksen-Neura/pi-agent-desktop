@@ -1,103 +1,85 @@
-/**
- * Mid-turn delivery: `steer` (interrupt) and `follow_up` (queue), plus `abort`.
- *
- * Drives the real composer against the mock pi transport (`pnpm dev` in a plain
- * browser), so no store internals are poked — everything goes through the UI the
- * way a user would.
- *
- * NOTE: the repo has no test runner wired up yet (no `@playwright/test`
- * dependency, no playwright.config, no `test` script), so this spec documents
- * and pins the intended behaviour rather than running in CI today. To run it:
- *   pnpm add -D @playwright/test && npx playwright install chromium
- *   npx playwright test --ui   # with `pnpm dev` on http://localhost:3000
- */
-import { test, expect } from "@playwright/test";
+import assert from "node:assert/strict";
+import test from "node:test";
 
-/** ⌘⏎ on macOS, Ctrl+⏎ elsewhere — the composer accepts either */
-const SUBMIT = process.platform === "darwin" ? "Meta+Enter" : "Control+Enter";
-const SUBMIT_ALT = process.platform === "darwin" ? "Meta+Shift+Enter" : "Control+Shift+Enter";
+test("composer delivers each mode once and restores or discards stopped input", async () => {
+  const { GlobalRegistrator } = await import("@happy-dom/global-registrator");
+  GlobalRegistrator.register();
+  Reflect.deleteProperty(Element.prototype, "animate");
+  const { render, fireEvent, cleanup, waitFor } = await import("@testing-library/react");
+  const React = await import("react");
+  const container = await import("../src/lib/backend/composition/container");
+  const { createBrowserBackendPorts } = await import("../src/lib/backend/composition/browser");
+  container.configureBrowserBackend(createBrowserBackendPorts());
+  const { MockPiProcessPort } = await import("../src/lib/backend/mock/pi-process");
+  const { configurePiClientForTests, resetPiClientForTests } = await import("../src/lib/pi/client");
+  const port = new MockPiProcessPort();
+  configurePiClientForTests(port);
+  await port.start();
+  const { useChat, clearChatStores } = await import("../src/lib/pi/chat");
+  const { getPiStore } = await import("../src/lib/pi/store");
+  const { AgentPanel } = await import("../src/components/AgentPanel");
+  const { t } = await import("../src/lib/i18n");
+  const state = useChat.getState;
+  getPiStore("default").setState({ status: "ready" });
+  state().init();
 
-test.describe("mid-turn delivery", () => {
-  test.beforeEach(async ({ page }) => {
-    await page.goto("/");
-    await page.waitForSelector("aside.material textarea", { timeout: 5000 });
-  });
+  try {
+    const ui = render(React.createElement(AgentPanel));
+    const input = ui.container.querySelector("textarea")!;
+    const fill = (value: string) => fireEvent.change(input, { target: { value } });
+    const send = (text: string, shiftKey = false) => {
+      fill(text);
+      fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey });
+    };
+    const click = (key: string) => fireEvent.click(ui.getByRole("button", { name: t(key) }));
+    send("first");
+    assert.equal(state().messages[0].delivery, undefined);
+    send("next", true);
+    send("change course");
+    await waitFor(() => assert.deepEqual(state().queue.map((q) => q.kind), ["steer", "followUp"]));
+    await waitFor(() => assert.equal(state().streaming, false), { timeout: 8000 });
+    assert.deepEqual(state().queue, []);
+    const answers = state().messages.filter((m) => m.role === "assistant" && m.text);
+    assert.equal(answers.length, 2);
+    assert.match(answers[0].text, /steered mid-turn/);
+    assert.match(answers[1].text, /ran queued follow-up/);
+    assert.deepEqual(state().messages.filter((m) => m.role === "user").map((m) => m.text),
+      ["first", "change course", "next"]);
 
-  /** send `text` and wait until the mock turn is actually streaming */
-  async function startTurn(page: import("@playwright/test").Page, text: string) {
-    const composer = page.locator("aside.material textarea");
-    await composer.fill(text);
-    await composer.press(SUBMIT);
-    // Stop replaces Send while a turn is in flight
-    await expect(page.locator('aside.material button[title="Stop"]')).toBeVisible();
+    send("second");
+    click("composer.deliveryQueue");
+    send("save this");
+    await waitFor(() => assert.equal(state().queue[0]?.kind, "followUp"));
+    fill("draft");
+    fireEvent.click(ui.getByTitle(t("agent.stop")));
+    await ui.findByText(t("agent.recoverQueue"));
+    await waitFor(() => assert.equal(state().stopping, false));
+    assert.equal(state().withdrawn, "save this");
+    assert.deepEqual(state().queue, []);
+    click("agent.recoverQueue");
+    assert.equal(input.value, "draft\n\nsave this");
+    assert.equal(state().withdrawn, "");
+    assert.equal(state().streaming, false);
+
+    send("third");
+    send("discard this");
+    fireEvent.click(ui.getByTitle(t("agent.stop")));
+    await ui.findByText(t("agent.recoverQueue"));
+    await waitFor(() => assert.equal(state().stopping, false));
+    send("continue");
+    assert.equal(ui.queryByText(t("agent.recoverQueue")), null);
+    click("agent.showWithdrawn");
+    click("agent.discardQueue");
+    assert.equal(state().withdrawn, "");
+    assert.equal(input.value, "");
+    assert.equal(state().messages.filter((m) => m.text === "discard this").length, 1);
+  } finally {
+    cleanup();
+    clearChatStores();
+    resetPiClientForTests();
+    await port.stop();
+    container.resetBackendContainerForTests();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await GlobalRegistrator.unregister();
   }
-
-  test("steer interrupts the running turn", async ({ page }) => {
-    await startTurn(page, "first prompt");
-
-    const composer = page.locator("aside.material textarea");
-    await composer.fill("actually, do it differently");
-    await composer.press(SUBMIT); // default delivery is Interrupt
-
-    // pending chip reflects pi's own queue_update, not a local array
-    await expect(page.getByText(/1 steering/)).toBeVisible();
-    // the bubble is tagged so the transcript shows how it was delivered
-    await expect(page.getByText("interrupted")).toBeVisible();
-
-    // the mock injects at the next boundary and keeps the same turn going
-    await expect(page.getByText(/steered mid-turn/)).toBeVisible({ timeout: 3000 });
-    await expect(page.getByText(/1 steering/)).toBeHidden();
-  });
-
-  test("follow-up waits for the turn to end, then runs by itself", async ({ page }) => {
-    await startTurn(page, "first prompt");
-
-    const composer = page.locator("aside.material textarea");
-    await composer.fill("and then run the tests");
-    await composer.press(SUBMIT_ALT); // ⇧ flips Interrupt → Queue for one send
-
-    await expect(page.getByText(/1 queued/)).toBeVisible();
-    await expect(page.getByText("queued")).toBeVisible();
-
-    // pi owns execution — the frontend must not re-send it as a fresh prompt
-    await expect(page.getByText(/ran queued follow-up/)).toBeVisible({ timeout: 8000 });
-    await expect(page.getByText(/1 queued/)).toBeHidden();
-  });
-
-  test("the delivery toggle switches what ⌘⏎ does", async ({ page }) => {
-    await startTurn(page, "first prompt");
-
-    await page.getByRole("button", { name: "Queue", exact: true }).click();
-    const composer = page.locator("aside.material textarea");
-    await composer.fill("queued via the toggle");
-    await composer.press(SUBMIT);
-
-    await expect(page.getByText(/1 queued/)).toBeVisible();
-    await expect(page.getByText(/steering/)).toBeHidden();
-  });
-
-  test("abort drops what pi has not started yet", async ({ page }) => {
-    await startTurn(page, "first prompt");
-
-    const composer = page.locator("aside.material textarea");
-    await composer.fill("never mind this one");
-    await composer.press(SUBMIT_ALT); // queue it
-    await expect(page.getByText(/1 queued/)).toBeVisible();
-
-    await page.locator('aside.material button[title="Stop"]').click();
-
-    // Stop is the only way back out — the chip goes with the turn
-    await expect(page.getByText(/queued|steering/)).toBeHidden();
-    await expect(page.locator('aside.material button[title="Stop"]')).toBeHidden();
-  });
-
-  test("nothing is queued when no turn is running", async ({ page }) => {
-    const composer = page.locator("aside.material textarea");
-    await composer.fill("plain prompt");
-    await composer.press(SUBMIT);
-
-    // goes out as a normal `prompt`, so no pending chip and no delivery tag
-    await expect(page.getByText(/queued|steering/)).toBeHidden();
-    await expect(page.getByText("interrupted")).toBeHidden();
-  });
 });

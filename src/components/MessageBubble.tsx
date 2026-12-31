@@ -189,24 +189,28 @@ export function MessageBubble({ m, animateIn = true, tight = false }: MessageBub
           </div>
         )}
         {/* delivered mid-turn (steer/follow-up), or handed over and rejected */}
-        {(m.delivery || m.isError) && (
+        {(m.delivery || m.deliveryStatus || m.isError) && (
           <div
             style={{
               display: "flex",
               alignItems: "center",
               gap: 5,
               fontSize: 10.5,
-              color: m.isError ? "var(--danger)" : "var(--text-tertiary)",
+              color: m.isError ? "var(--danger)" : "var(--text-secondary)",
               fontFamily: "var(--font-mono)",
             }}
           >
             {m.delivery && (
               <span>
-                {t(m.delivery === "steer" ? "message.steered" : "message.queued")}
+                {m.deliveryStatus || m.isError
+                  ? t(m.delivery === "steer" ? "composer.deliverySteer" : "composer.deliveryQueue")
+                  : t(m.delivery === "steer" ? "message.steered" : "message.queued")}
               </span>
             )}
-            {m.isError && (
-              <span>{m.errorText || t("message.undelivered")}</span>
+            {m.isError ? (
+              <span>{t("message.undelivered")}{m.errorText && ` · ${m.errorText}`}</span>
+            ) : m.deliveryStatus && (
+              <span>{t(`message.delivery.${m.deliveryStatus}`)}</span>
             )}
           </div>
         )}
@@ -1010,6 +1014,7 @@ function ErrorNotice({ m }: { m: ChatMessage }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const retryLast = useChat((s) => s.retryLast);
+  const latest = useChat((s) => s.messages.at(-1)?.id === m.id);
   const streaming = useChat((s) => s.streaming);
 
   const summary = m.errorText ?? t("agent.taskFailed");
@@ -1093,7 +1098,7 @@ function ErrorNotice({ m }: { m: ChatMessage }) {
           )}
 
           <div style={{ display: "flex", gap: 4, marginTop: 6 }}>
-            {!streaming && (
+            {!streaming && latest && (
               <button onClick={() => void retryLast()} style={errorActionStyle}>
                 <RotateCcw size={11} />
                 {t("agent.errorRetry")}

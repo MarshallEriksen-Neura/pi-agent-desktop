@@ -11,7 +11,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@appica/ui-react/dropdown-menu";
-import { AlertTriangle, Check, ChevronDown, HardDrive, LoaderCircle, Server } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, HardDrive, LoaderCircle, Server, Upload } from "lucide-react";
+import { RemoteUploadDialog, type RemoteUploadTarget } from "./RemoteUploadDialog";
 import { getPort } from "@/lib/backend/composition/container";
 import type { ExecutionBinding, RemotePiProfile } from "@/lib/backend/ports/execution-target";
 import { t } from "@/lib/i18n";
@@ -42,6 +43,7 @@ function lastProjectFor(
 export function ExecutionTargetPicker() {
   const profilesPort = getPort("remoteProfiles");
   const [profiles, setProfiles] = useState<RemotePiProfile[]>([]);
+  const [upload, setUpload] = useState<RemoteUploadTarget | null>(null);
   const [switching, setSwitching] = useState(false);
   const binding = useSessions((state) => state.executionBinding);
   const switchTarget = useSessions((state) => state.switchExecutionTarget);
@@ -166,7 +168,7 @@ export function ExecutionTargetPicker() {
     }
   };
 
-  return (
+  const menu = (
     <DropdownMenu>
       <DropdownMenuTrigger
         render={(
@@ -245,7 +247,29 @@ export function ExecutionTargetPicker() {
             </DropdownMenuGroup>
           </>
         )}
+        {binding.kind === "ssh" && currentProfile && !revisionMismatch && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              onClick={() => setUpload({
+                profile: currentProfile,
+                initialPath: binding.remoteCwd,
+                expectedServerId: binding.expectedServerId,
+              })}
+            >
+              <Upload size={14} />
+              {t("remoteAgent.upload.title")}
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+
+  return (
+    <>
+      {menu}
+      {upload && <RemoteUploadDialog {...upload} onClose={() => setUpload(null)} />}
+    </>
   );
 }

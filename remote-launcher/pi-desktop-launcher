@@ -44,7 +44,7 @@ if [ "$mode" = "--capabilities" ]; then
     printf '%s\n' 'capabilities_invalid_arguments' >&2
     exit 64
   fi
-  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":42,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
+  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":43,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","workspace-upload-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability" ']}'
   exit 0
 fi
 
@@ -4474,7 +4474,7 @@ function runLauncherMode() {
   }
 }
 
-// Read-only workspace browsing (V2.3). One bounded request, one JSON reply line,
+// Workspace operations. One bounded request header, one JSON reply line,
 // exit 0 either way — the same envelope discipline every other mode uses.
 //
 // Deliberately not sandboxed to the profile's remoteCwd: the whole point is to let a
@@ -4525,7 +4525,7 @@ function runWorkspaceMode() {
   const hashOf = (bytes) =>
     `sha256-${require("node:crypto").createHash("sha256").update(bytes).digest("hex")}`;
   const READ_OPERATIONS = ["list", "read", "stat"];
-  const WRITE_OPERATIONS = ["write", "create", "mkdir", "delete", "rename"];
+  const WRITE_OPERATIONS = ["write", "create", "mkdir", "delete", "rename", "upload"];
   const operation = request?.operation;
   const expectsHash = request?.expectedHash;
   if (
@@ -4662,6 +4662,84 @@ function runWorkspaceMode() {
   });
 }
 
+// A single-use launcher can pin its working directory for the transfer. Walk one
+// component at a time and verify the directory entered is the inode we inspected.
+// Subsequent relative operations stay in that directory even if it gets renamed.
+function runWorkspaceUpload({ fs, request, target, fail, reply, peek, fsyncDir }) {
+  const crypto = require("node:crypto");
+  const parts = target.slice(1).split("/");
+  const { bytes, sha256, expectedServerId } = request;
+  if (Object.keys(request).some((key) =>
+    !["protocolVersion", "operation", "path", "bytes", "sha256", "expectedServerId"].includes(key)) ||
+    !Number.isSafeInteger(bytes) || bytes < 0 ||
+    typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256) ||
+    parts.some((part) => !part || part === "." || part === "..") ||
+    (process.platform === "win32" && /[\\:]/.test(target))) {
+    fail("workspacePayloadInvalid");
+  }
+  try { checkRemoteServerIdentity(expectedServerId); }
+  catch { fail("serverIdentityChanged"); }
+  const name = parts.pop();
+  try {
+    process.chdir("/");
+    for (const part of parts) {
+      const info = fs.lstatSync(part, { bigint: true });
+      if (info.isSymbolicLink()) fail("workspaceSymlinkRejected");
+      if (!info.isDirectory()) fail("workspaceNotADirectory");
+      process.chdir(part);
+      const entered = fs.statSync(".", { bigint: true });
+      if (entered.dev !== info.dev || entered.ino !== info.ino) fail("workspaceSymlinkRejected");
+    }
+  } catch (error) {
+    if (error.code === "ENOENT") fail("workspaceNotFound");
+    if (error.code === "ENOTDIR") fail("workspaceNotADirectory");
+    fail(error.code === "EACCES" || error.code === "EPERM" ? "workspacePermissionDenied" : "workspaceReadFailed");
+  }
+  const existing = peek(name);
+  if (existing?.isSymbolicLink()) fail("workspaceSymlinkRejected");
+  if (existing) fail("workspaceExists");
+
+  const temp = ".pi-upload-" + crypto.randomUUID();
+  const receive = (fd) => {
+    const hash = crypto.createHash("sha256");
+    const chunk = Buffer.alloc(64 * 1024);
+    let received = 0;
+    try {
+      for (;;) {
+        const count = fs.readSync(0, chunk, 0, chunk.length, null);
+        if (!count) break;
+        received += count;
+        if (received > bytes) return false;
+        const data = chunk.subarray(0, count);
+        hash.update(data);
+        fs.writeFileSync(fd, data);
+      }
+      if (received !== bytes || hash.digest("hex") !== sha256) return false;
+      fs.fsyncSync(fd);
+      return true;
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  let verified;
+  try {
+    const fd = fs.openSync(temp, "wx", 0o600);
+    try {
+      verified = receive(fd);
+      // Creating a hard link is atomic and cannot replace a racing destination.
+      if (verified) fs.linkSync(temp, name);
+    } finally {
+      fs.unlinkSync(temp);
+    }
+  } catch (error) {
+    if (error.code === "EEXIST") fail("workspaceExists");
+    fail(error.code === "EACCES" || error.code === "EPERM" ? "workspacePermissionDenied" : "workspaceWriteFailed");
+  }
+  if (!verified) fail("workspaceUploadMismatch");
+  fsyncDir(".");
+  reply({ ok: true, bytes, sha256 });
+}
+
 /**
  * Hash-checked writes (V2.4). Split out because the read half has no business knowing
  * about temp files, and because the two halves fail differently: a failed read is
@@ -4687,6 +4765,9 @@ function runWorkspaceWrite(context) {
   const requireNotSymlink = (info, code = "workspaceSymlinkRejected") => {
     if (info?.isSymbolicLink()) fail(code);
   };
+  if (operation === "upload") {
+    return runWorkspaceUpload({ fs, request, target, fail, reply, peek, fsyncDir });
+  }
   // Reports the live hash alongside the refusal, so the desktop can decide between
   // reload and overwrite without a second round trip.
   const conflict = (current) =>
@@ -4777,7 +4858,7 @@ function runWorkspaceWrite(context) {
     reply({ ok: true, operation, path: target, to: request.to });
   }
 
-  // write: the only operation that carries a body, and it arrives on stdin rather than
+  // write: the body arrives on stdin rather than
   // in argv — a 2 MiB base64 payload would blow past ARG_MAX on the way through ssh.
   const encoding = request.encoding ?? "utf8";
   const chunks = [];

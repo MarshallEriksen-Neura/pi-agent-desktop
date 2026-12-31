@@ -29,6 +29,7 @@ export const ConfirmDialog = memo(function ConfirmDialog({
   cancelLabel,
   danger = true,
   confirmDisabled = false,
+  confirmOnEnter = true,
   icon,
   onConfirm,
   onCancel,
@@ -45,6 +46,8 @@ export const ConfirmDialog = memo(function ConfirmDialog({
   danger?: boolean;
   /** Keeps confirmation inert while external authoritative state is pending. */
   confirmDisabled?: boolean;
+  /** Disable the global Enter shortcut so only the focused button activates. */
+  confirmOnEnter?: boolean;
   icon?: React.ReactNode;
   onConfirm: () => void | Promise<void>;
   onCancel: () => void;
@@ -88,7 +91,7 @@ export const ConfirmDialog = memo(function ConfirmDialog({
 
   // Escape is owned by useModalFocus; Enter confirms when authoritative state allows it.
   useEffect(() => {
-    if (!open) return;
+    if (!open || !confirmOnEnter) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Enter" || busy || confirmDisabled) return;
       e.preventDefault();
@@ -96,7 +99,7 @@ export const ConfirmDialog = memo(function ConfirmDialog({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, busy, confirmDisabled, run]);
+  }, [open, busy, confirmDisabled, confirmOnEnter, run]);
 
   return (
     <AnimatePresence>

@@ -50,12 +50,13 @@ test("image picker loads configured models on first open and requires an explici
     assert.equal(button("Add as image model").hasAttribute("disabled"), true);
     assert.deepEqual(JSON.parse((await ports.piConfiguration.readSettings("models")).content), data);
     click("API type");
-    await pick("openrouter-images");
+    await pick("openai-images");
     click("Add as image model");
     await waitFor(() => assert.ok(settings.usePiSettings.getState().dirtyRestart));
     assert.deepEqual(JSON.parse((await ports.piConfiguration.readSettings("models")).content).providers.novol.models,
-      [...data.providers.novol.models, { type: "image", id, api: "openrouter-images", output: ["image"] }]);
-    assert.equal(ui.container.firstElementChild?.getAttribute("data-blocked"), "true");
+      [...data.providers.novol.models, { type: "image", id, api: "openai-images", input: ["text", "image"], output: ["image"] }]);
+    // The isolated helper reads the new entry for every request, before chat restarts.
+    await waitFor(() => assert.equal(ui.container.firstElementChild?.getAttribute("data-blocked"), "false"));
     settings.usePiSettings.setState({ dirtyRestart: false });
     await waitFor(() => assert.equal(ui.container.firstElementChild?.getAttribute("data-blocked"), "false"));
     ui.rerender(React.createElement(Picker, { task: "other" }));

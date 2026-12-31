@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -116,6 +117,7 @@ test("the capability handshake advertises read-only workspace browsing", () => {
     // Reads and writes are separate names: a desktop must be able to offer browsing on
     // a host whose launcher predates hash-checked writes, and refuse editing there.
     assert.ok(reply.capabilities.includes("workspace-writes-v1"));
+    assert.ok(reply.capabilities.includes("workspace-upload-v1"));
     assert.ok(reply.capabilities.includes("repository-read-v1"));
     assert.ok(reply.capabilities.includes("repository-write-v1"));
     assert.ok(reply.capabilities.includes("repository-batch-write-v1"));
@@ -125,9 +127,64 @@ test("the capability handshake advertises read-only workspace browsing", () => {
     assert.ok(reply.capabilities.includes("pi-mcp-inspect-v1"));
     assert.ok(reply.capabilities.includes("pi-mcp-config-read-v1"));
     assert.ok(reply.capabilities.includes("pi-mcp-config-write-v1"));
-    assert.equal(reply.launcherRevision, 42);
+    assert.equal(reply.launcherRevision, 43);
     // Gated by name, never inferred: the payload protocol did not move for this.
     assert.equal(reply.launcherProtocolVersion, 1);
+  });
+});
+
+const uploadRequest = (path, data) => ({
+  operation: "upload",
+  path,
+  bytes: data.length,
+  sha256: createHash("sha256").update(data).digest("hex"),
+});
+
+test("upload streams binary files beyond the editor limit and preserves existing files", () => {
+  withScratch(({ home, tree, treePath }) => {
+    const name = "资料 ' $(test) &.bin";
+    const data = Buffer.alloc(2 * 1024 * 1024 + 127, Buffer.from([0, 13, 10, 26, 128, 255]));
+    const request = uploadRequest(`${treePath}/${name}`, data);
+    assert.deepEqual(workspace(home, request, data), {
+      ok: true, bytes: data.length, sha256: request.sha256,
+    });
+    if (posix) assert.equal(statSync(join(tree, name)).mode & 0o777, 0o600);
+    const empty = Buffer.alloc(0);
+    assert.equal(workspace(home, uploadRequest(request.path, empty), empty).errorCode, "workspaceExists");
+    assert.deepEqual(readFileSync(join(tree, name)), data);
+    assert.equal(workspace(home, uploadRequest(`${treePath}/empty`, empty), empty).ok, true);
+    assert.equal(statSync(join(tree, "empty")).size, 0);
+    assert.deepEqual(readdirSync(tree).sort(), ["empty", name]);
+  });
+});
+
+test("upload rejects malformed headers, identity changes and incomplete or corrupt data without leftovers", () => {
+  withScratch(({ home, tree, treePath }) => {
+    const request = uploadRequest(`${treePath}/file`, Buffer.from("abc"));
+    for (const patch of [{ expectedHash: null }, { bytes: -1 }, { sha256: "invalid" }, { path: `${treePath}/../file` }]) {
+      assert.equal(workspace(home, { ...request, ...patch }).errorCode, "workspacePayloadInvalid");
+    }
+    const catalog = join(home, ".pi-desktop", "session-catalog");
+    mkdirSync(catalog, { recursive: true });
+    const serverId = "01234567-89ab-4cde-8012-3456789abcde";
+    writeFileSync(join(catalog, "identity.json"), JSON.stringify({ version: 1, serverId }));
+    const other = "11234567-89ab-4cde-8012-3456789abcde";
+    assert.equal(workspace(home, { ...request, expectedServerId: other }, "abc").errorCode, "serverIdentityChanged");
+    for (const body of ["ab", "abcd", "xyz"]) {
+      assert.equal(workspace(home, request, body).errorCode, "workspaceUploadMismatch");
+      assert.deepEqual(readdirSync(tree), []);
+    }
+    assert.equal(workspace(home, { ...request, expectedServerId: serverId }, "abc").ok, true);
+  });
+});
+
+test("upload refuses symlinked parent directories", () => {
+  withScratch(({ home, tree, treePath }) => {
+    mkdirSync(join(tree, "real"));
+    symlinkSync(join(tree, "real"), join(tree, "alias"), posix ? "dir" : "junction");
+    const request = uploadRequest(`${treePath}/alias/file`, Buffer.alloc(0));
+    assert.equal(workspace(home, request).errorCode, "workspaceSymlinkRejected");
+    assert.deepEqual(readdirSync(join(tree, "real")), []);
   });
 });
 

@@ -2,12 +2,52 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMockRemotePiProfilePort } from "../../src/lib/backend/mock/remote-profiles";
+import { desktopRemotePiProfilePort } from "../../src/lib/backend/desktop/remote-profiles";
 
 const INPUT = {
   name: "Work server",
   sshHost: "work-host",
   remoteCwd: "/srv/work",
 };
+
+test("desktop upload forwards only the destination and scopes cancellation to the progress channel", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const request = { profileId: "build", profileRevision: 2, directory: "/srv", dialogTitle: "Upload" };
+  const controller = new AbortController();
+  const calls: unknown[] = [];
+  let emit!: (payload: unknown) => void;
+  let finish!: (result: unknown) => void;
+  const updates: unknown[] = [];
+  try {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: {
+      __TAURI_INTERNALS__: {
+        transformCallback(callback: typeof emit) { emit = callback; return 42; },
+        async invoke(command: string, args: unknown) {
+          calls.push([command, JSON.parse(JSON.stringify(args))]);
+          if (command === "remote_upload_files") return new Promise((resolve) => { finish = resolve; });
+        },
+      },
+    } });
+    const pending = desktopRemotePiProfilePort.uploadFiles(request, (event) => updates.push(event), controller.signal);
+    const message = { name: "one.bin", percent: 50, index: 1, total: 2, stage: "sending" };
+    emit({ message, id: 0 });
+    controller.abort();
+    const results = [{ name: "one.bin", errorCode: "uploadCancelled" }];
+    finish(results);
+    assert.deepEqual(await pending, results);
+    emit({ message, id: 1 });
+    assert.deepEqual(updates, [message]);
+    await assert.rejects(desktopRemotePiProfilePort.uploadFiles(request, () => {}, controller.signal), /uploadCancelled/);
+    assert.deepEqual(calls, [
+      ["remote_upload_files", { request, progress: "__CHANNEL__:42" }],
+      ["remote_upload_cancel", { id: 42 }],
+    ]);
+    await assert.rejects(createMockRemotePiProfilePort().uploadFiles(request, () => {}, controller.signal), /uploadDesktopOnly/);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 test("browser remote profile mock preserves unique IDs and revisioned updates", async () => {
   const port = createMockRemotePiProfilePort();

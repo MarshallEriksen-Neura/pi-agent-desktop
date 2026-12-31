@@ -122,6 +122,7 @@ export function createMockRemotePiProfilePort(
   }
 
   return {
+    uploadFiles: async () => { throw new Error("uploadDesktopOnly"); },
     list: async () => profiles.map((profile) => ({ ...profile })),
     save: async (input: RemotePiProfileInput) => {
       const existing = input.id ? profiles.find((profile) => profile.id === input.id) : undefined;

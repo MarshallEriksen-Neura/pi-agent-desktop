@@ -243,7 +243,11 @@ export function createDesktopRemoteWorkspaceFsPort(
     deleteEntryHashed: async (path: string, expectedHash: string | null): Promise<void> => {
       // A directory takes no hash at all, so the key is omitted rather than sent as
       // null — the launcher rejects a hash on a directory.
-      await request("delete", path, expectedHash === null ? {} : { expectedHash });
+      const reply = await request("delete", path, expectedHash === null ? {} : { expectedHash });
+      if (!reply.ok || reply.operation !== "delete" || reply.path !== path ||
+          reply.kind !== (expectedHash === null ? "dir" : "file")) {
+        throw new RemoteWorkspaceError("workspaceReplyInvalid", path);
+      }
     },
     renameEntryHashed: async (from: string, to: string): Promise<void> => {
       await request("rename", from, { to });

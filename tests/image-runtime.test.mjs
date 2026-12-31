@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { readFile, writeFile, mkdtemp, unlink, rmdir, readdir } from "node:fs/promises";
+import { createServer } from "node:http";
+import { execFile } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import test from "node:test";
+
+const png = "iVBORw0KGgo=";
+const url = "data:image/png;base64," + png;
+const source = async name => (await Promise.all(["protocols", "runtime", name].map(part =>
+  readFile(new URL(`../src-tauri/src/image_${part}.mjs`, import.meta.url), "utf8")))).join("\n");
+const extension = await import("data:text/javascript;base64," + Buffer.from(await source("extension")).toString("base64"));
+
+test("Agent registration preserves existing image APIs and avoids taking over native providers", () => {
+  const registered = new Map();
+  const original = { generateImages() {} };
+  const registry = {
+    getModelsOfType: () => ["openai-images", "openai-responses-image", "openrouter-images"].flatMap(api =>
+      ["mock", "native"].map(provider => ({ provider, api }))),
+    getRegisteredProviderConfig: () => ({ images: { "openai-responses-image": original } }),
+    getRegisteredNativeProvider: name => name === "native" ? {} : undefined,
+  };
+  extension.default({
+    on: (event, handler) => { assert.equal(event, "session_start"); handler({}, { modelRegistry: registry }); },
+    registerProvider: (name, options) => registered.set(name, options),
+  });
+  assert.deepEqual([...registered.keys()], ["mock"]);
+  const { images } = registered.get("mock");
+  assert.equal(images["openai-responses-image"], original);
+  assert.equal(typeof images["openai-images"].generateImages, "function");
+  assert.equal(images["openrouter-images"], undefined);
+});
+
+// Optional integration with the same installed Pi entry point the Tauri host resolves.
+const dist = process.env.PI_IMAGE_TEST_DIST;
+test("installed Pi resolves scoped credentials and routes direct and Agent images to loopback", { skip: !dist, timeout: 100000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "desktop-images-"));
+  const server = createServer();
+  t.after(async () => {
+    server.closeAllConnections();
+    server.close();
+    for (const file of await readdir(dir, { withFileTypes: true })) {
+      if (file.isFile()) await unlink(join(dir, file.name));
+    }
+    await rmdir(dir);
+  });
+  const calls = [];
+  server.on("request", async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push({ path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
+    res.setHeader("content-type", "application/json");
+    const result = {
+      "/v1/responses": { output: [{ type: "image_generation_call", result: png }] },
+      "/v1/image": { output: [{ type: "image", data: png, mimeType: "image/png" }] },
+      "/v1/chat/completions": { choices: [{ message: { images: [{ image_url: { url } }] } }] },
+      "/v1/models/gemini-3-pro-image:generateContent": {
+        candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: png } }] } }],
+      },
+    };
+    res.end(JSON.stringify(result[req.url] ?? { data: [{ b64_json: png, media_type: "image/png" }] }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = "http://127.0.0.1:" + server.address().port + "/v1";
+  const id = "gpt-image-2";
+  const config = { providers: { fixture: { baseUrl, api: "openai-responses", apiKey: "fake-key",
+    headers: { "X-Test-Provider": "p" }, models: [{ id }, { id: "main" },
+      { id, type: "image", api: "openai-images", input: ["text", "image"], headers: { "X-Test-Model": "m" } },
+      { id: "art", type: "image", api: "openai-responses-image" },
+      { id: "router", type: "image", api: "openrouter-images" },
+      { id: "router-chat", type: "image", api: "openrouter-chat-images" },
+      { id: "pi-art", type: "image", api: "pi-image" },
+      { id: "gemini-3-pro-image", type: "image", api: "google-generative-ai-image" },
+      { id: "grok-imagine-image", type: "image", api: "xai-images" },
+    ] } } };
+  await writeFile(join(dir, "models.json"), JSON.stringify(config));
+  const helper = join(dir, "request.mjs");
+  await writeFile(helper, await source("sidecar"));
+  const run = (extra = {}) => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [helper, dist], {
+      cwd: dir, timeout: 15000, windowsHide: true, env: { ...process.env, PI_CODING_AGENT_DIR: dir, NODE_OPTIONS: "" },
+    }, (error, stdout) => {
+      if (error) return reject(error);
+      try { resolve(JSON.parse(stdout)); } catch (e) { reject(e); }
+    });
+    child.stdin.end(JSON.stringify({ provider: "fixture", model: id, images: [], prompt: "fixture", ...extra }));
+  });
+  assert.deepEqual(await run(), { images: [url] });
+  assert.deepEqual(await run({ images: [url] }), { images: [url] });
+  assert.deepEqual(await run({ model: "art", mainModel: "main" }), { images: [url] });
+  assert.deepEqual(await run({ model: "router" }), { images: [url] });
+  for (const model of ["router-chat", "pi-art", "gemini-3-pro-image", "grok-imagine-image"]) {
+    assert.deepEqual(await run({ model }), { images: [url] }, model);
+  }
+  assert.deepEqual(await run({ api: "xai-images" }), { error: "missingModel" });
+  assert.deepEqual(calls.map(c => c.path), ["/v1/images/generations", "/v1/images/edits", "/v1/responses", "/v1/images",
+    "/v1/chat/completions", "/v1/image", "/v1/models/gemini-3-pro-image:generateContent", "/v1/images/generations"]);
+  assert.equal(calls[6].headers["x-goog-api-key"], "fake-key");
+  assert.equal(calls[0].headers.authorization, "Bearer fake-key");
+  assert.equal(calls[0].headers["x-test-provider"], "p");
+  assert.equal(calls[0].headers["x-test-model"], "m");
+  assert.match(calls[1].headers["content-type"], /^multipart\/form-data; boundary=/);
+  assert.equal(JSON.parse(calls[2].body).model, "main");
+
+  const pi = await import(pathToFileURL(dist).href);
+  const runtime = await pi.ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"),
+    refreshOnCreate: false });
+  try {
+    const registry = new pi.ModelRegistry(runtime);
+    extension.default({
+      on: (_, handler) => handler({}, { modelRegistry: registry, model: runtime.getModel("fixture", "main") }),
+      registerProvider: (name, config) => registry.registerProvider(name, config),
+    });
+    const result = await registry.generateImages(registry.getModelOfType("image", "fixture", id),
+      { input: [{ type: "text", text: "test" }] });
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    assert.equal(result.output[0].data, png);
+    assert.equal(calls.at(-1).path, "/v1/images/generations");
+    assert.equal(calls.length, 9);
+  } finally { await runtime.dispose(); }
+});

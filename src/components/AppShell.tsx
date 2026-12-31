@@ -6,6 +6,7 @@ import { TooltipProvider } from "@appica/ui-react/tooltip";
 import { NavRail } from "./NavRail";
 import { NotificationDrawer } from "./NotificationDrawer";
 import { ExtensionSheet } from "./ExtensionSheet";
+import { RemoteFileDrop } from "./RemoteFileDrop";
 import { CliUpdateToast } from "./CliUpdateToast";
 import { RestartPiToast } from "./RestartPiToast";
 import { cliUpdateTargetStamp, useCliUpdate } from "@/lib/pi/cli-update";
@@ -359,6 +360,7 @@ function MainShell({ children }: { children: React.ReactNode }) {
         </div>
         <NotificationDrawer />
         <ExtensionSheet />
+        {remoteMode && <RemoteFileDrop />}
         <CliUpdateToast />
         <RestartPiToast />
         <CloseConfirmDialog />

@@ -22,6 +22,7 @@ import {
   InsetGroup,
   SettingsPage,
 } from "@/components/settings-ui";
+import { IMAGE_APIS, IMAGE_ENDPOINTS, PI_IMAGE_APIS } from "@/lib/pi/image-generation";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ProviderMeta, PROVIDER_META } from "@/components/provider-meta";
 import { ModelIcon } from "@/components/icons";
@@ -1578,6 +1579,7 @@ function ModelDialog({
 }) {
   const t = useT();
   const isEdit = !!model;
+  const remote = useSessions((s) => s.executionBinding.kind === "ssh");
   const [id, setId] = useState(model?.id ?? "");
   const [name, setName] = useState(model?.name ?? "");
   const [kind, setKind] = useState(model?.type ?? "chat");
@@ -1652,16 +1654,24 @@ function ModelDialog({
           <select value={kind} disabled={isEdit} className="pi-native-select w-full rounded-xl border p-2" onChange={(e) => {
             const value = e.target.value as NonNullable<CustomModelDef["type"]>;
             setDraft(undefined);
-            setKind(value); setApi(value === "image" ? "openrouter-images" : value === "classifier" ? "typesafe-system-one" : "");
+            setKind(value);
+            setVision(value === "image");
+            setApi(value === "classifier" ? "typesafe-system-one" : "");
           }}>{(["chat", "image", "classifier"] as const).map((k) => <option value={k} key={k}>{t(`models.${k}`)}</option>)}</select>
         </Field>
         <Field label={t("models.apiType")}>
-          <input className="w-full rounded-xl border bg-transparent p-2" value={api} placeholder={provider.api || t("models.reasoningInherit")} onChange={(e) => {
+          <input className="w-full rounded-xl border bg-transparent p-2" value={api}
+            list={kind === "image" ? "image-api-options" : undefined}
+            placeholder={kind === "image" ? t("models.apiType") : provider.api || t("models.reasoningInherit")} onChange={(e) => {
             if (!isEdit) setDraft(undefined);
             setApi(e.target.value);
           }} />
         </Field>
-        {kind === "image" && <p className="text-xs">{t("models.imageApiHelp")}</p>}
+        {kind === "image" && <>
+          <datalist id="image-api-options">{(remote ? PI_IMAGE_APIS : IMAGE_APIS).map((item) =>
+            <option key={item} value={item} label={IMAGE_ENDPOINTS[item]} />)}</datalist>
+          <p className="text-xs">{t("models.imageApiHelp")}</p>
+        </>}
         <label className="text-sm"><input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} /> {t("models.inputImage")}</label>
         {kind === "image" && <label className="ml-3 text-sm"><input type="checkbox" checked={outputText} onChange={(e) => setOutputText(e.target.checked)} /> {t("models.outputText")}</label>}
         <Field label={t("models.modelId")}>

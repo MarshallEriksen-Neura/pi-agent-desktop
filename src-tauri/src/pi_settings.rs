@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 
-fn tool_image_bytes(data_url: &str) -> Result<(&'static str, Vec<u8>), String> {
+pub(crate) fn tool_image_bytes(data_url: &str) -> Result<(&'static str, Vec<u8>), String> {
     use base64::Engine;
     let (kind, encoded) = data_url.split_once(',').ok_or("invalid image")?;
     let extension = match kind {

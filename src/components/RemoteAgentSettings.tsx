@@ -14,6 +14,7 @@ import {
   Pencil,
   Server,
   Trash2,
+  Upload,
   XCircle,
 } from "lucide-react";
 import {
@@ -36,6 +37,7 @@ import type {
 import { t } from "@/lib/i18n";
 import { rememberRemoteHome } from "@/lib/remote-home-cache";
 import { ProviderSyncSettings } from "./ProviderSyncSettings";
+import { RemoteUploadDialog } from "./RemoteUploadDialog";
 import { GroupRow, InsetGroup } from "./settings-ui";
 
 /**
@@ -129,6 +131,7 @@ function nameFromHost(host: string): string {
 export function RemoteAgentSettings() {
   const profilesPort = getPort("remoteProfiles");
   const [profiles, setProfiles] = useState<RemotePiProfile[]>([]);
+  const [uploadProfile, setUploadProfile] = useState<RemotePiProfile | null>(null);
   const [configHosts, setConfigHosts] = useState<string[]>([]);
   const [draft, setDraft] = useState<RemotePiProfileInput>(EMPTY_DRAFT);
   const [advanced, setAdvanced] = useState(false);
@@ -353,6 +356,16 @@ export function RemoteAgentSettings() {
                 <Button
                   variant="ghost"
                   size="icon-sm"
+                  aria-label={t("remoteAgent.upload.toHost", { host: profile.sshHost })}
+                  title={t("remoteAgent.upload.toHost", { host: profile.sshHost })}
+                  disabled={busy !== null}
+                  onClick={() => setUploadProfile(profile)}
+                >
+                  <Upload size={15} />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
                   aria-label={t("settings.remoteAgent.edit", { name: profile.name })}
                   title={t("settings.remoteAgent.edit", { name: profile.name })}
                   disabled={busy !== null}
@@ -495,6 +508,9 @@ export function RemoteAgentSettings() {
       </InsetGroup>
 
       <ProviderSyncSettings profiles={profiles} />
+      {uploadProfile && (
+        <RemoteUploadDialog profile={uploadProfile} onClose={() => setUploadProfile(null)} />
+      )}
     </>
   );
 }

@@ -44,6 +44,7 @@ class ScriptedProcess implements PiProcessPort {
   /** Simulate a Pi build whose prompt response arrives late, after turn events. */
   promptActivityWithoutResponse = false;
   deferPromptResponse = false;
+  cleared?: { steering: string[]; followUp: string[] };
   private readonly lineHandlers = new Set<(line: string) => void>();
 
   async start(): Promise<void> {}
@@ -67,6 +68,9 @@ class ScriptedProcess implements PiProcessPort {
       return;
     }
     if (cmd.type === "prompt" && this.deferPromptResponse) return;
+    if (cmd.type === "clear_queue" && this.cleared) {
+      this.emit({ type: "queue_update", steering: [], followUp: [] });
+    }
     const nack = cmd.type === "prompt" && this.nackPromptWith !== null;
     // Ack on a microtask, mirroring a real round-trip closely enough that the
     // store's `await` resolves without a timer.
@@ -76,6 +80,7 @@ class ScriptedProcess implements PiProcessPort {
         command: cmd.type,
         success: !nack,
         id: cmd.id,
+        ...(cmd.type === "clear_queue" ? { data: this.cleared } : {}),
         ...(nack ? { error: this.nackPromptWith } : {}),
       }),
     );
@@ -126,6 +131,132 @@ function teardown(): void {
   resetPiClientForTests();
   useExtUi.setState({ toasts: [] });
 }
+
+test("steer and follow-up start once if the previous run settles in transit", async () => {
+  const { process, chat } = setup();
+  try {
+    process.deferPromptResponse = true;
+    for (const mode of ["steer", "followUp"] as const) {
+      process.emit({ type: "agent_start" });
+      process.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "old" } });
+      const sending = chat.getState()[mode]("next", ["data:image/png;base64,AA=="]);
+      const command = process.sent.at(-1);
+      assert.ok(command?.type === "prompt");
+      assert.equal(command.streamingBehavior, mode);
+      assert.equal(command.images?.[0].data, "AA==");
+      process.emit({ type: "agent_settled" });
+      process.emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });
+      process.emit({ type: "agent_start" });
+      await sending;
+      assert.equal(chat.getState().messages.at(-1)?.deliveryStatus, "delivered");
+      assert.equal(chat.getState().streaming, true);
+      assert.deepEqual(chat.getState().queue, []);
+    }
+    assert.equal(process.sent.length, 2);
+  } finally { teardown(); }
+});
+
+test("pending input doesn't split a streaming assistant or duplicate its final snapshot", async () => {
+  const { process, chat } = setup();
+  try {
+    process.emit({ type: "agent_start" });
+    process.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "first " } });
+    await chat.getState().followUp("later");
+    process.emit({ type: "queue_update", steering: [], followUp: ["later"] });
+    process.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "second" } });
+    process.emit({ type: "message_update", assistantMessageEvent: { type: "text_end", content: "first second" } });
+    assert.deepEqual(chat.getState().messages.map((m) => m.text), ["first second", "later"]);
+    assert.equal(chat.getState().messages[1].deliveryStatus, "pending");
+    process.emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+    process.emit({ type: "queue_update", followUp: [] });
+    process.emit({ type: "message_start", message: { role: "user" } });
+    process.emit({ type: "message_end", message: { role: "user" } });
+    process.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "answer" } });
+    assert.deepEqual(chat.getState().messages.map((m) => m.text), ["first second", "later", "answer"]);
+    assert.equal(chat.getState().messages[1].deliveryStatus, "delivered");
+  } finally { teardown(); }
+});
+
+test("concurrent prompts survive partial snapshots, identical text and out-of-order ACKs", async () => {
+  const { process, chat } = setup();
+  try {
+    process.deferPromptResponse = true;
+    process.emit({ type: "agent_start" });
+    const pending = [chat.getState().followUp("same"), chat.getState().followUp("same"), chat.getState().steer("now")];
+    process.emit({ type: "queue_update", followUp: ["same"], steering: [] });
+    assert.equal(chat.getState().queue.length, 3);
+    process.emit({ type: "queue_update", followUp: ["same", "same"], steering: ["now"] });
+    process.emit({ type: "queue_update", followUp: ["same"] });
+    assert.deepEqual(chat.getState().messages.map((m) => m.deliveryStatus), ["delivered", "pending", "pending"]);
+    for (const command of [...process.sent].reverse()) {
+      process.emit({ type: "response", command: "prompt", id: command.id, success: true, data: { disposition: "queued" } });
+    }
+    await Promise.all(pending);
+    assert.equal(chat.getState().queue.length, 2);
+    process.cleared = { steering: ["now"], followUp: ["same"] };
+    await chat.getState().abort();
+    assert.deepEqual(chat.getState().messages.map((m) => m.deliveryStatus), ["delivered", "withdrawn", "withdrawn"]);
+    assert.equal(chat.getState().withdrawn, "now\n\nsame");
+    assert.deepEqual(chat.getState().queue, []);
+    chat.getState().dismissWithdrawn();
+    assert.equal(chat.getState().withdrawn, "");
+    assert.equal(process.sent.length, 5);
+  } finally { teardown(); }
+});
+
+test("refused mid-turn input leaves the live answer running and a late ACK cannot change a loaded session", async () => {
+  const { process, chat } = setup();
+  try {
+    process.emit({ type: "agent_start" });
+    process.nackPromptWith = "busy compacting";
+    await chat.getState().steer("rejected");
+    assert.equal(chat.getState().messages.at(-1)?.errorText, "busy compacting");
+    assert.deepEqual(chat.getState().queue, []);
+    assert.equal(chat.getState().streaming, true);
+    process.deferPromptResponse = true;
+    const sending = chat.getState().followUp("old session");
+    chat.getState().load([]);
+    process.replyToPrompt(false, "late");
+    await sending;
+    assert.deepEqual(chat.getState().messages, []);
+    assert.equal(useExtUi.getState().toasts.length, 1);
+  } finally { teardown(); }
+});
+
+test("a normal send queued by Pi keeps its bubble identity even if consumed before ACK", async () => {
+  const { process, chat } = setup();
+  try {
+    process.deferPromptResponse = true;
+    const sending = chat.getState().send("late");
+    const prompt = process.sent[0];
+    process.emit({ type: "queue_update", followUp: ["late"] });
+    assert.equal(chat.getState().queue[0].id, chat.getState().messages[0].id);
+    process.emit({ type: "queue_update", followUp: [] });
+    process.emit({ type: "response", command: "prompt", id: prompt.id, success: true, data: { disposition: "queued" } });
+    await sending;
+    assert.deepEqual(chat.getState().queue, []);
+    assert.equal(chat.getState().messages[0].deliveryStatus, "delivered");
+  } finally { teardown(); }
+});
+
+test("stop restores only text returned by Pi and retires pending acknowledgements", async () => {
+  const { process, chat } = setup();
+  try {
+    process.deferPromptResponse = true;
+    process.emit({ type: "agent_start" });
+    const a = chat.getState().steer("in transit");
+    const b = chat.getState().followUp("returned");
+    process.cleared = { steering: [], followUp: ["returned"] };
+    await Promise.all([a, b, chat.getState().abort()]);
+    assert.equal(chat.getState().withdrawn, "returned");
+    assert.deepEqual(chat.getState().messages.map((m) => m.deliveryStatus), ["unknown", "withdrawn"]);
+    assert.deepEqual(chat.getState().queue, []);
+    assert.equal(chat.getState().streaming, false);
+    assert.equal(chat.getState().stopping, false);
+    process.replyToPrompt(false, "late");
+    assert.equal(useExtUi.getState().toasts.length, 0);
+  } finally { teardown(); }
+});
 
 test("the composer follows the focused session while a background turn runs or fails", async () => {
   const other = new ScriptedProcess();

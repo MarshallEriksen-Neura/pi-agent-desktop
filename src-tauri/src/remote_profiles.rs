@@ -15,6 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::State;
 
+pub(crate) mod upload;
+
 /// Save-time fallback, kept for profiles written before the in-app installer
 /// existed. New profiles get the resolved path returned by the installer, which
 /// defaults to a `$HOME` location that needs no sudo.
@@ -291,7 +293,7 @@ struct CapabilitiesReply {
 
 /// This build's embedded launcher revision. Must equal `launcherRevision` in
 /// `remote-launcher/pi-desktop-launcher`; a test pins the two together.
-const LAUNCHER_REVISION: u32 = 42;
+const LAUNCHER_REVISION: u32 = 43;
 /// The task-state version this build's launcher reads and writes.
 const LAUNCHER_STATUS_VERSION: u32 = 1;
 
@@ -4762,10 +4764,44 @@ pub(crate) fn run_bounded_command_with_input_progress(
     max_output_bytes: usize,
     on_written: Option<Box<dyn Fn(usize) + Send>>,
 ) -> Result<BoundedCommandOutput, String> {
+    let writer = stdin_body.map(|body| {
+        let bytes = body.as_bytes().to_vec();
+        Box::new(move |mut stdin: std::process::ChildStdin| {
+            if let Some(on_written) = on_written {
+                let mut written = 0;
+                for chunk in bytes.chunks(64 * 1024) {
+                    stdin.write_all(chunk)?;
+                    written += chunk.len();
+                    on_written(written);
+                }
+                Ok(())
+            } else {
+                stdin.write_all(&bytes)
+            }
+        }) as StdinWriter
+    });
+    let (output, input) = run_with_writer(spec, timeout, writer, max_output_bytes, None)?;
+    if output.status.success() && !output.timed_out {
+        input.map_err(|error| format!("cannot write to ssh stdin: {error}"))?;
+    }
+    Ok(output)
+}
+
+type StdinWriter = Box<dyn FnOnce(std::process::ChildStdin) -> std::io::Result<()> + Send>;
+
+// Keep the writer result separate. A receiver can refuse a file before consuming
+// stdin, in which case its structured error is more useful than a broken pipe.
+fn run_with_writer(
+    spec: &LaunchSpec,
+    timeout: Duration,
+    writer: Option<StdinWriter>,
+    max_output_bytes: usize,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(BoundedCommandOutput, std::io::Result<()>), String> {
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
-        .stdin(if stdin_body.is_some() {
+        .stdin(if writer.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -4778,22 +4814,9 @@ pub(crate) fn run_bounded_command_with_input_progress(
     let mut child = command
         .spawn()
         .map_err(|error| format!("ssh failed to start: {error}"))?;
-    let stdin_writer = if let Some(body) = stdin_body {
-        let mut stdin = child.stdin.take().ok_or("ssh stdin was unavailable")?;
-        let bytes = body.as_bytes().to_vec();
-        Some(thread::spawn(move || {
-            if let Some(on_written) = on_written {
-                let mut written = 0;
-                for chunk in bytes.chunks(64 * 1024) {
-                    stdin.write_all(chunk)?;
-                    written += chunk.len();
-                    on_written(written);
-                }
-                Ok(())
-            } else {
-                stdin.write_all(&bytes)
-            }
-        }))
+    let stdin_writer = if let Some(write) = writer {
+        let stdin = child.stdin.take().ok_or("ssh stdin was unavailable")?;
+        Some(thread::spawn(move || write(stdin)))
     } else {
         None
     };
@@ -4822,7 +4845,9 @@ pub(crate) fn run_bounded_command_with_input_progress(
         {
             break (status, false);
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline
+            || cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
             let _ = child.kill();
             let status = child
                 .wait()
@@ -4832,14 +4857,13 @@ pub(crate) fn run_bounded_command_with_input_progress(
         thread::sleep(Duration::from_millis(25));
     };
 
-    if let Some(writer) = stdin_writer {
-        let result = writer
+    let input = if let Some(writer) = stdin_writer {
+        writer
             .join()
-            .map_err(|_| "ssh stdin writer panicked".to_owned())?;
-        if status.success() && !timed_out {
-            result.map_err(|error| format!("cannot write to ssh stdin: {error}"))?;
-        }
-    }
+            .map_err(|_| "ssh stdin writer panicked".to_owned())?
+    } else {
+        Ok(())
+    };
     let stdout = stdout_reader
         .join()
         .map_err(|_| "ssh stdout reader panicked".to_owned())?
@@ -4848,12 +4872,15 @@ pub(crate) fn run_bounded_command_with_input_progress(
         .join()
         .map_err(|_| "ssh stderr reader panicked".to_owned())?
         .map_err(|error| format!("cannot read ssh stderr: {error}"))?;
-    Ok(BoundedCommandOutput {
-        status,
-        stdout,
-        stderr,
-        timed_out,
-    })
+    Ok((
+        BoundedCommandOutput {
+            status,
+            stdout,
+            stderr,
+            timed_out,
+        },
+        input,
+    ))
 }
 
 #[cfg(test)]

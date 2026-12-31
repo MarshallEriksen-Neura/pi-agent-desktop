@@ -56,6 +56,7 @@ import {
   Database,
   FileDiff,
   SquarePen,
+  Undo2,
   X,
 } from "lucide-react";
 
@@ -88,7 +89,7 @@ export function AgentPanel({ width }: { width?: number } = {}) {
 /** The local pi conversation stream. */
 function LocalAgentPanel({ width }: { width?: number }) {
   const { agentRunning, startDemo } = useUI();
-  const { messages, streaming, send, steer, followUp, abort, queue, stopping, withdrawn, dismissWithdrawn } = useChat();
+  const { messages, streaming, generatingImage, generateImage, send, steer, followUp, abort, queue, stopping, withdrawn, dismissWithdrawn } = useChat();
   /** how ⌘⏎ delivers a message typed while a turn is already running */
   const [delivery, setDelivery] = useState<DeliveryMode>("steer");
   const retrying = useChat((s) => {
@@ -106,9 +107,9 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const piCommands = usePi((s) => s.commands);
   const [draft, setDraft] = useState("");
   const stats = usePi((s) => s.stats);
-  const imageComposer = useImageComposer(taskId);
   const [longTextDraft, setLongTextDraft] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<string[]>([]);
+  const imageComposer = useImageComposer(taskId, attachments.length);
   const [isAtTop, setIsAtTop] = useState(true);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
@@ -118,10 +119,15 @@ function LocalAgentPanel({ width }: { width?: number }) {
   // visible content yet (no assistant text/thinking/tools/error). This is the
   // gap between sending and the first streamed character — show the Pi loader.
   const waitingForFirstToken = streaming && (() => {
-    const last = messages[messages.length - 1];
-    if (!last) return true;
-    if (last.role === "user") return true;
-    return !last.text && !last.thinking && last.tools.length === 0 && !last.isError;
+    // A pending or rejected follow-up doesn't start a new assistant response.
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message.role === "assistant") {
+        return !message.text && !message.thinking && !message.tools.length && !message.isError;
+      }
+      if (!message.delivery || (!message.isError && message.deliveryStatus === "delivered")) return true;
+    }
+    return true;
   })();
   const t = useT();
 
@@ -156,12 +162,21 @@ function LocalAgentPanel({ width }: { width?: number }) {
      covered (composer, palette, zen mode, steer, follow-up) without each having to
      remember to scroll — and a plain token arriving mid-reply doesn't re-pin a
      reader who has deliberately scrolled away. */
-  const lastUserId = useMemo(() => {
+  const lastUser = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "user") return messages[i].id;
+      if (messages[i].role === "user") return messages[i];
     }
     return null;
   }, [messages]);
+  const lastUserId = lastUser?.id ?? null;
+  // Keep recovery accessible after a newer prompt, without pinning the banner
+  // above the composer for the rest of this conversation.
+  const [recoveryToggle, setRecoveryToggle] = useState<{
+    taskId: string; userId: string | null; open: boolean;
+  } | null>(null);
+  const recoveryOpen = recoveryToggle?.taskId === taskId && recoveryToggle.userId === lastUserId
+    ? recoveryToggle.open
+    : !lastUser || lastUser.deliveryStatus === "withdrawn";
 
   useEffect(() => {
     if (lastUserId === null) return;
@@ -234,7 +249,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const slashQuery =
-    !slashDismissed && draft.startsWith("/") && !draft.includes(" ")
+    !imageComposer.active && !slashDismissed && draft.startsWith("/") && !draft.includes(" ")
       ? draft.slice(1)
       : null;
   const slashItems = useMemo(
@@ -283,14 +298,28 @@ function LocalAgentPanel({ width }: { width?: number }) {
     }
   }, [messages]);
 
-  /* No auto-send-on-idle effect here on purpose: messages typed during a run go
-     straight to pi as `steer`/`follow_up`, and pi executes them itself. Re-sending
-     them locally when `streaming` flipped false is what used to double-send. */
+  // Pi owns the queue. Re-sending locally when streaming ends would double-send.
 
   const submit = (alt = false) => {
-    if (remoteReadOnly || stopping) return;
+    if (remoteReadOnly || stopping || generatingImage) return;
     const prompt = composeLongTextPrompt(longTextDraft, draft);
     if (imageComposer.blocked || (imageComposer.active && !prompt && !attachments.length)) return;
+    if (imageComposer.active && !remote) {
+      const { selected, options, mainModel, presets } = imageComposer;
+      if (busy || !prompt.trim() || !selected) return;
+      void generateImage({
+        provider: selected.provider, model: selected.id, api: selected.api,
+        prompt: prompt.trim(), images: attachments,
+        mainModel: mainModel?.trim(), size: options.size || undefined,
+        aspectRatio: presets.ratios.length ? options.aspectRatio || undefined : undefined,
+      });
+      imageComposer.setActive(false);
+      setDraft("");
+      setLongTextDraft(null);
+      setAttachments([]);
+      return;
+    }
+    // SSH uses its own Pi and credentials. Never forward a remote turn to the local helper.
     const text = imageComposer.active
       ? buildImageGenerationPrompt(prompt, imageComposer.options, attachments.map((data) => ({
           type: "image" as const,
@@ -314,9 +343,8 @@ function LocalAgentPanel({ width }: { width?: number }) {
     }
     if (runBuiltinCommand(text)) return; // built-ins act locally
 
-    // A turn is already in flight: hand the message to pi rather than sending a
-    // second `prompt`. `steer` cuts into the running turn, `followUp` waits for
-    // it — ⌘⇧⏎ (`alt`) picks whichever the toggle is not set to.
+    // Pi decides whether the turn is still running when the prompt arrives.
+    // ⌘⇧⏎ flips the selected streaming behavior for this send only.
     if (streaming) {
       const mode: DeliveryMode = alt
         ? delivery === "steer"
@@ -440,6 +468,15 @@ function LocalAgentPanel({ width }: { width?: number }) {
           <GitBranchLabel width={width} />
           <ExecutionTargetPicker />
           <RemoteTaskBadge />
+          {withdrawn && (
+            <IconButton
+              label={t(recoveryOpen ? "agent.hideWithdrawn" : "agent.showWithdrawn")}
+              active={recoveryOpen}
+              onClick={() => setRecoveryToggle({ taskId, userId: lastUserId, open: !recoveryOpen })}
+            >
+              <Undo2 size={14} />
+            </IconButton>
+          )}
           <SessionHistoryMenu />
           <IconButton
             label={t("agent.newSession")}
@@ -671,15 +708,52 @@ function LocalAgentPanel({ width }: { width?: number }) {
         {/* inline retry status — lives in the panel, not a bottom-fixed toast */}
         <div style={{ padding: "0 12px" }}>
           <RetryBanner />
-          {withdrawn && <button type="button" disabled={remoteReadOnly} onClick={() => {
-            setDraft((current) => [current, withdrawn].filter(Boolean).join("\n\n"));
-            dismissWithdrawn();
-          }}>{t("agent.recoverQueue")}</button>}
+          {withdrawn && recoveryOpen && (
+            <div
+              style={{
+                display: "flex", alignItems: "center", gap: 8, marginBottom: 6,
+                padding: "3px 8px 3px 12px", borderRadius: 8, fontSize: 12,
+                color: "var(--text-secondary)", background: "var(--bg-base)",
+                border: "1px solid var(--separator)", whiteSpace: "nowrap",
+              }}
+            >
+              <span>{t("message.delivery.withdrawn")}</span>
+              <span
+                dir="auto"
+                title={withdrawn}
+                style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
+              >
+                {withdrawn}
+              </span>
+              <button
+                type="button"
+                disabled={remoteReadOnly}
+                className="cursor-pointer hover:underline disabled:cursor-default disabled:opacity-50"
+                onClick={() => {
+                  setDraft((current) => [current, withdrawn].filter(Boolean).join("\n\n"));
+                  dismissWithdrawn();
+                }}
+                style={{ padding: "4px", color: "var(--accent)", fontWeight: 500 }}
+              >
+                {t("agent.recoverQueue")}
+              </button>
+              <button
+                type="button"
+                disabled={remoteReadOnly}
+                className="cursor-pointer hover:underline disabled:cursor-default disabled:opacity-50"
+                onClick={dismissWithdrawn}
+                style={{ padding: "4px" }}
+              >
+                {t("agent.discardQueue")}
+              </button>
+            </div>
+          )}
           {/* extension widgets pinned above the editor */}
           <ExtWidgets placement="aboveEditor" />
         </div>
         <ComposerInput
           imageComposer={imageComposer}
+          generatingImage={generatingImage}
           stopping={stopping}
           draft={draft}
           setDraft={(value) => {

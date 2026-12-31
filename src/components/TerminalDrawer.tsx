@@ -251,6 +251,7 @@ export function TerminalDrawer() {
 
   const insertDroppedPaths = useCallback(
     (paths: string[]) => {
+      if (useSessions.getState().executionBinding.kind === "ssh") return;
       const tab = activeTabRef.current;
       if (!tab) return;
       const text = formatDroppedPaths(paths, {
@@ -271,7 +272,7 @@ export function TerminalDrawer() {
 
   const dropZoneRef = useRef<HTMLElement>(null);
   const dropActive = useFileDropZone({
-    enabled: terminalOpen,
+    enabled: terminalOpen && executionBinding.kind === "local",
     targetRef: dropZoneRef,
     onDrop: insertDroppedPaths,
   });

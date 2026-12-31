@@ -246,10 +246,11 @@ export function Editor() {
     if (!view) return;
     const fileChanged = fileRef.current !== activeFile;
     if (fileChanged) {
-      // keep unsaved edits of the previous file in memory
-      useWorkspace
-        .getState()
-        .updateDoc(fileRef.current, view.state.doc.toString());
+      // A deleted document must not be put back into the cache on deselection.
+      const workspace = useWorkspace.getState();
+      if (workspace.docs[fileRef.current] !== undefined) {
+        workspace.updateDoc(fileRef.current, view.state.doc.toString());
+      }
       fileRef.current = activeFile;
     } else if (view.state.doc.toString() === (activeDoc ?? "")) {
       return; // same file, content already in sync

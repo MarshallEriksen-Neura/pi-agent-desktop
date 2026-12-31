@@ -24,6 +24,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use pi_backend_core::process_command::configure_headless;
 
+#[path = "image_generation.rs"]
+pub mod images;
+
 /// The sidecar is embedded so it cannot drift from this file or go missing from
 /// an installed bundle.
 const SIDECAR_SOURCE: &str = include_str!("provider_auth_sidecar.mjs");
@@ -49,13 +52,17 @@ struct SidecarScript(tempfile::NamedTempFile);
 
 impl SidecarScript {
     fn write() -> Result<Self, String> {
+        Self::from_source(SIDECAR_SOURCE)
+    }
+
+    fn from_source(source: &str) -> Result<Self, String> {
         // Catalog reads can overlap each other and a login in the same process.
         let mut file = tempfile::Builder::new()
             .prefix("pi-provider-auth-")
             .suffix(".mjs")
             .tempfile()
             .map_err(|error| format!("cannot create login helper: {error}"))?;
-        file.write_all(SIDECAR_SOURCE.as_bytes())
+        file.write_all(source.as_bytes())
             .map_err(|error| format!("cannot write login helper: {error}"))?;
         Ok(Self(file))
     }

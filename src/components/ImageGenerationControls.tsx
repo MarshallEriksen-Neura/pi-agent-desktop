@@ -12,7 +12,7 @@ import { remoteEnabledModels } from "@/lib/backend/ports/model-configuration";
 import { piManagementTargetKey } from "@/lib/backend/ports/pi-management";
 import { useT } from "@/lib/i18n";
 import {
-  IMAGE_ASPECT_RATIO_PRESETS, IMAGE_SIZE_PRESETS, imageModelOptions, type ImageGenerationOptions,
+  IMAGE_APIS, IMAGE_ENDPOINTS, PI_IMAGE_APIS, imagePresets, imageModelOptions, type ImageGenerationOptions,
 } from "@/lib/pi/image-generation";
 import { usePiManagement } from "@/lib/pi/management";
 import { usePiModels } from "@/lib/pi/models";
@@ -20,7 +20,7 @@ import { useSessions } from "@/lib/pi/sessions";
 import { usePiSettings } from "@/lib/pi/settings";
 import { usePi } from "@/lib/pi/store";
 
-export function useImageComposer(taskId: string) {
+export function useImageComposer(taskId: string, references = 0) {
   const [active, setActive] = useState(false);
   const [options, setOptions] = useState<ImageGenerationOptions>({});
   const [catalog, setCatalog] = useState<string[]>();
@@ -33,13 +33,12 @@ export function useImageComposer(taskId: string) {
     ? s.data.providers : undefined);
   const failed = usePiModels((s) => s.targetKey === target && !!s.parseError);
   const runtime = usePi((s) => active ? s.models : undefined);
+  const current = usePi((s) => active ? s.currentModel : null);
   const localEnabled = usePiSettings((s) => active && !remote ? s.effective().enabledModels : undefined);
   const enabled = snapshot ? remoteEnabledModels(snapshot) : localEnabled;
-  const localDirty = usePiSettings((s) => s.dirtyRestart);
   const remoteDirty = usePiManagement((s) => s.dirtyTasks[taskId]);
   const [added, setAdded] = useState<string>();
-  const dirty = remote ? remoteDirty : localDirty;
-  useEffect(() => { if (!dirty) setAdded(undefined); }, [dirty]);
+  useEffect(() => { if (!remoteDirty) setAdded(undefined); }, [remoteDirty]);
   useEffect(() => {
     setActive(false);
     setOptions({});
@@ -64,10 +63,15 @@ export function useImageComposer(taskId: string) {
     [providers, runtime, remote, catalog, enabled]);
   const selected = models.find((m) => m.ref === options.model);
   const loading = (!providers && !failed) || (!remote && !catalog);
-  const pendingRestart = !!added && added === options.model && dirty;
-  const blocked = active && !!options.model && (!selected || selected.needsSetup || pendingRestart);
+  const pendingRestart = remote && !!added && added === options.model && remoteDirty;
+  const responses = !remote && selected?.api === "openai-responses-image";
+  const mainModel = responses ? options.mainModel ?? (current?.provider === selected.provider ? current.id : "") : undefined;
+  const unsupportedInput = !remote && references > 0 && selected?.acceptsImages === false;
+  const presets = imagePresets(selected?.api, selected?.id, references, options);
+  const blocked = active && ((!remote && (loading || failed || !selected || unsupportedInput || (responses && !mainModel?.trim())))
+    || (!!options.model && (!selected || selected.needsSetup || pendingRestart)));
   return { active, setActive, options, setOptions, models, selected, loading, failed, blocked,
-    target, scope, setAdded, pendingRestart };
+    target, scope, setAdded, pendingRestart, remote, presets, unsupportedInput, mainModel };
 }
 
 type ImageComposer = ReturnType<typeof useImageComposer>;
@@ -112,25 +116,26 @@ function Preset({ label, icon, value, presets, disabled, onChange }: {
 
 export function ImageGenerationControls({ composer, disabled }: { composer: ImageComposer; disabled: boolean }) {
   const t = useT();
-  const { active, setActive, options, setOptions, models, selected, loading, failed, pendingRestart } = composer;
+  const { active, setActive, options, setOptions, models, selected, loading, failed, pendingRestart,
+    remote, presets, unsupportedInput, mainModel } = composer;
   const busy = usePiModels((s) => s.busy);
   const [api, setApi] = useState("");
   const [saveFailed, setSaveFailed] = useState(false);
   const select = (model: string) => {
     setApi("");
     setSaveFailed(false);
-    setOptions({ ...options, model });
+    setOptions({ model });
   };
   const add = async () => {
     const store = usePiModels.getState();
     if (!api || !selected?.needsSetup || !store.loaded || store.busy || store.targetKey !== composer.target || store.scope !== composer.scope) return;
     await store.addModel(selected.provider, { api: "", baseUrl: "" }, {
-      type: "image", id: selected.id, api, output: ["image"],
+      type: "image", id: selected.id, api, input: ["text", "image"], output: ["image"],
     });
     const next = usePiModels.getState();
     if (store.generation !== next.generation) return;
     if (next.lastError) setSaveFailed(true);
-    else composer.setAdded(selected.ref);
+    else if (remote) composer.setAdded(selected.ref);
   };
   const locked = disabled || busy;
   return <>
@@ -140,9 +145,9 @@ export function ImageGenerationControls({ composer, disabled }: { composer: Imag
     </button>
     {active && <>
       <Menu label={t("agent.drawModel")} value={options.model || t("agent.drawModel")} disabled={locked}>
-        <DropdownMenuItem className={row} onClick={() => select("")}>
+        {remote && <DropdownMenuItem className={row} onClick={() => select("")}>
           {t("agent.drawAuto")}{!options.model && <Check className="ml-auto" size={13} />}
-        </DropdownMenuItem>
+        </DropdownMenuItem>}
         {Array.from(new Set(models.map((m) => m.provider)), (provider) => <DropdownMenuGroup key={provider}>
           <DropdownMenuGroupLabel className="px-2.5 pt-2 text-[11px] text-[var(--text-tertiary)]">{provider}</DropdownMenuGroupLabel>
           {models.filter((m) => m.provider === provider).map((m) =>
@@ -162,18 +167,28 @@ export function ImageGenerationControls({ composer, disabled }: { composer: Imag
       </Menu>
       {selected?.needsSetup ? <>
         <Menu label={t("models.apiType")} value={api || t("models.apiType")} disabled={locked || loading}>
-          {["openrouter-images", "openrouter-chat-images", "pi-image"].map((v) =>
-            <DropdownMenuItem key={v} className={row} onClick={() => setApi(v)}>{v}</DropdownMenuItem>)}
+          {(remote ? PI_IMAGE_APIS : IMAGE_APIS).map((v) =>
+            <DropdownMenuItem key={v} className={row} onClick={() => setApi(v)}>
+              <span className="flex flex-col items-start">
+                <span>{v}</span>
+                <span className="text-[11px] text-[var(--text-tertiary)]">{IMAGE_ENDPOINTS[v]}</span>
+              </span>
+            </DropdownMenuItem>)}
         </Menu>
         <button type="button" className={chip} disabled={locked || loading || !api} onClick={add}>
           <Plus size={12} />{t("agent.drawSetup")}
         </button>
         {saveFailed && <span role="alert" className="text-xs text-[var(--danger)]">{t("agent.drawSaveFailed")}</span>}
       </> : <>
-        <Preset label={t("agent.drawRatio")} icon={<Crop size={13} />} value={options.aspectRatio}
-          disabled={locked} presets={IMAGE_ASPECT_RATIO_PRESETS} onChange={(aspectRatio) => setOptions({ ...options, aspectRatio })} />
+        {mainModel !== undefined && <input aria-label={t("agent.drawMainModel")} placeholder={t("agent.drawMainModel")}
+          className="min-w-24 max-w-40 rounded-md bg-[var(--bg-base)] px-2 py-1 text-xs" value={mainModel}
+          disabled={locked} onChange={(e) => setOptions({ ...options, mainModel: e.target.value })} />}
+        {presets.ratios.length > 0 && <Preset label={t("agent.drawRatio")} icon={<Crop size={13} />} value={options.aspectRatio}
+          disabled={locked} presets={presets.ratios} onChange={(aspectRatio) => setOptions({ ...options, aspectRatio })} />}
         <Preset label={t("agent.drawSize")} icon={<Maximize2 size={13} />} value={options.size}
-          disabled={locked} presets={IMAGE_SIZE_PRESETS} onChange={(size) => setOptions({ ...options, size })} />
+          disabled={locked} presets={presets.sizes} onChange={(size) => setOptions({ ...options, size })} />
+        {unsupportedInput && <span role="alert" className="text-xs">{t("imageError.unsupportedInput")}</span>}
+        {remote && <span className="text-xs">{t("agent.drawRemote")}</span>}
         {pendingRestart && <span className="text-xs">{t("restart.pendingDetail")}</span>}
       </>}
     </>}

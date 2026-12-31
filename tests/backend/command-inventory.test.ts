@@ -74,7 +74,8 @@ test("locks the strict desktop adapter boundary and command inventory", () => {
   // The offline Pi thinking catalog adds one read command.
   // Scoped removal of a Pi skill is independent of the shared Skills CLI.
   // Desktop alerts check the native permission and send through the notification plugin.
-  assert.equal(result.inventory.commandUniqueCount, 121);
+  // Native SSH file selection and upload, plus cancellation.
+  assert.equal(result.inventory.commandUniqueCount, 125);
 });
 
 test("locks the desktop command names and Pi process event names", () => {
@@ -116,11 +117,13 @@ test("locks the desktop command names and Pi process event names", () => {
     "pet_window_set_position",
     "pet_window_show",
     "pet_window_toggle",
+    "pi_cancel_image",
     "pi_cli",
     "pi_cli_update_apply",
     "pi_cli_update_check",
     "pi_fetch_models",
     "pi_generate_commit_message",
+    "pi_generate_image",
     "pi_generate_title",
     "pi_image_models",
     "pi_send",
@@ -193,8 +196,8 @@ test("locks the desktop command names and Pi process event names", () => {
     "remote_terminal_start",
     "remote_terminal_stop",
     "remote_terminal_write",
-    // read-only remote browsing: list a directory, read a file. Writes stay
-    // refused until V2.4 adds the hash check
+    "remote_upload_cancel",
+    "remote_upload_files",
     "remote_workspace_request",
     // authoritative local Git baselines; status and file diff remain separate intents
     "repository_diff",

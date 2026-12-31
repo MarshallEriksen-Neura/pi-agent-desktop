@@ -65,13 +65,16 @@ test("create an image model and preview and save a tool image", async () => {
     fireEvent.click(await ui.findByRole("button", { name: "Add model" }));
     const form = document.querySelector("#model-form")!;
     fireEvent.change(form.querySelector("select")!, { target: { value: "image" } });
+    const imageApi = form.querySelector('input[list="image-api-options"]')!;
+    assert.equal((imageApi as HTMLInputElement).value, "");
+    fireEvent.change(imageApi, { target: { value: "openai-images" } });
     fireEvent.change(form.querySelector('input[placeholder="gpt-4o"]')!, { target: { value: "test-art" } });
     fireEvent.submit(form);
     await waitFor(async () => {
       const file = await ports.piConfiguration.readSettings("models");
       const models = JSON.parse(file.content).providers["my-proxy"].models;
       assert.deepEqual(models.find((m: { id: string }) => m.id === "test-art"), {
-        id: "test-art", type: "image", api: "openrouter-images", output: ["image"],
+        id: "test-art", type: "image", api: "openai-images", input: ["text", "image"], output: ["image"],
       });
     });
     ui.unmount();

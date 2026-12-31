@@ -104,6 +104,7 @@ fn shutdown_backend_claimed(app: &AppHandle) {
     // Kill any browser-pending login so its loopback callback server dies with
     // the app instead of lingering on a bound port.
     app.state::<provider_auth::ProviderAuthState>().shutdown();
+    app.state::<provider_auth::images::ImageJobs>().shutdown();
     let mut coordinator = ShutdownCoordinator::new();
     coordinator.push(ShutdownStage::StopAccepting, |_| Ok(()));
     coordinator.push(ShutdownStage::CloseInputs, |_| Ok(()));
@@ -354,7 +355,17 @@ pub fn run() {
         .manage(RemoteControlState::default())
         .manage(weixin::Channel::default())
         .manage(remote_terminal::RemoteTerminalState::default())
+        .manage(remote_profiles::upload::PendingDrop::default())
+        .on_window_event(|window, event| {
+            use tauri::{DragDropEvent, WindowEvent};
+            if window.label() == "main" {
+                if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                    window.state::<remote_profiles::upload::PendingDrop>().record(paths);
+                }
+            }
+        })
         .manage(provider_auth::ProviderAuthState::default())
+        .manage(provider_auth::images::ImageJobs::default())
         .manage(remote_provider_sync::RemoteProviderSyncState::default())
         .manage(chat_store::ChatDb::default())
         .invoke_handler(tauri::generate_handler![
@@ -396,6 +407,8 @@ pub fn run() {
             remote_profiles::remote_sessions,
             remote_profiles::remote_launcher_autoupgrade,
             remote_profiles::remote_workspace_request,
+            remote_profiles::upload::remote_upload_files,
+            remote_profiles::upload::remote_upload_cancel,
             remote_profiles::remote_repository_request,
             repository::repository_status,
             repository::repository_diff,
@@ -460,6 +473,8 @@ pub fn run() {
             pi_models::pi_fetch_models,
             provider_auth::provider_auth_list,
             provider_auth::pi_image_models,
+            provider_auth::images::pi_generate_image,
+            provider_auth::images::pi_cancel_image,
             provider_auth::pi_thinking_models,
             provider_auth::provider_auth_begin,
             provider_auth::provider_auth_answer,

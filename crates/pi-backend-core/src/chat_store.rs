@@ -3,6 +3,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub const MAX_SESSION_MESSAGES_BYTES: usize = 8 * 1024 * 1024;
+// One full 32 MiB set of references plus 32 MiB of generated rasters.
+const MAX_LOCAL_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SESSION_NAME_BYTES: usize = 512;
 pub const MAX_SESSION_PREVIEW_BYTES: usize = 8 * 1024;
 pub const CHAT_SCHEMA_VERSION: i64 = 4;
@@ -184,6 +186,25 @@ pub fn validate_session_payload(
     validate_size("messages", messages, MAX_SESSION_MESSAGES_BYTES)
 }
 
+/// Only the desktop owns the image-turn schema. Keep the ordinary payload
+/// budget, and avoid parsing small sessions or any above the absolute ceiling.
+pub fn validate_local_session_payload(
+    name: &str,
+    preview: &str,
+    messages: &str,
+    image_bytes: impl FnOnce(&str) -> usize,
+) -> Result<(), ChatStoreError> {
+    validate_size("name", name, MAX_SESSION_NAME_BYTES)?;
+    validate_size("preview", preview, MAX_SESSION_PREVIEW_BYTES)?;
+    if messages.len() <= MAX_SESSION_MESSAGES_BYTES {
+        return Ok(());
+    }
+    let ceiling = MAX_SESSION_MESSAGES_BYTES + MAX_LOCAL_IMAGE_BYTES;
+    validate_size("messages", messages, ceiling)?;
+    let allowance = image_bytes(messages).min(MAX_LOCAL_IMAGE_BYTES);
+    validate_size("messages", messages, MAX_SESSION_MESSAGES_BYTES + allowance)
+}
+
 fn validate_size(field: &'static str, value: &str, limit: usize) -> Result<(), ChatStoreError> {
     if value.len() > limit {
         return Err(ChatStoreError::PayloadTooLarge { field, limit });
@@ -257,6 +278,31 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn local_image_allowance_is_bounded_and_skips_unneeded_parsing() {
+        let ceiling = MAX_SESSION_MESSAGES_BYTES + MAX_LOCAL_IMAGE_BYTES;
+        let messages = "x".repeat(ceiling + 1);
+        let skip = |_: &str| -> usize { panic!("should not inspect images") };
+        validate_local_session_payload("", "", &messages[..MAX_SESSION_MESSAGES_BYTES], skip)
+            .unwrap();
+        assert!(validate_local_session_payload("", "", &messages, skip).is_err());
+        assert!(
+            validate_local_session_payload("", "", &messages[..ceiling], |_| {
+                MAX_LOCAL_IMAGE_BYTES - 1
+            })
+            .is_err()
+        );
+        validate_local_session_payload("", "", &messages[..ceiling], |_| MAX_LOCAL_IMAGE_BYTES)
+            .unwrap();
+        assert!(validate_local_session_payload(
+            &messages[..MAX_SESSION_NAME_BYTES + 1],
+            "",
+            &messages[..ceiling],
+            skip
+        )
+        .is_err());
     }
 
     fn temp_dir(label: &str) -> std::path::PathBuf {

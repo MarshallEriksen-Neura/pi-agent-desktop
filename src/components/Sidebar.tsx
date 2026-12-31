@@ -23,7 +23,7 @@ import {
   CollapsibleContent,
 } from "@appica/ui-react/collapsible";
 import { useUI } from "@/lib/store";
-import { useWorkspace, type FsEntry } from "@/lib/workspace";
+import { useWorkspace, workspaceReadGuard, type FsEntry } from "@/lib/workspace";
 import { composerBus } from "@/lib/composer-bus";
 import { buildMentionValue, relativeToRoot } from "@/lib/file-match";
 import { sessionDisplayName, useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
@@ -34,6 +34,7 @@ import type { RemoteConversationSnapshot } from "@pi/remote-control-contracts";
 import { useT } from "@/lib/i18n";
 import { SectionLabel } from "./primitives";
 import { SessionTrashDialog } from "./SessionTrashDialog";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { WeixinHistory } from "./WeixinHistory";
 
 //─── Tree editing context ─────────────────────────────────────────────────────
@@ -68,11 +69,15 @@ const TreeEditCtx = createContext<TreeEditCtxValue>({
 
 //─── Context menu ─────────────────────────────────────────────────────────────
 
-interface CtxMenuState { x: number; y: number; entry: FsEntry }
+interface CtxMenuState { x: number; y: number; entry: FsEntry; current: () => boolean }
 
-function ContextMenu({ state, onClose }: { state: CtxMenuState; onClose: () => void }) {
+function ContextMenu({ state, onClose, onDelete }: {
+  state: CtxMenuState;
+  onClose: () => void;
+  onDelete: () => void;
+}) {
   const { startRename, startCreate } = useContext(TreeEditCtx);
-  const { deleteEntry, root } = useWorkspace();
+  const root = useWorkspace((s) => s.root);
   const ref = useRef<HTMLDivElement>(null);
   const t = useT();
 
@@ -125,7 +130,7 @@ function ContextMenu({ state, onClose }: { state: CtxMenuState; onClose: () => v
     { separator: true },
     { label: t("ctx.rename"),    icon: <Pencil size={12} />, action: () => { startRename(state.entry.path); onClose(); } },
     { separator: true },
-    { label: t("ctx.delete"),    icon: <Trash2 size={12} />, danger: true, action: () => { onClose(); void deleteEntry(state.entry.path, true); } },
+    { label: t("ctx.delete"),    icon: <Trash2 size={12} />, danger: true, action: onDelete },
   ];
 
   const fileItems: MenuItem[] = [
@@ -133,7 +138,7 @@ function ContextMenu({ state, onClose }: { state: CtxMenuState; onClose: () => v
     { separator: true },
     { label: t("ctx.rename"),    icon: <Pencil size={12} />, action: () => { startRename(state.entry.path); onClose(); } },
     { separator: true },
-    { label: t("ctx.delete"),    icon: <Trash2 size={12} />, danger: true, action: () => { onClose(); void deleteEntry(state.entry.path, false); } },
+    { label: t("ctx.delete"),    icon: <Trash2 size={12} />, danger: true, action: onDelete },
   ];
 
   const items = state.entry.isDir ? dirItems : fileItems;
@@ -254,6 +259,7 @@ export function Sidebar() {
   const t = useT();
 
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<CtxMenuState | null>(null);
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [creatingIn, setCreatingIn] = useState<{ dirPath: string; type: "file" | "dir" } | null>(null);
   const [explorerHover, setExplorerHover] = useState(false);
@@ -269,6 +275,13 @@ export function Sidebar() {
     init();
   }, [init]);
 
+  useEffect(() => {
+    setFocusedEntry(null);
+    setCreatingIn(null);
+    setCtxMenu(null);
+    setPendingDelete(null);
+  }, [root, workspace.targetId]);
+
   const treeCtx: TreeEditCtxValue = {
     renamingPath,
     creatingIn,
@@ -280,6 +293,9 @@ export function Sidebar() {
     },
     startCreate: (dirPath, type) => {
       setCtxMenu(null);
+      if (dirPath !== root && !workspace.expanded[dirPath]) {
+        void workspace.toggleDir(dirPath);
+      }
       setCreatingIn({ dirPath, type });
     },
     commitRename: async (entry, newName) => {
@@ -288,15 +304,16 @@ export function Sidebar() {
     },
     cancelRename: () => setRenamingPath(null),
     commitCreate: async (dirPath, name, type) => {
+      // Close before the SSH round trip so Enter followed by blur submits only once.
+      setCreatingIn(null);
       if (type === "file") await workspace.createFile(dirPath, name);
       else await workspace.createDir(dirPath, name);
-      setCreatingIn(null);
     },
     cancelCreate: () => setCreatingIn(null),
     showCtxMenu: (e, entry) => {
       e.preventDefault();
       e.stopPropagation();
-      setCtxMenu({ x: e.clientX, y: e.clientY, entry });
+      setCtxMenu({ x: e.clientX, y: e.clientY, entry, current: workspaceReadGuard() });
     },
   };
 
@@ -326,10 +343,6 @@ export function Sidebar() {
       // If focused entry is a file, create in its parent directory
       if (focusedEntry.isDir) {
         targetDir = focusedEntry.path;
-        // Expand the directory if not already open
-        if (!workspace.expanded[targetDir]) {
-          void workspace.toggleDir(targetDir);
-        }
       } else {
         // File → get parent directory
         const lastSlash = focusedEntry.path.lastIndexOf("/");
@@ -599,6 +612,29 @@ export function Sidebar() {
 
       <SessionTrashDialog open={trashOpen} onClose={() => setTrashOpen(false)} />
 
+      {pendingDelete && pendingDelete.current() && (
+        <ConfirmDialog
+          open
+          title={t(pendingDelete.entry.isDir ? "ctx.deleteFolderTitle" : "ctx.deleteFileTitle")}
+          message={t(!pendingDelete.entry.isDir ? "ctx.deleteFileWarning"
+            : workspace.targetId === "local" ? "ctx.deleteFolderWarning" : "ctx.deleteRemoteFolderWarning")}
+          detail={workspace.targetId === "local" ? pendingDelete.entry.path
+            : `${workspace.targetId}\n${pendingDelete.entry.path}`}
+          confirmLabel={t("ctx.delete")}
+          confirmOnEnter={false}
+          confirmDisabled={workspace.switching}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={async () => {
+            if (!pendingDelete.current()) return;
+            const { path, isDir } = pendingDelete.entry;
+            await workspace.deleteEntry(path, isDir);
+            if (!pendingDelete.current()) return;
+            setPendingDelete(null);
+            if (!useWorkspace.getState().loadError) setFocusedEntry(null);
+          }}
+        />
+      )}
+
       {/* Floating context menu */}
       <AnimatePresence>
         {ctxMenu && (
@@ -609,7 +645,14 @@ export function Sidebar() {
             exit={{ opacity: 0, scale: 0.96, y: -4 }}
             transition={{ duration: 0.1 }}
           >
-            <ContextMenu state={ctxMenu} onClose={() => setCtxMenu(null)} />
+            <ContextMenu
+              state={ctxMenu}
+              onClose={() => setCtxMenu(null)}
+              onDelete={() => {
+                setCtxMenu(null);
+                if (ctxMenu.current()) setPendingDelete(ctxMenu);
+              }}
+            />
           </motion.div>
         )}
       </AnimatePresence>
@@ -1141,7 +1184,7 @@ function TreeNode({ entry, depth }: { entry: FsEntry; depth: number }) {
       {rowButton}
       <CollapsibleContent>
         {/* Inline create row at the top of this directory's children */}
-        {myCreating && isOpen && (
+        {myCreating && isOpen && children && (
           <InlineInput
             placeholder={
               myCreating.type === "file"

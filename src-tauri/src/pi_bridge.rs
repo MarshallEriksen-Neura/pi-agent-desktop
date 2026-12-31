@@ -125,10 +125,28 @@ pub struct PiProc(pub Mutex<PiRuntime>, AtomicBool);
 
 struct ManagedProcess {
     process: Arc<PiProcess>,
+    // Pi can reload extensions throughout the conversation.
+    _image_extension: Option<tempfile::NamedTempFile>,
     target_id: String,
     execution_binding: ExecutionBinding,
     workspace_root: String,
     activity: Arc<PiActivity>,
+}
+
+fn desktop_image_extension() -> std::io::Result<tempfile::NamedTempFile> {
+    let mut extension = tempfile::Builder::new()
+        .prefix("pi-desktop-image-")
+        .suffix(".mjs")
+        .tempfile()?;
+    let source = concat!(
+        include_str!("image_protocols.mjs"),
+        "\n",
+        include_str!("image_runtime.mjs"),
+        "\n",
+        include_str!("image_extension.mjs")
+    );
+    extension.write_all(source.as_bytes())?;
+    Ok(extension)
 }
 
 #[derive(Clone, Copy)]
@@ -481,6 +499,7 @@ pub fn pi_start(
         }
         runtime.processes.remove(&task);
     }
+    let mut image_extension = None;
     let (spec, target_id, executable_label) = match &binding {
         ExecutionBinding::Local { target_id } => {
             let bin = binary.as_deref().unwrap_or("pi");
@@ -488,6 +507,14 @@ pub fn pi_start(
             // Pi lets a loaded /mcp extension replace the built-in. Explicitly include
             // the fallback for sessions after an adapter leaves -builtin:mcp behind.
             cmd.args(["--mode", "rpc", "-e", "builtin:mcp"]);
+            // Ordinary chat must still start if the optional extension cannot be written.
+            match desktop_image_extension() {
+                Ok(extension) => {
+                    cmd.arg("-e").arg(extension.path());
+                    image_extension = Some(extension);
+                }
+                Err(error) => eprintln!("[pi-image] extension unavailable: {error}"),
+            }
             // A pin that no longer names a real transcript must not be handed to
             // `--session`: pi would create a session *at* that path rather than
             // resume one, so a stale row could overwrite the transcript it was
@@ -628,6 +655,7 @@ pub fn pi_start(
         task,
         ManagedProcess {
             process: Arc::new(process),
+            _image_extension: image_extension,
             target_id: target_id.clone(),
             execution_binding: binding,
             workspace_root,
@@ -1289,6 +1317,7 @@ mod tests {
             DEFAULT_TASK_ID.to_owned(),
             ManagedProcess {
                 process: process.clone(),
+                _image_extension: None,
                 target_id: "local".into(),
                 execution_binding: ExecutionBinding::Local {
                     target_id: "local".into(),

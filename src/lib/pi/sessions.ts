@@ -392,6 +392,8 @@ const autosaved = new Set<string>();
 const restoringTasks = new Set<string>();
 /** Tasks whose chat messages changed since the last successful persistence write. */
 const dirtyTasks = new Set<string>();
+/** Avoid repeating the same warning on each autosave until a write succeeds. */
+const imageSaveWarnings = new Set<string>();
 /** Tasks whose `session` listener is registered for sessionPath re-sync. */
 const syncListenerHooked = new Set<string>();
 /** Tasks that pinned pi's sessionPath at least once (gates the warning toast). */
@@ -493,9 +495,16 @@ async function flushSave(taskId?: string) {
   }));
   try {
     await backendSave(meta, messages, { preserveUpdatedAt: !!current.remoteMetadataVersion });
-    if (getChatStore(id).getState().messages === messages) dirtyTasks.delete(id);
+    if (getChatStore(id).getState().messages === messages) {
+      dirtyTasks.delete(id);
+      imageSaveWarnings.delete(id);
+    }
   } catch {
-    // persistence failure must never break the conversation flow
+    // Unlike Pi turns, direct images have no native JSONL fallback.
+    if (dirtyTasks.has(id) && !imageSaveWarnings.has(id) && messages.some((m) => m.imageGeneration)) {
+      imageSaveWarnings.add(id);
+      useExtUi.getState().pushToast(t("agent.drawPersistenceFailed"), "warning", 10_000, id);
+    }
   }
 }
 
@@ -531,6 +540,8 @@ async function generateInitialTitle(taskId: string, messages: ChatMessage[]) {
   const userMessages = messages.filter((message) => message.role === "user" && message.text.trim());
   if (userMessages.length !== 1) return;
   const firstMessage = userMessages[0];
+  // Drawing must never start a chat completion, including for a title.
+  if (firstMessage.imageGeneration) return;
   titleAttempts.add(taskId);
   titleRequests.set(taskId, firstMessage.id);
 
@@ -694,6 +705,30 @@ async function repaint(taskId: string): Promise<Error | null> {
   }
 }
 
+/** Direct images are stored only in the desktop cache. Pi can split a single
+ * turn into many entries, so interleave by user turn instead of message index. */
+function withImageTurns(native: ChatMessage[], cached: ChatMessage[]): ChatMessage[] {
+  if (!cached.some((m) => m.imageGeneration)) return native;
+  const merged: ChatMessage[] = [];
+  let offset = 0;
+  let pendingUsers = 0;
+  for (const message of cached) {
+    if (!message.imageGeneration) {
+      if (message.role === "user") pendingUsers++;
+      continue;
+    }
+    while (offset < native.length) {
+      if (native[offset].role === "user") {
+        if (!pendingUsers) break;
+        pendingUsers--;
+      }
+      merged.push(native[offset++]);
+    }
+    merged.push(message);
+  }
+  return merged.concat(native.slice(offset));
+}
+
 /**
  * Hydrate a local native conversation straight from Pi's JSONL before starting
  * its RPC process. History becomes visible immediately; the Pi process can then
@@ -714,9 +749,11 @@ async function hydrateNativeFile(meta: ChatSessionMeta, epoch: number): Promise<
       meta.sessionPath
     );
     if (!raw) return false;
-    const messages = sessionEntriesToChatMessages(nativeSnapshotFromJsonl(raw));
     const state = useSessions.getState();
     if (epoch !== hydrationEpoch || state.activeId !== meta.id) return true;
+    const chat = getChatStore(meta.id).getState();
+    if (chat.generatingImage) return true;
+    const messages = withImageTurns(sessionEntriesToChatMessages(nativeSnapshotFromJsonl(raw)), chat.messages);
 
     restoringTasks.add(meta.id);
     try {
@@ -939,11 +976,12 @@ async function hydrateNativeTranscript(
     if (!response.success || !response.data) {
       throw new Error(response.error || "Pi returned no session entries");
     }
-    const messages = sessionEntriesToChatMessages(response.data);
+    const nativeMessages = sessionEntriesToChatMessages(response.data);
     const chatState = getChatStore(meta.id).getState();
+    if (chatState.generatingImage) return;
     if (meta.executionBinding?.kind === "ssh" && (chatState.streaming || chatState.waiting)) return;
     const cachedMessages = chatState.messages;
-    if (messages.length === 0 && cachedMessages.length > 0) {
+    if (nativeMessages.length === 0 && cachedMessages.length > 0) {
       // A remote empty branch is not authoritative enough to erase a cached transcript.
       console.warn(
         `[sessions] refusing empty remote transcript for ${meta.id}; keeping ${cachedMessages.length} cached messages`,
@@ -953,6 +991,8 @@ async function hydrateNativeTranscript(
     const state = useSessions.getState();
     if (epoch !== hydrationEpoch || state.activeId !== meta.id) return;
 
+    const messages = meta.executionBinding?.kind === "ssh"
+      ? nativeMessages : withImageTurns(nativeMessages, cachedMessages);
     restoringTasks.add(meta.id);
     try {
       getChatStore(meta.id).getState().load(messages);
@@ -1092,6 +1132,7 @@ async function ensureTaskStarted(
  */
 function releaseIdleTask(taskId: string | null | undefined): void {
   if (!taskId || !liveTasks.has(taskId)) return;
+  if (getChatStore(taskId).getState().generatingImage) return;
   if (sessionPathSyncing.has(taskId)) return;
   // A failed flush must not discard the only copy of unsaved messages.
   if (dirtyTasks.has(taskId)) return;
@@ -1117,6 +1158,7 @@ function disposeSessionTask(id: string): void {
   autosaved.delete(id);
   restoringTasks.delete(id);
   dirtyTasks.delete(id);
+  imageSaveWarnings.delete(id);
   syncListenerHooked.delete(id);
   sessionPathSynced.delete(id);
   sessionPathSyncing.delete(id);
@@ -1138,6 +1180,7 @@ function resetTaskRegistry(): void {
   autosaved.clear();
   restoringTasks.clear();
   dirtyTasks.clear();
+  imageSaveWarnings.clear();
   syncListenerHooked.clear();
   sessionPathSynced.clear();
   sessionPathSyncing.clear();

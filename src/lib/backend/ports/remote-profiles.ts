@@ -127,7 +127,36 @@ export interface RemoteTaskControlReply {
   remainingMs: number;
 }
 
+export interface RemoteUploadRequest {
+  profileId: string;
+  profileRevision: number;
+  expectedServerId?: string;
+  directory: string;
+  dialogTitle: string;
+  /** Echo the last native drop exactly. Omission opens the native file picker. */
+  droppedPaths?: string[];
+}
+
+export interface RemoteUploadProgress {
+  index: number;
+  total: number;
+  name: string;
+  stage: "hashing" | "sending" | "verifying";
+  percent: number;
+}
+
+export interface RemoteUploadResult {
+  name: string;
+  errorCode: string | null;
+}
+
 export interface RemotePiProfilePort {
+  /** The OS picker or an actual drop grants access. Results only contain basenames. */
+  uploadFiles(
+    request: RemoteUploadRequest,
+    onProgress: (progress: RemoteUploadProgress) => void,
+    signal: AbortSignal,
+  ): Promise<RemoteUploadResult[]>;
   taskControl?(request: RemoteTaskControlRequest): Promise<RemoteTaskControlReply>;
   remoteSessions?(
     profileId: string,

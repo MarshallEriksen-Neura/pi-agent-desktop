@@ -15,6 +15,17 @@ import { desktopInvoke } from "./invoke";
 export const desktopPiConfigurationPort: PiConfigurationPort = {
   saveToolImage: (dataUrl) => desktopInvoke<void>("save_tool_image", { dataUrl }),
   listImageModels: () => desktopInvoke<string[]>("pi_image_models"),
+  async generateImage(request, signal) {
+    if (signal.aborted) throw new Error("cancelled");
+    const requestId = crypto.randomUUID();
+    const cancel = () => { void desktopInvoke("pi_cancel_image", { requestId }).catch(() => {}); };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await desktopInvoke<string[]>("pi_generate_image", { requestId, request });
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  },
   listThinkingModels: () => desktopInvoke("pi_thinking_models"),
   refreshThinkingModels: () => desktopInvoke("pi_thinking_models", { refresh: true }),
   compareAndWriteModels: (expectedContent, content) =>

@@ -131,7 +131,8 @@ test("handled RPC leaves no spinner and stop returns pending text before abort",
     await chat.getState().followUp("handled");
     assert.equal(chat.getState().queue.length, 0);
     await chat.getState().abort();
-    assert.deepEqual(proc.sent.map((c) => c.type), ["prompt", "follow_up", "clear_queue", "abort"]);
+    assert.deepEqual(proc.sent.map((c) => c.type), ["prompt", "prompt", "clear_queue", "abort"]);
+    assert.ok(proc.sent[1].type === "prompt" && proc.sent[1].streamingBehavior === "followUp");
     assert.equal(chat.getState().withdrawn, "pending");
     chat.getState().dispose();
   } finally { resetPiClientForTests(); }

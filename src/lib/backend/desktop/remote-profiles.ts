@@ -6,11 +6,28 @@ import type {
   RemotePiProfileInput,
   RemoteReadinessReport,
 } from "../ports/execution-target";
-import type { RemotePiProfilePort } from "../ports/remote-profiles";
-import type { RemoteTaskHandle, RemoteTaskReport } from "../ports/remote-profiles";
+import { Channel } from "@tauri-apps/api/core";
+import type {
+  RemotePiProfilePort, RemoteTaskHandle, RemoteTaskReport, RemoteUploadProgress, RemoteUploadResult,
+} from "../ports/remote-profiles";
 import { desktopInvoke } from "./invoke";
 
 export const desktopRemotePiProfilePort: RemotePiProfilePort = {
+  async uploadFiles(request, onProgress, signal) {
+    if (signal.aborted) throw new Error("uploadCancelled");
+    const progress = new Channel<RemoteUploadProgress>();
+    progress.onmessage = onProgress;
+    const cancel = () => {
+      void desktopInvoke("remote_upload_cancel", { id: progress.id }).catch(() => {});
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await desktopInvoke<RemoteUploadResult[]>("remote_upload_files", { request, progress });
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      progress.onmessage = () => {};
+    }
+  },
   taskControl: (request) => desktopInvoke("remote_task_control", { ...request }),
   remoteSessions: (profileId, profileRevision, request) =>
     desktopInvoke("remote_sessions", { profileId, profileRevision, request }),

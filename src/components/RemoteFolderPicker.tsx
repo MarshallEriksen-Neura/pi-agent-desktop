@@ -40,6 +40,8 @@ interface RemoteFolderPickerProps {
   targetId: WorkspaceTargetId;
   /** Host label for the header — the profile's display name, not the alias. */
   hostLabel: string;
+  initialPath?: string;
+  chooseLabel?: string;
   onCancel: () => void;
   onChoose: (path: string) => void;
 }
@@ -63,6 +65,8 @@ const TYPING_SETTLE_MS = 260;
 export function RemoteFolderPicker({
   targetId,
   hostLabel,
+  initialPath,
+  chooseLabel,
   onCancel,
   onChoose,
 }: RemoteFolderPickerProps) {
@@ -152,8 +156,9 @@ export function RemoteFolderPicker({
   );
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(initialPath);
+    return () => { requestId.current += 1; };
+  }, [load, initialPath]);
 
   const location = splitRemoteDraft(draft, home);
   const drafted = location?.dir ?? null;
@@ -418,10 +423,10 @@ export function RemoteFolderPicker({
         </button>
         <button
           onClick={() => void commit()}
-          disabled={path === null || loading}
+          disabled={loading || resolveRemoteDraftPath(draft, home) === null}
           style={buttonStyle(true)}
         >
-          {t("remoteAgent.browse.useThis")}
+          {chooseLabel ?? t("remoteAgent.browse.useThis")}
         </button>
       </div>
     </div>

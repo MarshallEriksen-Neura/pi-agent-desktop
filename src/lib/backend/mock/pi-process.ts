@@ -27,6 +27,8 @@ export class MockPiProcessPort implements PiProcessPort {
   private model: PiModel = MOCK_MODELS[1];
   private thinkingLevel: ThinkingLevel = "medium";
   private agentActive = false;
+  private processGeneration = 0;
+  private turnTimers = new Set<ReturnType<typeof setTimeout>>();
   /** mid-turn messages waiting to be injected into the running turn */
   private steering: string[] = [];
   /** messages waiting for the current turn to end */
@@ -63,8 +65,31 @@ export class MockPiProcessPort implements PiProcessPort {
 
   private emit(obj: unknown) {
     const line = JSON.stringify(obj);
-    // async like a real pipe
-    setTimeout(() => this.listeners.forEach((l) => l(line)), 8);
+    // A restarted process must not inherit buffered output from its predecessor.
+    const generation = this.processGeneration;
+    setTimeout(() => {
+      if (generation === this.processGeneration) this.listeners.forEach((l) => l(line));
+    }, 8);
+  }
+
+  private scheduleTurn(callback: () => void, delay: number) {
+    const timer = setTimeout(() => {
+      this.turnTimers.delete(timer);
+      callback();
+    }, delay);
+    this.turnTimers.add(timer);
+  }
+
+  private cancelTurn() {
+    for (const timer of this.turnTimers) clearTimeout(timer);
+    this.turnTimers.clear();
+    this.agentActive = false;
+  }
+
+  private resetSession() {
+    this.cancelTurn();
+    this.steering = [];
+    this.followUps = [];
   }
 
   private respond(cmd: { type: string; id?: string }, data?: unknown, error?: string) {
@@ -103,23 +128,37 @@ export class MockPiProcessPort implements PiProcessPort {
   private emitQueue() {
     this.emit({
       type: "queue_update",
-      steering: this.steering.map((message) => ({ message })),
-      followUp: this.followUps.map((message) => ({ message })),
+      steering: this.steering,
+      followUp: this.followUps,
     });
   }
 
+  private enqueue(cmd: { type: string; id?: string; message: string }, mode: "steer" | "followUp") {
+    (mode === "steer" ? this.steering : this.followUps).push(cmd.message);
+    this.emitQueue();
+    this.respond(cmd, { disposition: "queued" });
+  }
+
+  private emitQueuedUser(text: string) {
+    this.emitQueue();
+    const message = { role: "user", content: [{ type: "text", text }] };
+    this.emit({ type: "message_start", message });
+    this.emit({ type: "message_end", message });
+  }
+
   /**
-   * Run one dequeued follow-up as its own turn.
+   * Run one dequeued input as its own turn.
    *
    * Deliberately a compact replay rather than a reuse of the `prompt` case —
    * that branch carries all the error-injection keywords and is left untouched.
    */
-  private runQueuedTurn(message: string) {
+  private runQueuedTurn(message: string, steer: boolean) {
     this.agentActive = true;
     this.emit({ type: "agent_start" });
     this.emit({ type: "turn_start" });
+    this.emitQueuedUser(message);
     this.emit({ type: "message_start" });
-    const text = `(mock) ran queued follow-up → "${message}"`;
+    const text = `(mock) ${steer ? "steered mid-turn" : "ran queued follow-up"} → "${message}"`;
     let i = 0;
     const tick = () => {
       if (i < text.length) {
@@ -129,27 +168,27 @@ export class MockPiProcessPort implements PiProcessPort {
           assistantMessageEvent: { type: "text_delta", delta: text.slice(i, i + step) },
         });
         i += step;
-        setTimeout(tick, 20);
+        this.scheduleTurn(tick, 20);
         return;
       }
       this.emit({ type: "message_end" });
       this.emit({ type: "turn_end" });
       this.emit({ type: "agent_end" });
       this.agentActive = false;
-      this.drainFollowUps();
+      this.drainQueue();
     };
-    setTimeout(tick, 120);
+    this.scheduleTurn(tick, 120);
   }
 
-  /** start the next queued follow-up, or settle if the queue is empty */
-  private drainFollowUps() {
-    const next = this.followUps.shift();
+  /** Steering has priority over follow-ups at the next model boundary. */
+  private drainQueue() {
+    const steer = this.steering.length > 0;
+    const next = (steer ? this.steering : this.followUps).shift();
     if (next === undefined) {
       this.emit({ type: "agent_settled" });
       return;
     }
-    this.emitQueue();
-    this.runQueuedTurn(next);
+    this.runQueuedTurn(next, steer);
   }
 
   async send(command: PiCommand): Promise<void> {
@@ -170,7 +209,12 @@ export class MockPiProcessPort implements PiProcessPort {
         this.respond(cmd, { models: MOCK_MODELS });
         break;
       case "get_state":
-        this.respond(cmd, { model: this.model, thinkingLevel: this.thinkingLevel });
+        this.respond(cmd, {
+          model: this.model,
+          thinkingLevel: this.thinkingLevel,
+          isStreaming: this.agentActive,
+          pendingMessageCount: this.steering.length + this.followUps.length,
+        });
         break;
       case "get_available_thinking_levels":
         this.respond(cmd, { levels: mockLevels(this.model) });
@@ -215,7 +259,12 @@ export class MockPiProcessPort implements PiProcessPort {
         });
         break;
       case "prompt": {
-        const msg = (cmd as { message?: string }).message?.toLowerCase() ?? "";
+        if (this.agentActive) {
+          if (cmd.streamingBehavior) this.enqueue(cmd, cmd.streamingBehavior);
+          else this.respond(cmd, undefined, "Agent is already processing");
+          break;
+        }
+        const msg = cmd.message.toLowerCase();
 
         // ── error-path injection (browser testing of the failure surfaces) ──
         if (msg.includes("err-send")) {
@@ -226,7 +275,7 @@ export class MockPiProcessPort implements PiProcessPort {
         // checked before respond().
         if (msg.includes("err-timeout")) return;
 
-        this.respond(cmd);
+        this.respond(cmd, { disposition: "started" });
 
         const armed = /\barm-(compact|model|thinking|session|extension|fork)-(error|timeout|send)\b/.exec(
           msg
@@ -302,7 +351,7 @@ export class MockPiProcessPort implements PiProcessPort {
           };
           this.agentActive = true;
           this.emit({ type: "agent_start" });
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "summarization_retry_scheduled",
               attempt: 1,
@@ -311,14 +360,14 @@ export class MockPiProcessPort implements PiProcessPort {
               errorMessage: "529 overloaded_error: summary provider overloaded",
             });
           }, 200);
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "summarization_retry_attempt_start",
               source: "compaction",
               reason: "threshold",
             });
           }, 800);
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({ type: "summarization_retry_finished" });
             this.emit({ type: "message_start", message: assistant });
             this.emit({
@@ -328,8 +377,8 @@ export class MockPiProcessPort implements PiProcessPort {
             });
             this.emit({ type: "message_end", message: assistant });
             this.emit({ type: "agent_end", messages: [assistant], willRetry: false });
-            this.emit({ type: "agent_settled" });
             this.agentActive = false;
+            this.drainQueue();
           }, 1600);
           break;
         }
@@ -337,7 +386,7 @@ export class MockPiProcessPort implements PiProcessPort {
         if (msg.includes("err-model")) {
           this.agentActive = true;
           this.emit({ type: "agent_start" });
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "message_update",
               assistantMessageEvent: {
@@ -352,7 +401,7 @@ export class MockPiProcessPort implements PiProcessPort {
         }
 
         if (msg.includes("err-ext")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_error",
               extensionPath: "/home/user/.pi/extensions/pi-review.ts",
@@ -376,7 +425,7 @@ export class MockPiProcessPort implements PiProcessPort {
           const body =
             '429: {"message":"rpm exhausted","type":"quota_exceeded_error","code":"8"}';
           [300, 900, 1500, 2100].forEach((at, i) => {
-            setTimeout(() => {
+            this.scheduleTurn(() => {
               this.emit({
                 type: "auto_retry_start",
                 attempt: (i % 2) + 1,
@@ -386,7 +435,7 @@ export class MockPiProcessPort implements PiProcessPort {
               });
             }, at);
           });
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "auto_retry_end",
               success: false,
@@ -400,13 +449,13 @@ export class MockPiProcessPort implements PiProcessPort {
         }
 
         if (msg.includes("err-compact")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({ type: "compaction_start", reason: "threshold" });
           }, 200);
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({ type: "compaction_end", result: null, aborted: true });
           }, 900);
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "compaction_end",
               result: null,
@@ -474,7 +523,7 @@ export class MockPiProcessPort implements PiProcessPort {
 
         // keyword-triggered extension UI simulation (browser testing)
         if (msg.includes("confirm") || msg.includes("approve")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -484,7 +533,7 @@ export class MockPiProcessPort implements PiProcessPort {
             });
           }, 400);
         } else if (msg.includes("select") || msg.includes("choose")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -494,7 +543,7 @@ export class MockPiProcessPort implements PiProcessPort {
             });
           }, 400);
         } else if (msg.includes("input")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -504,7 +553,7 @@ export class MockPiProcessPort implements PiProcessPort {
             });
           }, 400);
         } else if (msg.includes("notify")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -516,7 +565,7 @@ export class MockPiProcessPort implements PiProcessPort {
         } else if (msg.includes("timeout")) {
           // dialog with a timeout — pi auto-resolves its side, the sheet
           // should disappear on its own instead of waiting for a click
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -529,7 +578,7 @@ export class MockPiProcessPort implements PiProcessPort {
           }, 400);
         } else if (msg.includes("status")) {
           // two keys at once, then one of them clears — exercises the map
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -545,7 +594,7 @@ export class MockPiProcessPort implements PiProcessPort {
               statusText: "1,204 symbols",
             });
           }, 400);
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -554,7 +603,7 @@ export class MockPiProcessPort implements PiProcessPort {
             }); // no statusText → clears that key only
           }, 6000);
         } else if (msg.includes("widget")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -573,7 +622,7 @@ export class MockPiProcessPort implements PiProcessPort {
             });
           }, 400);
         } else if (msg.includes("title")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -582,7 +631,7 @@ export class MockPiProcessPort implements PiProcessPort {
             });
           }, 400);
         } else if (msg.includes("prefill")) {
-          setTimeout(() => {
+          this.scheduleTurn(() => {
             this.emit({
               type: "extension_ui_request",
               id: `ui-${Date.now()}`,
@@ -594,7 +643,7 @@ export class MockPiProcessPort implements PiProcessPort {
 
         // Simulate realistic agent execution with tool calls
         const toolId = `tc-${Date.now()}`;
-        setTimeout(() => {
+        this.scheduleTurn(() => {
           this.emit({
             type: "tool_execution_start",
             toolCallId: toolId,
@@ -603,7 +652,7 @@ export class MockPiProcessPort implements PiProcessPort {
           });
         }, 250);
 
-        setTimeout(() => {
+        this.scheduleTurn(() => {
           this.emit({
             type: "tool_execution_end",
             toolCallId: toolId,
@@ -611,8 +660,11 @@ export class MockPiProcessPort implements PiProcessPort {
             isError: false,
           });
 
+          const steer = this.steering.shift();
+          if (steer !== undefined) this.emitQueuedUser(steer);
           this.emit({ type: "message_start" });
           const text =
+            (steer === undefined ? "" : `(mock) steered mid-turn → "${steer}"\n\n`) +
             "(mock) pi is not connected — this is the browser preview stream. " +
             "Try prompts containing \"confirm\", \"select\", \"input\", \"notify\", " +
             "\"timeout\", \"status\", \"widget\", \"title\" or \"prefill\" to preview the " +
@@ -629,66 +681,41 @@ export class MockPiProcessPort implements PiProcessPort {
                 },
               });
               i += step;
-              setTimeout(tick, 24);
+              this.scheduleTurn(tick, 24);
             } else {
               this.emit({ type: "message_end" });
               this.emit({ type: "turn_end" });
               this.emit({ type: "agent_end", messages: [{ role: "assistant", content: text }] });
               this.agentActive = false;
               // a queued follow-up opens its own run instead of settling here
-              this.drainFollowUps();
+              this.drainQueue();
             }
           };
           tick();
         }, 850);
         break;
       }
-      case "steer": {
-        const message = (cmd as { message?: string }).message ?? "";
-        if (!this.agentActive) {
-          // nothing to cut into — real pi has no turn to inject this message in
-          this.respond(cmd, undefined, "no active turn to steer");
-          break;
-        }
-        this.respond(cmd);
-        this.steering.push(message);
+      case "steer":
+      case "follow_up":
+        // Unlike prompt, these commands only enqueue, even while idle.
+        this.enqueue(cmd, cmd.type === "steer" ? "steer" : "followUp");
+        break;
+      case "clear_queue": {
+        const cleared = { steering: this.steering.splice(0), followUp: this.followUps.splice(0) };
         this.emitQueue();
-        // real pi injects at the next tool boundary, not instantly
-        setTimeout(() => {
-          const injected = this.steering.shift();
-          this.emitQueue();
-          if (injected === undefined) return;
-          this.emit({
-            type: "message_update",
-            assistantMessageEvent: {
-              type: "text_delta",
-              delta: `\n\n(mock) steered mid-turn → "${injected}"\n`,
-            },
-          });
-        }, 700);
+        this.respond(cmd, cleared);
         break;
       }
-      case "follow_up": {
-        const message = (cmd as { message?: string }).message ?? "";
-        this.respond(cmd);
-        this.followUps.push(message);
-        this.emitQueue();
-        // idle already? then there is no turn-end to wait for
-        if (!this.agentActive) this.drainFollowUps();
-        break;
-      }
-      case "clear_queue":
-        this.respond(cmd, { steering: this.steering.splice(0), followUp: this.followUps.splice(0) });
-        this.emitQueue();
-        break;
-      case "abort":
-        this.respond(cmd);
-        if (this.agentActive) {
+      case "abort": {
+        const active = this.agentActive;
+        this.cancelTurn();
+        if (active) {
           this.emit({ type: "agent_end" });
           this.emit({ type: "agent_settled", aborted: true });
-          this.agentActive = false;
         }
+        this.respond(cmd);
         break;
+      }
       case "bash": {
         // real pi streams incremental output as bash_execution_update events
         // (each echoing this command's id) and then returns the full BashResult
@@ -729,6 +756,7 @@ export class MockPiProcessPort implements PiProcessPort {
         this.respond(cmd);
         break;
       case "new_session": {
+        this.resetSession();
         this.thinkingLevel = this.model.reasoning ? "medium" : "off";
         // Emit a fresh session event so lastSessionId updates and the
         // session-event listeners (syncSessionPath, refresh) fire — mirroring
@@ -744,6 +772,7 @@ export class MockPiProcessPort implements PiProcessPort {
         break;
       }
       case "switch_session": {
+        this.resetSession();
         // Acknowledge the switch and re-emit the session event with the
         // requested path as id, so the mock restart path stays consistent.
         this.respond(cmd, { sessionPath: (cmd as { sessionPath?: string }).sessionPath });
@@ -887,11 +916,11 @@ export class MockPiProcessPort implements PiProcessPort {
     });
 
     // all workers are seeded up front, then each reports its own steps
-    setTimeout(emitUpdate, 300);
+    this.scheduleTurn(emitUpdate, 300);
     let settleAt = 0;
     workers.forEach((w, i) => {
       w.steps.forEach((s, j) => {
-        setTimeout(
+        this.scheduleTurn(
           () => {
             parts[i].push({ type: "toolCall", name: s.name, arguments: s.args });
             emitUpdate();
@@ -901,14 +930,14 @@ export class MockPiProcessPort implements PiProcessPort {
       });
       const at = 400 + i * 300 + w.steps.length * 700 + 500;
       settleAt = Math.max(settleAt, at);
-      setTimeout(() => {
+      this.scheduleTurn(() => {
         parts[i].push({ type: "text", text: w.error ?? w.answer });
         finished[i] = true;
         emitUpdate();
       }, at);
     });
 
-    setTimeout(() => {
+    this.scheduleTurn(() => {
       const results = snapshot();
       const ok = results.filter((r) => r.exitCode === 0).length;
       this.emit({
@@ -935,7 +964,7 @@ export class MockPiProcessPort implements PiProcessPort {
       this.emit({ type: "turn_end" });
       this.emit({ type: "agent_end" });
       this.agentActive = false;
-      this.drainFollowUps();
+      this.drainQueue();
     }, settleAt + 400);
   }
 
@@ -954,6 +983,8 @@ export class MockPiProcessPort implements PiProcessPort {
 
   async stop(): Promise<void> {
     this.started = false;
+    this.processGeneration++;
+    this.resetSession();
     // Keep line listeners registered: PiClient installs them once and reuses
     // the same process port across project/session restarts.
   }

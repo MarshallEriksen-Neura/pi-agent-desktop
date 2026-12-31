@@ -17,7 +17,7 @@ const EXPECTED_COMMAND_NAMES = [
   "pet_window_hide",
   "pet_window_prewarm",
   "pet_window_set_position", "pet_window_show", "pet_window_toggle", "pi_cli",
-  "pi_cli_update_apply", "pi_cli_update_check", "pi_fetch_models", "pi_generate_commit_message", "pi_generate_title", "pi_image_models", "pi_send", "pi_session_read", "pi_thinking_models",
+  "pi_cancel_image", "pi_cli_update_apply", "pi_cli_update_check", "pi_fetch_models", "pi_generate_commit_message", "pi_generate_image", "pi_generate_title", "pi_image_models", "pi_send", "pi_session_read", "pi_thinking_models",
   "pi_settings_read", "pi_settings_write", "pi_start", "pi_stop", "project_open", "project_open_remote",
   "repository_diff", "repository_phase3", "repository_phase4", "repository_phase4b", "repository_mutate", "repository_status",
   "mcp_config_discover", "mcp_config_open_dir", "mcp_config_read", "mcp_config_write",
@@ -44,7 +44,7 @@ const EXPECTED_COMMAND_NAMES = [
   "remote_provider_sync_apply", "remote_provider_sync_apply_automatic",
   "remote_provider_sync_candidates", "remote_provider_sync_prepare", "remote_task_ensure",
   "remote_task_status", "remote_task_stop", "remote_task_reap",
-  // Read-only remote workspace browsing (V2.3).
+  "remote_upload_cancel", "remote_upload_files",
   "remote_workspace_request",
   "remote_repository_request",
   "typesafe_eval",

@@ -27,6 +27,8 @@ import {
 } from "./task-context";
 import { DEFAULT_TASK_ID } from "../backend/ports/pi-process";
 import { toolMedia } from "./tool-media";
+import { getPort } from "../backend/composition/container";
+import { imageGenerationError, type ImageGenerationRequest } from "./image-generation";
 
 export interface ChatToolCall {
   id: string;
@@ -52,6 +54,8 @@ export interface ChatMessage {
   text: string;
   /** pasted image attachments as data URLs — rendered in the bubble, persisted with the transcript */
   images?: string[];
+  /** A desktop-only turn. Keep the prompt and references in text/images exactly once. */
+  imageGeneration?: Omit<ImageGenerationRequest, "prompt" | "images">;
   thinking: string;
   tools: ChatToolCall[];
   streaming: boolean;
@@ -67,6 +71,8 @@ export interface ChatMessage {
    * Absent on ordinary prompts.
    */
   delivery?: DeliveryMode;
+  /** Delivery is confirmed by Pi consuming the input, not by a successful queue ACK. */
+  deliveryStatus?: "pending" | "delivered" | "withdrawn" | "unknown";
 }
 
 /** How a message reaches pi when a turn is already running. */
@@ -80,8 +86,10 @@ export type DeliveryMode = "steer" | "followUp";
  * pinned down by the protocol types.
  */
 export interface QueueEntry {
+  /** Local entries share their user bubble's id. */
   id: string;
   kind: DeliveryMode;
+  unconfirmed?: boolean;
   /** original text, or "" for an item pi reported that we never sent ourselves */
   text: string;
 }
@@ -100,6 +108,8 @@ export interface RetryState {
 interface ChatStore {
   messages: ChatMessage[];
   streaming: boolean;
+  generatingImage: boolean;
+  generateImage: (request: ImageGenerationRequest) => Promise<void>;
   initialized: boolean;
   /** true while this task is waiting on the user (extension approval/input) */
   waiting: boolean;
@@ -154,16 +164,16 @@ function queueItemText(item: unknown): string {
 }
 
 /**
- * Merge pi's pending counts into the local queue view, per lane.
- *
- * Items are consumed FIFO, so a shorter list from pi means the front entries
- * ran — keep the tail and its text. A lane pi does not report at all is left
- * untouched rather than emptied, so a partial event cannot wipe the chip.
+ * Pi reports each lane separately, before the corresponding RPC response.
+ * A snapshot for A can arrive while B is still in flight. Keep B until seen
+ * or acknowledged. For identical confirmed messages, consume oldest first.
  */
 function reconcileQueue(
   local: QueueEntry[],
+  nextId: () => string,
   steering?: unknown[],
-  followUp?: unknown[]
+  followUp?: unknown[],
+  direct?: QueueEntry
 ): QueueEntry[] {
   const lanes: [DeliveryMode, unknown[] | undefined][] = [
     ["steer", steering],
@@ -176,12 +186,52 @@ function reconcileQueue(
       out.push(...mine);
       continue;
     }
-    const kept = mine.slice(Math.max(0, mine.length - items.length));
-    for (let i = 0; i < items.length; i++) {
-      out.push(kept[i] ?? { id: `q-${Date.now()}-${i}`, kind, text: queueItemText(items[i]) });
+    const confirmed = new Map<string, QueueEntry[]>();
+    const sending: QueueEntry[] = [];
+    for (const entry of mine) {
+      if (entry.unconfirmed) sending.push(entry);
+      else {
+        const matches = confirmed.get(entry.text) ?? [];
+        matches.push(entry);
+        confirmed.set(entry.text, matches);
+      }
     }
+    const texts = items.map(queueItemText);
+    // Pop from the end so a shorter snapshot keeps the newest duplicates.
+    const kept = texts.slice().reverse().map((text) => confirmed.get(text)?.pop()).reverse();
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i];
+      const match = kept[i];
+      if (match) {
+        out.push(match);
+        continue;
+      }
+      if (direct && direct.kind === kind && direct.text === text) {
+        out.push(direct);
+        direct = undefined;
+        continue;
+      }
+      // Templates and input hooks can change the text before Pi queues it.
+      const index = sending.findIndex((q) => q.text === text);
+      const entry = sending.splice(Math.max(0, index), 1)[0];
+      out.push({ id: entry?.id ?? nextId(), kind, text });
+    }
+    out.push(...sending);
   }
   return out;
+}
+
+function finishQueued(messages: ChatMessage[], entries: QueueEntry[], status: NonNullable<ChatMessage["deliveryStatus"]>) {
+  if (!entries.length) return messages;
+  const ids = new Set(entries.map((q) => q.id));
+  const updated = messages.map((m) => ids.has(m.id) ? { ...m, deliveryStatus: status } : m);
+  // Steering can overtake a previously submitted follow-up. Keep waiting
+  // bubbles below the transcript so each reply follows the input Pi consumed.
+  if (status !== "delivered") return updated;
+  return [
+    ...updated.filter((m) => m.deliveryStatus !== "pending"),
+    ...updated.filter((m) => m.deliveryStatus === "pending"),
+  ];
 }
 
 /** "data:image/png;base64,AAAA…" → pi RPC ImageContent, or null if not a base64 data URL */
@@ -329,6 +379,20 @@ export function createChatStore(taskId: string) {
   const qid = () => `q-${++qseq}`;
   const promptRequestIds = new Map<string, string>();
   let promptWait: AbortController | undefined;
+  let directCandidate: QueueEntry | undefined;
+  const deliveryWaits = new Set<AbortController>();
+  const cancelPromptWaits = () => {
+    promptWait?.abort();
+    directCandidate = undefined;
+    for (const wait of deliveryWaits) wait.abort();
+    deliveryWaits.clear();
+  };
+  let imageRun: AbortController | undefined;
+  const discardImage = () => {
+    const previous = imageRun;
+    imageRun = undefined;
+    previous?.abort();
+  };
   let promptActivityRevision = 0;
   let lifecycle = 0;
   let pendingStderr = "";
@@ -403,30 +467,41 @@ export function createChatStore(taskId: string) {
       useExtUi.getState().pushToast(message, "warning", 6000);
     };
 
-    /**
-     * Hand a message to pi while a turn is already in flight.
-     *
-     * `steer` is injected into the running turn (a real interrupt — pi changes
-     * course without finishing first); `follow_up` sits in pi's queue until the
-     * turn ends. Either way **pi owns execution from here**, so the frontend must
-     * not re-send the text when the run settles.
-     *
-     * Explicit Stop first asks Pi to return pending input via clear_queue.
-     */
+    // Direct steer/follow_up commands only enqueue, even when Pi has become
+    // idle in transit. Let Pi select start vs queue atomically for every send.
+    const requestPrompt = (
+      id: string, message: string, images: PiImage[], streamingBehavior: DeliveryMode,
+      signal: AbortSignal, activityAtSend: number
+    ) => client.request<InputReceipt>({
+      type: "prompt", id, message, streamingBehavior,
+      ...(images.length ? { images } : {}),
+    }, 15_000, {
+      signal,
+      onTimeout: (error) => {
+        // Keep the request correlated. Slow preflight is not a refusal.
+        if (!get().streaming || get().waiting || promptActivityRevision !== activityAtSend) return;
+        useExtUi.getState().pushToast(t("agent.piPromptAckDelayed", {
+          id: error.requestId,
+          seconds: String(Math.ceil((error.timeoutMs ?? 0) / 1000)),
+        }), "warning", 6000);
+      },
+    });
+
     const deliverMidTurn = async (
       kind: DeliveryMode,
       text: string,
       images?: string[]
     ): Promise<void> => {
-      if (get().stopping) return;
+      if (get().stopping || get().generatingImage) return;
       const trimmed = text.trim();
       const piImages = (images ?? [])
         .map(dataUrlToPiImage)
         .filter((x): x is PiImage => x !== null);
       if (!trimmed && piImages.length === 0) return;
 
-      const entryId = qid();
       const messageId = nid();
+      const wait = new AbortController();
+      deliveryWaits.add(wait);
 
       // Optimistic: the bubble and the queue chip appear immediately. pi confirms
       // via `queue_update`, but nothing in the spec promises it will send one.
@@ -442,44 +517,51 @@ export function createChatStore(taskId: string) {
             tools: [],
             streaming: false,
             delivery: kind,
+            deliveryStatus: "pending",
           },
         ],
-        queue: [...s.queue, { id: entryId, kind, text: trimmed }],
+        queue: [...s.queue, { id: messageId, kind, text: trimmed, unconfirmed: true }],
       }));
 
       /** roll back the optimistic queue entry and mark the bubble undelivered */
       const reject = (detail: string) => {
         set((s) => ({
-          queue: s.queue.filter((q) => q.id !== entryId),
+          queue: s.queue.filter((q) => q.id !== messageId),
           messages: s.messages.map((m) =>
-            m.id === messageId ? { ...m, isError: true, errorText: detail } : m
+            m.id === messageId ? { ...m, deliveryStatus: undefined, isError: true, errorText: detail } : m
           ),
         }));
         useExtUi.getState().pushToast(detail, "error", 5000);
       };
 
-      const payload = {
-        message: trimmed,
-        ...(piImages.length ? { images: piImages } : {}),
-      };
-
       try {
-        const res = await client.request<InputReceipt>(
-          kind === "steer"
-            ? { type: "steer", ...payload }
-            : { type: "follow_up", ...payload }
+        const res = await requestPrompt(
+          `prompt-${messageId}`, trimmed, piImages, kind, wait.signal, promptActivityRevision
         );
+        if (wait.signal.aborted) return;
         if (!res.success) {
           reject(
             res.error ||
               t(kind === "steer" ? "queue.steerFailed" : "queue.followUpFailed")
           );
-        } else if (res.data?.disposition === "handled") {
-          set((s) => ({ queue: s.queue.filter((q) => q.id !== entryId) }));
+        } else if (res.data?.disposition === "started" || res.data?.disposition === "handled") {
+          // An ACK can arrive after agent_settled. Only live events start the spinner.
+          set((s) => ({
+            queue: s.queue.filter((q) => q.id !== messageId),
+            messages: s.messages.map((m) => m.id === messageId
+              ? { ...m, deliveryStatus: "delivered" as const } : m),
+          }));
+        } else if (res.data?.disposition === "queued") {
+          // Never re-add an entry already consumed by a preceding queue_update.
+          set((s) => ({ queue: s.queue.map((q) => q.id === messageId
+            ? { ...q, unconfirmed: false } : q) }));
         }
       } catch (error) {
+        if (wait.signal.aborted) return;
         reflectRequestFailure(error);
         reject(piRequestErrorText(error));
+      } finally {
+        deliveryWaits.delete(wait);
       }
     };
 
@@ -516,31 +598,12 @@ export function createChatStore(taskId: string) {
       promptWait?.abort();
       const wait = new AbortController();
       promptWait = wait;
+      // A send from a stale idle view may also be queued. Keep it off the
+      // visible queue unless Pi reports it there.
+      directCandidate = { id: userMessageId, kind: "followUp", text: message };
       const activityAtSend = promptActivityRevision;
       try {
-        const res = await client.request<InputReceipt>({
-          type: "prompt",
-          id: requestId,
-          message,
-          ...(images.length ? { images } : {}),
-          streamingBehavior: "followUp",
-        }, 15_000, {
-          signal: wait.signal,
-          onTimeout: (error) => {
-            // Keep the turn, Stop button, and response correlation alive. No
-            // ACK does not prove failure; preflight can itself make AI calls.
-            // Visible activity/input already explains why Pi is still busy.
-            if (!get().streaming || get().waiting || promptActivityRevision !== activityAtSend) return;
-            useExtUi.getState().pushToast(
-              t("agent.piPromptAckDelayed", {
-                id: error.requestId,
-                seconds: String(Math.ceil((error.timeoutMs ?? 0) / 1000)),
-              }),
-              "warning",
-              6000
-            );
-          },
-        });
+        const res = await requestPrompt(requestId, message, images, "followUp", wait.signal, activityAtSend);
         if (wait.signal.aborted) return;
         promptRequestIds.delete(userMessageId);
         // A NACK here is a refusal, not a failed run: pi throws only from the
@@ -555,9 +618,14 @@ export function createChatStore(taskId: string) {
           // A command can separately start another run. Never settle that run here.
           set({ streaming: false, waiting: false });
         } else if (res.data?.disposition === "queued" && get().streaming) {
-          set((s) => s.queue.some((q) => q.kind === "followUp" && q.text === message) ? {} : {
-            queue: [...s.queue, { id: qid(), kind: "followUp" as const, text: message }],
-          });
+          const candidate = directCandidate;
+          if (candidate) {
+            set((s) => ({
+              queue: [...s.queue, candidate],
+              messages: s.messages.map((m) => m.id === userMessageId
+                ? { ...m, delivery: "followUp" as const, deliveryStatus: "pending" as const } : m),
+            }));
+          }
         }
       } catch (error) {
         if (wait.signal.aborted) return;
@@ -572,7 +640,10 @@ export function createChatStore(taskId: string) {
         reflectRequestFailure(error);
         endFocusedRun();
       } finally {
-        if (promptWait === wait) promptWait = undefined;
+        if (promptWait === wait) {
+          promptWait = undefined;
+          directCandidate = undefined;
+        }
       }
     };
 
@@ -598,8 +669,63 @@ export function createChatStore(taskId: string) {
       }
     };
 
+    // This request belongs to the task, but never enters Pi's prompt or control queue.
+    const runImage = async (request: ImageGenerationRequest, retryAt?: number) => {
+      const state = get();
+      if (state.streaming || state.stopping || imageRun || !request.prompt.trim()) return;
+      const { prompt, images, ...options } = request;
+      const controller = new AbortController();
+      imageRun = controller;
+      const user: ChatMessage = retryAt === undefined ? {
+        id: nid(), role: "user", text: prompt, thinking: "", tools: [], streaming: false,
+        imageGeneration: options, ...(images.length ? { images } : {}),
+      } : state.messages[retryAt];
+      const started = Date.now();
+      const id = nid();
+      const assistant: ChatMessage = {
+        id, role: "assistant", text: "", thinking: "", streaming: true, imageGeneration: options,
+        tools: [{ id: `image-${id}`, name: t("agent.draw"), status: "running", at: started }],
+      };
+      const finish = (result: Partial<ChatMessage>, media?: ReturnType<typeof toolMedia>) => {
+        if (controller !== imageRun) return;
+        imageRun = undefined;
+        set((s) => ({
+          generatingImage: false,
+          streaming: false,
+          messages: s.messages.map((m) => m.id === id ? {
+            ...m, ...result, streaming: false,
+            tools: [{ ...assistant.tools[0], status: media ? "done" : "error", ...media }],
+          } : m),
+        }));
+      };
+      controller.signal.addEventListener("abort", () => {
+        finish({ isError: true, errorText: imageGenerationError("cancelled") });
+      }, { once: true });
+      set({
+        generatingImage: true, streaming: true,
+        messages: [...state.messages.slice(0, retryAt), user, assistant],
+        activeRetries: dropLoadingRetries(state.activeRetries),
+      });
+      try {
+        if (controller.signal.aborted) return;
+        const port = getPort("piConfiguration");
+        if (!port.generateImage || getChatRecoveryTarget(taskId)?.executionBinding?.kind === "ssh") {
+          throw new Error("unavailable");
+        }
+        const urls = await port.generateImage(request, controller.signal);
+        if (controller !== imageRun) return;
+        const media = toolMedia({ content: urls.map(dataUrlToPiImage) }, Date.now() - started);
+        if (!media.images?.length) throw new Error(urls.length ? "invalidImage" : "noImages");
+        finish({}, media);
+      } catch (error) {
+        finish({ isError: true, errorText: imageGenerationError(error) });
+      }
+    };
+
     return {
       messages: [],
+      generatingImage: false,
+      generateImage: (request) => runImage(request),
       streaming: false,
       initialized: false,
       waiting: false,
@@ -611,7 +737,8 @@ export function createChatStore(taskId: string) {
 
       dispose: () => {
         lifecycle++;
-        promptWait?.abort();
+        discardImage();
+        cancelPromptWaits();
         unsubscribeExtUi?.();
         unsubscribeExtUi = undefined;
       },
@@ -641,24 +768,21 @@ export function createChatStore(taskId: string) {
         const ensureAssistant = () => {
           promptActivityRevision += 1;
           set((s) => {
-            const last = s.messages[s.messages.length - 1];
+            // A pending user bubble may now be the last row. The active
+            // assistant still owns all deltas and the final block snapshot.
+            let at = s.messages.length - 1;
+            while (at >= 0 && s.messages[at].delivery) at--;
+            const last = s.messages[at];
             if (last?.role === "assistant" && last.streaming) {
               return s.streaming ? {} : { streaming: true };
             }
-            return {
-              streaming: true,
-              messages: [
-                ...s.messages,
-                {
-                  id: nid(),
-                  role: "assistant" as const,
-                  text: "",
-                  thinking: "",
-                  tools: [],
-                  streaming: true,
-                },
-              ],
-            };
+            const messages = [...s.messages];
+            let insert = messages.length;
+            while (insert > 0 && messages[insert - 1].deliveryStatus === "pending") insert--;
+            messages.splice(insert, 0, {
+              id: nid(), role: "assistant", text: "", thinking: "", tools: [], streaming: true,
+            });
+            return { streaming: true, messages };
           });
         };
 
@@ -669,7 +793,17 @@ export function createChatStore(taskId: string) {
           activeRunHadOutput = false;
           set({ streaming: true });
         });
-        client.on("message_start", () => {
+        client.on("message_start", (e) => {
+          if (e.type !== "message_start") return;
+          const role = (e.message as { role?: string } | undefined)?.role;
+          // A real user message starts a new response boundary. Merely typing
+          // a queued message (or running a local extension command) does not.
+          if (role === "user") {
+            set((s) => ({ messages: patchLastAssistant(s.messages, (m) =>
+              m.streaming ? { ...m, streaming: false } : m) }));
+            return;
+          }
+          if (role && role !== "assistant") return;
           replyReady = false;
           ensureAssistant();
         });
@@ -688,8 +822,14 @@ export function createChatStore(taskId: string) {
         });
 
         client.onExit((code, exit) => {
+          if (imageRun) return;
           lifecycle++;
-          set({ stopping: false });
+          cancelPromptWaits();
+          set((s) => ({
+            stopping: false,
+            queue: [],
+            messages: finishQueued(s.messages, s.queue, "unknown"),
+          }));
           const s = get();
           if (!s.streaming) return; // not mid-run: a normal exit, ignore
           // Read once, before any await: the same target decides the message and
@@ -851,6 +991,8 @@ export function createChatStore(taskId: string) {
 
         client.on("message_end", (e: PiEvent) => {
           if (e.type !== "message_end") return;
+          const role = (e.message as { role?: string } | undefined)?.role;
+          if (role && role !== "assistant" && role !== "toolResult") return;
           const providerError = assistantMessageError(e.message);
           if (providerError) {
             activeRunHadOutput = true;
@@ -912,6 +1054,7 @@ export function createChatStore(taskId: string) {
         });
 
         client.on("agent_settled", (e) => {
+          if (imageRun) return;
           const aborted = e.type === "agent_settled" && e.aborted;
           const { streaming, stopping, messages } = get();
           const finished = !aborted && !stopping && streaming;
@@ -924,20 +1067,21 @@ export function createChatStore(taskId: string) {
             const common = {
               streaming: false,
               waiting: false,
-              queue: aborted || s.stopping ? s.queue : [],
+              queue: [],
               // Same for a retry pi never closed with `auto_retry_end`: the turn is
               // over, so the row must not keep spinning with a live Stop button.
               activeRetries: dropLoadingRetries(s.activeRetries),
             };
+            const messages = finishQueued(s.messages, s.queue, "unknown");
             if (emptyTerminal) {
               return {
                 ...common,
-                ...appendAssistantError(t("agent.emptyResponse"))(s),
+                ...appendAssistantError(t("agent.emptyResponse"))({ ...s, messages }),
               };
             }
             return {
               ...common,
-              messages: s.messages.map((m) => ({ ...m, streaming: false })),
+              messages: messages.map((m) => ({ ...m, streaming: false })),
             };
           });
           activeRunStarted = false;
@@ -961,7 +1105,21 @@ export function createChatStore(taskId: string) {
 
         client.on("queue_update", (e: PiEvent) => {
           if (e.type !== "queue_update") return;
-          set((s) => ({ queue: reconcileQueue(s.queue, e.steering, e.followUp) }));
+          set((s) => {
+            const candidate = directCandidate;
+            const queue = reconcileQueue(s.queue, qid, e.steering, e.followUp, candidate);
+            let messages = s.messages;
+            if (candidate && queue.some((q) => q.id === candidate.id)) {
+              directCandidate = undefined;
+              messages = messages.map((m) => m.id === candidate.id
+                ? { ...m, delivery: "followUp", deliveryStatus: "pending" } : m);
+            }
+            const pending = new Set(queue.map((q) => q.id));
+            const removed = s.queue.filter((q) => !pending.has(q.id));
+            // clear_queue publishes an empty snapshot before returning the
+            // actual withdrawn messages. Only the receipt proves withdrawal.
+            return { queue, messages: finishQueued(messages, removed, s.stopping ? "unknown" : "delivered") };
+          });
         });
 
         /* Waiting on the user: an extension asked for approval/input mid-turn —
@@ -1077,7 +1235,7 @@ export function createChatStore(taskId: string) {
           // The retry banner disappears after five seconds. A terminal provider
           // failure must also live in the transcript, otherwise the user loses the
           // upstream error as soon as that transient status row is gone.
-          if (!e.success && get().streaming) {
+          if (!e.success && get().streaming && !imageRun) {
             set(appendAssistantError(t("retry.exhausted"), finalError));
             endFocusedRun();
           }
@@ -1085,17 +1243,14 @@ export function createChatStore(taskId: string) {
       },
 
       send: async (text, images) => {
-        if (get().stopping) return;
+        if (get().stopping || get().generatingImage) return;
         const trimmed = text.trim();
         const piImages = (images ?? [])
           .map(dataUrlToPiImage)
           .filter((x): x is PiImage => x !== null);
         if (!trimmed && piImages.length === 0) return;
 
-        // A turn is already in flight: pi rejects a second `prompt` with an error.
-        // Route through `steer` so palette / zen-mode sends (which call `send`
-        // directly) can't double-prompt pi — the composer already does this routing
-        // before calling `send`.
+        // Palette and zen-mode sends default to steering a live turn.
         if (get().streaming) {
           return deliverMidTurn("steer", trimmed, images);
         }
@@ -1169,6 +1324,9 @@ export function createChatStore(taskId: string) {
         if (at === -1) return;
 
         const source = s.messages[at];
+        if (source.imageGeneration) {
+          return runImage({ ...source.imageGeneration, prompt: source.text, images: source.images ?? [] }, at);
+        }
         const trimmed = source.text.trim();
         const piImages = (source.images ?? [])
           .map(dataUrlToPiImage)
@@ -1197,20 +1355,29 @@ export function createChatStore(taskId: string) {
       followUp: (text, images) => deliverMidTurn("followUp", text, images),
 
       abort: async () => {
+        if (imageRun) {
+          imageRun.abort();
+          return;
+        }
         const s = get();
         if (s.stopping) return;
         const generation = lifecycle;
         set({ stopping: true });
-        promptWait?.abort();
+        cancelPromptWaits();
         // Do not wait indefinitely on an old CLI, or abort a different session after a switch.
         try {
           const result = await client.request<{ steering?: unknown[]; followUp?: unknown[] }>({ type: "clear_queue" }, 2000);
           if (generation !== lifecycle) return;
           if (!result.success) throw new Error(result.error || t("agent.taskFailed"));
-          const returned = [result.data?.steering, result.data?.followUp]
-            .flatMap((items) => Array.isArray(items) ? items.map(queueItemText) : []).filter(Boolean);
-          set((st) => ({ queue: st.queue.filter((q) => !s.queue.includes(q)),
-            withdrawn: [st.withdrawn, ...returned].filter(Boolean).join("\n\n") }));
+          const { steering, followUp } = result.data ?? {};
+          const returned = reconcileQueue(s.queue, qid,
+            Array.isArray(steering) ? steering : [], Array.isArray(followUp) ? followUp : []
+          ).filter((q) => !q.unconfirmed);
+          set((st) => ({
+            queue: [],
+            messages: finishQueued(finishQueued(st.messages, s.queue, "unknown"), returned, "withdrawn"),
+            withdrawn: [st.withdrawn, ...returned.map((q) => q.text)].filter((text) => text.trim()).join("\n\n"),
+          }));
         } catch (error) {
           if (generation !== lifecycle) return;
           useExtUi.getState().pushToast(t("rpc.commandFailed", { command: "clear_queue", error: String(error) }), "warning", 6000);
@@ -1233,21 +1400,24 @@ export function createChatStore(taskId: string) {
           stopping: false,
           streaming: false,
           waiting: false,
+          queue: [],
           activeRetries: dropLoadingRetries(st.activeRetries),
-          messages: st.messages.map((m) => ({ ...m, streaming: false })),
+          messages: finishQueued(st.messages, st.queue, "unknown").map((m) => ({ ...m, streaming: false })),
         }));
       },
 
       clear: () => {
         lifecycle++;
-        promptWait?.abort();
+        discardImage();
+        cancelPromptWaits();
         promptRequestIds.clear();
-        set({ messages: [], streaming: false, stopping: false, withdrawn: "", waiting: false, queue: [] });
+        set({ messages: [], streaming: false, generatingImage: false, stopping: false, withdrawn: "", waiting: false, queue: [] });
       },
 
       load: (messages) => {
         lifecycle++;
-        promptWait?.abort();
+        discardImage();
+        cancelPromptWaits();
         promptRequestIds.clear();
         // continue the id sequence past loaded ids so new messages never collide
         for (const m of messages) {
@@ -1256,21 +1426,24 @@ export function createChatStore(taskId: string) {
         }
         set({
           streaming: false,
+          generatingImage: false,
           stopping: false, withdrawn: "",
           waiting: false,
           queue: [],
           messages: messages.map((m) => ({
             ...m,
             streaming: false,
+            ...(m.deliveryStatus === "pending" ? { deliveryStatus: "unknown" as const } : {}),
+            ...(m.imageGeneration && m.streaming ? { isError: true, errorText: imageGenerationError("cancelled") } : {}),
             tools: (m.tools ?? []).map((t) =>
-              t.status === "running" ? { ...t, status: "done" as const } : t
+              t.status === "running" ? { ...t, status: m.imageGeneration ? "error" as const : "done" as const } : t
             ),
           })),
         });
       },
 
       clearQueue: () => {
-        set({ queue: [] });
+        set((s) => ({ queue: [], messages: finishQueued(s.messages, s.queue, "unknown") }));
       },
 
       addRetry: (id, state) => {

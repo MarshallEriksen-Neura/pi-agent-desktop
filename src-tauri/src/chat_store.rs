@@ -4,7 +4,9 @@
 //! frontend owns the schema; Rust only indexes metadata for the session list.
 
 use crate::remote_profiles::ExecutionBinding;
-use pi_backend_core::chat_store::{configure_and_migrate, validate_session_payload};
+use pi_backend_core::chat_store::{
+    configure_and_migrate, validate_local_session_payload, validate_session_payload,
+};
 use pi_backend_core::session_files::{SessionRestoreOutcome, SessionTrashOutcome};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -132,7 +134,7 @@ pub struct ChatSessionSave {
     pub authority_session_id: Option<String>,
     #[serde(default = "cache_source")]
     pub source: String,
-    /// serialized ChatMessage[] — opaque to Rust
+    /// Serialized ChatMessage[]. Only oversized local saves project image metadata.
     pub messages: String,
     pub created_at: i64,
     #[serde(default)]
@@ -319,6 +321,123 @@ pub fn chat_session_load(
     })
 }
 
+// Read oversized transcripts one borrowed item at a time. In particular, never
+// build a second tree of all the strings or a Vec for untrusted array lengths.
+fn visit_array<'de, D, T, F>(de: D, visit: F) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+    F: FnMut(T),
+{
+    struct Items<T, F>(F, std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, F: FnMut(T)> serde::de::Visitor<'de> for Items<T, F> {
+        type Value = ();
+        fn expecting(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fmt.write_str("an array")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+            while let Some(item) = seq.next_element()? {
+                (self.0)(item);
+            }
+            Ok(())
+        }
+    }
+    de.deserialize_seq(Items(visit, std::marker::PhantomData))
+}
+
+#[derive(Deserialize)]
+struct ImageOptions<'a> {
+    provider: &'a str,
+    model: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ImageTurn<'a> {
+    id: &'a str,
+    role: &'a str,
+    #[serde(borrow, rename = "imageGeneration")]
+    generation: Option<ImageOptions<'a>>,
+    #[serde(default, borrow, deserialize_with = "image_list")]
+    images: Vec<&'a str>,
+    #[serde(default, borrow, deserialize_with = "single_tool")]
+    tools: Option<ImageTool<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ImageTool<'a> {
+    id: &'a str,
+    status: &'a str,
+    #[serde(default, borrow, deserialize_with = "image_list")]
+    images: Vec<&'a str>,
+}
+
+fn image_list<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<&'de str>, D::Error> {
+    let mut images = Vec::new();
+    visit_array(de, |image: &'de str| {
+        if images.len() <= 8 {
+            images.push(image);
+        }
+    })?;
+    if images.len() > 8 {
+        images.clear();
+    }
+    Ok(images)
+}
+
+fn single_tool<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<ImageTool<'de>>, D::Error> {
+    let mut tool = None;
+    let mut count = 0;
+    visit_array(de, |item| {
+        count += 1;
+        tool = Some(item);
+    })?;
+    Ok(if count == 1 { tool } else { None })
+}
+
+fn direct_image_bytes(messages: &str) -> usize {
+    let mut bytes = 0;
+    let mut de = serde_json::Deserializer::from_str(messages);
+    let result = visit_array(&mut de, |message: ImageTurn<'_>| {
+        let Some(options) = message.generation else {
+            return;
+        };
+        if options.provider.trim().is_empty() || options.model.trim().is_empty() {
+            return;
+        }
+        let images = match (message.role, message.tools) {
+            ("user", _) => message.images,
+            ("assistant", Some(tool))
+                if tool.status == "done" && tool.id.strip_prefix("image-") == Some(message.id) =>
+            {
+                tool.images
+            }
+            _ => return,
+        };
+        for image in images {
+            if crate::pi_settings::tool_image_bytes(image).is_ok() {
+                // Count only base64 content. JSON syntax and metadata remain charged.
+                bytes += image.split_once(',').map_or(0, |(_, data)| data.len());
+            }
+        }
+    });
+    if result.is_ok() && de.end().is_ok() {
+        bytes
+    } else {
+        0
+    }
+}
+
+fn validate_chat_save(target_key: &str, session: &ChatSessionSave) -> Result<(), String> {
+    if target_key == "local" && matches!(&session.execution_binding, ExecutionBinding::Local { target_id } if target_id == "local") {
+        validate_local_session_payload(&session.name, &session.preview, &session.messages, direct_image_bytes)
+    } else {
+        validate_session_payload(&session.name, &session.preview, &session.messages)
+    }
+    .map_err(|error| error.to_string())
+}
+
 /// Upsert — `updated_at` is stamped server-side so ordering survives clock weirdness.
 #[tauri::command]
 pub fn chat_session_save(
@@ -326,8 +445,7 @@ pub fn chat_session_save(
     target_key: String,
     session: ChatSessionSave,
 ) -> Result<(), String> {
-    validate_session_payload(&session.name, &session.preview, &session.messages)
-        .map_err(|error| error.to_string())?;
+    validate_chat_save(&target_key, &session)?;
     let key = crate::projects::project_key(&session.project_root);
     let execution_binding = serde_json::to_string(&session.execution_binding)
         .map_err(|error| format!("serialize execution binding: {error}"))?;
@@ -823,6 +941,51 @@ pub fn chat_session_trash_purge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_direct_image_bytes_receive_extra_storage() {
+        use pi_backend_core::chat_store::MAX_SESSION_MESSAGES_BYTES;
+        let mut session: ChatSessionSave =
+            serde_json::from_str(r#"{"id":"s","name":"","messages":"[]","createdAt":1}"#).unwrap();
+        let data = format!("iVBORw0KGgoA{}", "A".repeat(MAX_SESSION_MESSAGES_BYTES / 2));
+        session.messages = format!(
+            r#"[
+            {{"id":"chat","role":"assistant","tools":[{{"id":"other","status":"done"}}]}},
+            {{"id":"u","role":"user","imageGeneration":{{"provider":"p","model":"m"}},"images":["data:image/png;base64,{data}"]}},
+            {{"id":"a","role":"assistant","imageGeneration":{{"provider":"p","model":"m"}},"tools":[{{"id":"image-a","status":"done","images":["data:image/png;base64,{data}"]}}]}}
+        ]"#
+        );
+        assert_eq!(direct_image_bytes(&session.messages), 2 * data.len());
+        assert!(validate_chat_save("local", &session).is_ok());
+        assert!(validate_chat_save("ssh:host", &session).is_err());
+        session.execution_binding = serde_json::from_str(
+            r#"{"kind":"ssh","profileId":"p","profileRevision":1,"hostAlias":"host","remoteCwd":"/","launcherProtocolVersion":1}"#,
+        ).unwrap();
+        assert!(validate_chat_save("local", &session).is_err());
+        session.execution_binding = local_execution_binding();
+        session.messages = session.messages.replace("imageGeneration", "other");
+        assert!(validate_chat_save("local", &session).is_err());
+        session.messages = format!(
+            r#"[{{"id":"u","role":"user","imageGeneration":{{"provider":"p","model":"m"}},"images":["data:image/png;base64,iVBORw0KGgo="],"text":"{}"}}]"#,
+            "x".repeat(MAX_SESSION_MESSAGES_BYTES)
+        );
+        assert!(validate_chat_save("local", &session).is_err());
+    }
+
+    #[test]
+    fn invalid_image_turns_do_not_discount_non_image_content() {
+        let message = r#"[{"id":"a","role":"assistant","imageGeneration":{"provider":"p","model":"m"},"tools":[{"id":"image-a","status":"done","images":["data:image/png;base64,iVBORw0KGgo="]}]}]"#;
+        assert_eq!(direct_image_bytes(message), 12);
+        for invalid in [
+            message.replace("image-a", "image-b"),
+            message.replace("done", "running"),
+            message.replace("image/png", "image/gif"),
+            message.replace("imageGeneration", "other"),
+            format!("{message} trailing"),
+        ] {
+            assert_eq!(direct_image_bytes(&invalid), 0);
+        }
+    }
 
     fn restore_fixture() -> (Connection, RecycleRecord) {
         let mut conn = Connection::open_in_memory().expect("in-memory database");

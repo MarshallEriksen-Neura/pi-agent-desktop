@@ -25,6 +25,7 @@ import { composerBus } from "@/lib/composer-bus";
 import { formatSendShortcut, matchSendIntent } from "@/lib/composer-shortcut";
 
 interface ComposerInputProps {
+  generatingImage?: boolean;
   imageComposer?: ReturnType<typeof useImageComposer>;
   stopping?: boolean;
   draft: string;
@@ -65,6 +66,7 @@ interface ComposerInputProps {
  */
 export function ComposerInput({
   imageComposer,
+  generatingImage,
   stopping = false,
   draft,
   setDraft,
@@ -99,7 +101,9 @@ export function ComposerInput({
   const queuedCount = queue.filter((q) => q.kind === "followUp").length;
   const showLongEditor = Boolean(draft.trim()) && (isLongText(draft) || textareaOverflowing);
   const hasLongTextDraft = Boolean(longTextDraft?.trim());
-  const canSend = !readOnly && !imageComposer?.blocked && Boolean(draft.trim() || hasLongTextDraft || attachments.length > 0);
+  const directImage = imageComposer?.active && !imageComposer.remote;
+  const canSend = !readOnly && !stopping && !generatingImage && !imageComposer?.blocked && !(directImage && busy)
+    && Boolean(draft.trim() || hasLongTextDraft || (!directImage && attachments.length > 0));
   const documentStats = longTextDraft !== null ? longTextStats(longTextDraft) : null;
 
   /* ── @-mention completion ──────────────────────────────────────────────────
@@ -298,8 +302,7 @@ export function ComposerInput({
         onSelect={pickMention}
       />
 
-      {/* Pending-with-pi chip. Informational on purpose: the RPC protocol has no
-          un-queue command, so the only way to drop these is Stop (abort). */}
+      {/* Stop clears both pending lanes together before aborting the run. */}
       {queue.length > 0 && (
         <motion.div
           initial={{ opacity: 0, y: -8 }}
@@ -517,7 +520,7 @@ export function ComposerInput({
           onSelect={syncCaret}
           onPaste={onPaste}
           placeholder={
-            streaming
+            generatingImage ? t("agent.drawWorking") : streaming
               ? t(delivery === "steer" ? "agent.composerSteer" : "agent.composerQueue")
               : busy
                 ? t("agent.composerBusy")
@@ -610,7 +613,7 @@ export function ComposerInput({
           {streaming || retrying ? (
             <motion.button
               onClick={onAbort}
-              disabled={readOnly}
+              disabled={readOnly || stopping}
               whileTap={{ scale: 0.9 }}
               title={t("agent.stop")}
               style={{
@@ -696,9 +699,9 @@ export function ComposerInput({
               <ModelPicker compact />
               <ThinkingPicker compact />
             </>}
-            {imageComposer && <ImageGenerationControls composer={imageComposer} disabled={readOnly || stopping} />}
+            {imageComposer && <ImageGenerationControls composer={imageComposer} disabled={readOnly || stopping || !!generatingImage} />}
           </div>
-          {streaming ? (
+          {streaming && !generatingImage ? (
             <div
               title={t("composer.deliveryHint")}
               style={{

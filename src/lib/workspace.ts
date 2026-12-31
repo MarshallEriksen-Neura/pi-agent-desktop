@@ -2,6 +2,7 @@
 
 import { create } from "zustand";
 import { isImageFile } from "./image-files";
+import { t } from "./i18n";
 import { useUI } from "./store";
 import { useFileIndex } from "./file-index";
 import { getBackendKind, getPort } from "./backend/composition/container";
@@ -131,7 +132,7 @@ interface WorkspaceStore {
   createFile: (dirPath: string, name: string) => Promise<void>;
   /** Create a new directory. */
   createDir: (dirPath: string, name: string) => Promise<void>;
-  /** Delete a file or directory (recursive). */
+  /** Delete a confirmed tree entry. SSH directories must be empty. */
   deleteEntry: (path: string, isDir: boolean) => Promise<void>;
   /** Rename a file or directory in place. */
   renameEntry: (oldPath: string, newName: string) => Promise<void>;
@@ -153,6 +154,54 @@ let workspaceRevision = 0;
 export function workspaceReadGuard() {
   const revision = workspaceRevision;
   return () => revision === workspaceRevision;
+}
+
+async function createEntry(dirPath: string, name: string, kind: "file" | "dir") {
+  const { mock, root, targetId, refreshDir } = useWorkspace.getState();
+  if (mock) return;
+  const current = workspaceReadGuard();
+  const path = dirPath.endsWith("/") ? dirPath + name : `${dirPath}/${name}`;
+  const set = useWorkspace.setState;
+  try {
+    const port = workspaceFsFor(targetId);
+    let hash: string | undefined;
+    if (supportsHashedWrites(port)) {
+      // Only create a child of the selected remote directory. A stale selection
+      // can still refer to the previous project after a workspace switch.
+      const inProject = root && (
+        dirPath === root || dirPath.startsWith(root.endsWith("/") ? root : root + "/")
+      );
+      const validName = name && name !== "." && name !== ".." && !name.includes("/");
+      if (!inProject || dirPath.split("/").includes("..") || !validName) {
+        set({ loadError: t("ctx.invalidCreatePath") });
+        return;
+      }
+      if (kind === "file") hash = (await port.createFileHashed(path)).hash;
+      else await port.createDirHashed(path);
+    } else if (kind === "file") {
+      await port.createFile(path);
+    } else {
+      await port.createDir(path);
+    }
+    if (!current()) return;
+    await refreshDir(dirPath);
+    if (!current()) return;
+    useFileIndex.getState().invalidate();
+    if (kind === "dir") {
+      set({ loadError: null });
+      return;
+    }
+    // The first save must match the newly created empty file, not assert absence.
+    set((s) => ({
+      docs: { ...s.docs, [path]: "" },
+      docHashes: hash === undefined ? s.docHashes : { ...s.docHashes, [path]: hash },
+      conflicts: withoutKey(s.conflicts, path),
+      loadError: null,
+    }));
+    useUI.getState().setActiveFile(path);
+  } catch (e) {
+    if (current()) set({ loadError: e instanceof Error ? e.message : String(e) });
+  }
 }
 
 export const useWorkspace = create<WorkspaceStore>((set, get) => ({
@@ -369,10 +418,13 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
     const open = !expanded[path];
     set({ expanded: { ...expanded, [path]: open } });
     if (open && !entries[path]) {
+      const current = workspaceReadGuard();
       try {
         const children = await fs().listDir(path);
+        if (!current()) return;
         set((s) => ({ entries: { ...s.entries, [path]: children } }));
       } catch (e) {
+        if (!current()) return;
         set({ loadError: e instanceof Error ? e.message : String(e) });
       }
     }
@@ -519,72 +571,61 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
     }
   },
 
-  createFile: async (dirPath, name) => {
-    if (get().mock) return;
-    const path = `${dirPath}/${name}`;
-    try {
-      await fs().createFile(path);
-      await get().refreshDir(dirPath);
-      // The mention index is a snapshot of the tree, so anything that adds, removes
-      // or moves a path makes it stale. Invalidated rather than patched: keeping a
-      // second copy correct means getting every case right (a renamed directory
-      // moves every path beneath it), and the walk is authoritative and cheap.
-      useFileIndex.getState().invalidate();
-      // open the new empty file in the editor
-      set((s) => ({ docs: { ...s.docs, [path]: "" } }));
-      useUI.getState().setActiveFile(path);
-    } catch (e) {
-      set({ loadError: e instanceof Error ? e.message : String(e) });
-    }
-  },
-
-  createDir: async (dirPath, name) => {
-    if (get().mock) return;
-    const path = `${dirPath}/${name}`;
-    try {
-      await fs().createDir(path);
-      await get().refreshDir(dirPath);
-      useFileIndex.getState().invalidate();
-    } catch (e) {
-      set({ loadError: e instanceof Error ? e.message : String(e) });
-    }
-  },
+  createFile: (dirPath, name) => createEntry(dirPath, name, "file"),
+  createDir: (dirPath, name) => createEntry(dirPath, name, "dir"),
 
   deleteEntry: async (path, isDir) => {
-    if (get().mock) return;
+    const { mock, switching, root, entries, docHashes } = get();
+    if (mock || switching || !root) return;
+    const current = workspaceReadGuard();
+    const parent = path.slice(0, path.lastIndexOf("/") + 1);
+    const dir = parent === root || parent === "/" ? parent : parent.slice(0, -1);
+    const listed = entries[dir]?.some((entry) => entry.path === path && entry.isDir === isDir);
+    if (!listed || path === root || !path.startsWith(root.endsWith("/") ? root : root + "/") ||
+        path.split("/").some((part) => part === ".." || part === ".")) {
+      set({ loadError: t("ctx.deleteStale") });
+      return;
+    }
     try {
-      await fs().deleteEntry(path);
+      const port = fs();
+      if (supportsHashedWrites(port)) {
+        // Keep the version the user opened. Only unopened files need a read.
+        const hash = isDir ? null : docHashes[path] ?? (await port.readFileHashed(path)).hash;
+        if (!current() || get().switching) return;
+        await port.deleteEntryHashed(path, hash);
+      } else {
+        await port.deleteEntry(path);
+      }
+      if (!current()) return;
       useFileIndex.getState().invalidate();
-      // remove from docs cache
-      set((s) => {
-        const docs = { ...s.docs };
-        const entries = { ...s.entries };
-        const expanded = { ...s.expanded };
-        if (isDir) {
-          // purge all cached children under this path
-          for (const key of Object.keys(docs)) {
-            if (key.startsWith(path + "/") || key === path) delete docs[key];
-          }
-          for (const key of Object.keys(entries)) {
-            if (key.startsWith(path + "/") || key === path) delete entries[key];
-          }
-          for (const key of Object.keys(expanded)) {
-            if (key.startsWith(path + "/") || key === path) delete expanded[key];
-          }
-        } else {
-          delete docs[path];
+      const removed = (key: string) => key === path || (isDir && key.startsWith(path + "/"));
+      const prune = <T,>(record: Record<string, T>) => {
+        const next = { ...record };
+        for (const key of Object.keys(next)) {
+          if (removed(key)) delete next[key];
         }
-        return { docs, entries, expanded };
+        return next;
+      };
+      set((s) => {
+        const entries = prune(s.entries);
+        if (entries[dir]) entries[dir] = entries[dir].filter((entry) => entry.path !== path);
+        return {
+          entries, expanded: prune(s.expanded), docs: prune(s.docs),
+          docHashes: prune(s.docHashes), conflicts: prune(s.conflicts), loadError: null,
+        };
       });
-      // if this was the active file, deselect it
-      if (useUI.getState().activeFile === path) {
+      if (removed(useUI.getState().activeFile)) {
         useUI.getState().setActiveFile("");
       }
-      // re-list the parent so it reflects the deletion
-      const parent = path.substring(0, path.lastIndexOf("/"));
-      if (parent) await get().refreshDir(parent);
+      await get().refreshDir(dir);
     } catch (e) {
-      set({ loadError: e instanceof Error ? e.message : String(e) });
+      if (!current()) return;
+      const code = e && typeof e === "object" && "code" in e ? e.code : undefined;
+      const loadError = isRemoteWorkspaceConflict(e) ? t("ctx.deleteStale")
+        : code === "workspaceDirectoryNotEmpty" ? t("ctx.deleteNotEmpty")
+        : code === "workspaceTooLarge" ? t("ctx.deleteTooLarge")
+        : e instanceof Error ? e.message : String(e);
+      set({ loadError });
     }
   },
 
