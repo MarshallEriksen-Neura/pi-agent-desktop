@@ -1,6 +1,12 @@
-import { useCallback, useLayoutEffect, useRef } from "react";
+import { useCallback, useRef } from "react";
 
 const PRECISION_GAP_MS = 160;
+
+// A native thumb shrinks to the browser minimum on long transcripts. Grow its
+// grab area with the number of loaded rows, independent of virtual height guesses.
+export function chatThumbHeight(count: number) {
+  return Math.round(32 + 20 * Math.log2(1 + count / 16));
+}
 
 function hasNestedScroller(target: EventTarget | null, transcript: HTMLElement) {
   for (let el = target instanceof Element ? target : null; el && el !== transcript; el = el.parentElement) {
@@ -11,91 +17,51 @@ function hasNestedScroller(target: EventTarget | null, transcript: HTMLElement) 
   return false;
 }
 
-function attachWheel(node: HTMLElement, content: HTMLElement | null) {
-  let height = 0;
-  let boost = 0;
+function attachWheel(node: HTMLElement) {
   let precisionUntil = 0;
-  // Kept as a stable boundary for prompt/session transitions. Each wheel step
-  // is applied synchronously, so there is no animation queue to cancel.
-  function stop() {}
-
-  function updateHeight(total: number) {
-    // Prefer the scroller's current layout height. Virtuoso may publish its
-    // virtual total one render before its spacer has been committed, and using
-    // that transient value for a pending animation is what used to overshoot
-    // the rendered range.
-    const currentTotal = Math.max(total, node.scrollHeight);
-    const screens = height ? currentTotal / height : 0;
-    boost = screens > 3 ? Math.min(3, 0.65 * Math.log2(screens / 3)) : 0;
-  }
-
-  // Virtuoso reports its virtual height. The plain remote transcript has a
-  // real content wrapper whose size also changes when images finish loading.
-  function measure() {
-    height = node.clientHeight;
-    updateHeight(node.scrollHeight);
-  }
-  const observer = new ResizeObserver(measure);
-  observer.observe(node);
-  if (content) observer.observe(content);
-  measure();
 
   function onWheel(event: WheelEvent) {
     const mode = event.deltaMode;
-    if (!boost || !event.cancelable || event.defaultPrevented || event.ctrlKey ||
+    if (!event.cancelable || event.defaultPrevented || event.ctrlKey ||
         event.metaKey || event.altKey || event.shiftKey || !event.deltaY ||
-        mode === WheelEvent.DOM_DELTA_PAGE) return stop();
+        mode === WheelEvent.DOM_DELTA_PAGE) return;
 
-    // WheelEvent has no device type. Keep a fine/diagonal gesture native even
-    // when its momentum produces larger deltas later in the same gesture.
+    // Keep a fine/diagonal gesture native even during its momentum phase.
     const now = performance.now();
     const pixels = mode === WheelEvent.DOM_DELTA_PIXEL;
     if (event.deltaX || (pixels && (Math.abs(event.deltaY) <= 40 || now < precisionUntil))) {
       precisionUntil = now + PRECISION_GAP_MS;
-      return stop();
+      return;
     }
-    if (hasNestedScroller(event.target, node)) return stop();
+    if (hasNestedScroller(event.target, node)) return;
 
+    // Only the committed scroll range can be navigated. A restored transcript's
+    // virtual estimate may still belong to a different set of messages.
+    const height = node.clientHeight;
+    const total = node.scrollHeight;
+    if (!height || total <= 3 * height) return;
+    const boost = Math.min(6, 0.65 * Math.log2(total / height / 3));
     const delta = pixels ? event.deltaY : event.deltaY * (parseFloat(getComputedStyle(node).lineHeight) || 16);
     const weight = pixels ? Math.min(1, (Math.abs(delta) - 40) / 60) : 1;
-    // Keep the jump below the transcript's 600px Virtuoso overscan. This is
-    // deliberately based on layout pixels after the zoom compensation in the
-    // panel, so the guarantee holds at every supported text scale.
-    const step = Math.min(Math.abs(delta) * (1 + boost * weight), height * 0.5, 480);
-    if (step <= Math.abs(delta)) return stop();
+    // Leave some of the previous screen visible, even in very long sessions.
+    const step = Math.min(Math.abs(delta) * (1 + boost * weight), height * 0.8, 800);
+    if (step <= Math.abs(delta)) return;
 
     event.preventDefault();
-    // Apply one bounded native-layout step per wheel event. Queueing an eased
-    // scroll across frames allowed Virtuoso to remeasure a row while the old
-    // target was still pending, producing a blank virtual range. A single
-    // clamped step preserves the long-transcript acceleration and lets
-    // Virtuoso receive a normal scroll event immediately.
-    const max = Math.max(0, node.scrollHeight - node.clientHeight);
-    node.scrollTop = Math.min(max, Math.max(0, node.scrollTop + Math.sign(delta) * step));
+    node.scrollTop = Math.min(total - height, Math.max(0, node.scrollTop + Math.sign(delta) * step));
   }
 
   node.addEventListener("wheel", onWheel, { passive: false });
-  return {
-    stop, updateHeight,
-    detach() {
-      observer.disconnect();
-      node.removeEventListener("wheel", onWheel);
-    },
-  };
+  return () => node.removeEventListener("wheel", onWheel);
 }
 
-/** Both Virtuoso and React call the ref with null when detaching the scroller. */
-export function useChatScroller(sessionId?: string) {
+export function useChatScroller() {
   const scroller = useRef<HTMLElement | null>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const wheel = useRef<ReturnType<typeof attachWheel> | null>(null);
+  const detach = useRef<(() => void) | null>(null);
   const scrollerRef = useCallback((node: HTMLElement | Window | null) => {
-    wheel.current?.detach();
+    detach.current?.();
     scroller.current = node instanceof HTMLElement ? node : null;
-    wheel.current = scroller.current ? attachWheel(scroller.current, contentRef.current) : null;
+    detach.current = scroller.current ? attachWheel(scroller.current) : null;
   }, []);
-  const stopScroll = useCallback(() => wheel.current?.stop(), []);
-  const totalListHeightChanged = useCallback((height: number) => wheel.current?.updateHeight(height), []);
-  useLayoutEffect(stopScroll, [sessionId, stopScroll]);
-  return { scroller, scrollerRef, contentRef, totalListHeightChanged, stopScroll };
+  return { scroller, scrollerRef };
 }

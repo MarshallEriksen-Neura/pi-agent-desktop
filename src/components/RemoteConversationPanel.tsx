@@ -7,7 +7,7 @@ import type { RemoteMessage } from "@pi/remote-control-contracts";
 import { useRemoteConversations } from "@/lib/remote-conversations/store";
 import { useT } from "@/lib/i18n";
 import { AGENT_PANEL_WIDTH_DEFAULT } from "@/lib/store";
-import { useChatScroller } from "@/lib/use-chat-scroller";
+import { chatThumbHeight, useChatScroller } from "@/lib/use-chat-scroller";
 import type { ChatMessage } from "@/lib/pi/chat";
 import { MessageBubble, hasRenderableContent } from "./MessageBubble";
 import { IconButton, SectionLabel } from "./primitives";
@@ -36,7 +36,7 @@ export function RemoteConversationPanel({ width }: { width?: number } = {}) {
   const archive = useRemoteConversations((s) => s.archive);
   const deselect = useRemoteConversations((s) => s.deselect);
   const [draft, setDraft] = useState("");
-  const { scroller: scrollRef, scrollerRef, contentRef, stopScroll } = useChatScroller(selected?.conversationId);
+  const { scroller: scrollRef, scrollerRef } = useChatScroller();
 
   const archived = selected?.status === "archived";
   const canSend = !!selected && !archived && !sending;
@@ -60,7 +60,6 @@ export function RemoteConversationPanel({ width }: { width?: number } = {}) {
     setDraft("");
     void append(prompt).then((ok) => {
       if (!ok) setDraft(prompt); // keep the text so the send can be retried
-      stopScroll();
       scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
     });
   };
@@ -163,8 +162,11 @@ export function RemoteConversationPanel({ width }: { width?: number } = {}) {
 
       {/* transcript — plain scroller, not virtualized: the gateway caps a page
           at 100 messages, well under the count that needs windowing. */}
-      <div ref={scrollerRef} style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "0 12px" }}>
-        <div ref={contentRef} style={{ display: "flow-root" }}>
+      <div ref={scrollerRef} className="chat-transcript" style={{
+        flex: 1, minHeight: 0, overflowY: "auto", padding: "0 12px",
+        "--chat-thumb": `${chatThumbHeight(bubbles.length)}px`,
+      } as React.CSSProperties}>
+        <div style={{ display: "flow-root" }}>
           {!selected && !error && (
             <p style={{ fontSize: 12.5, color: "var(--text-tertiary)", padding: "10px 2px" }}>
               {t("common.loading")}

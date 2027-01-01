@@ -419,6 +419,9 @@ body {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+.chat-transcript::-webkit-scrollbar-thumb:vertical {
+  min-height: min(33%, var(--chat-thumb));
+}
 
 /* ── Interactive rows (hover feedback) ── */
 .pi-row:hover {

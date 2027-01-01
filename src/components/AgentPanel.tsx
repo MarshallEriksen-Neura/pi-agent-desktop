@@ -11,7 +11,8 @@ import {
 import { Spinner } from "@appica/ui-react/spinner";
 import { AGENT_PANEL_WIDTH_DEFAULT, useUI } from "@/lib/store";
 import { useAppearance } from "@/lib/appearance";
-import { useChatScroller } from "@/lib/use-chat-scroller";
+import { chatThumbHeight, useChatScroller } from "@/lib/use-chat-scroller";
+import { estimateMessageHeight, useTranscriptRange } from "@/lib/use-transcript-range";
 import {
   effectiveBindings,
   isMacPlatform,
@@ -73,6 +74,10 @@ import {
 const DESCEND_SPRING = { type: "spring" as const, stiffness: 300, damping: 30 };
 /** Same layout change with the motion removed, for reduced-motion users. */
 const DESCEND_INSTANT = { duration: 0 };
+// Virtuoso rounds each row to a pixel. Let the browser clamp the accumulated
+// rounding difference at the physical bottom when explicitly seeking the end.
+const BOTTOM_THRESHOLD = 48;
+const LAST_MESSAGE = { index: "LAST", align: "end", offset: BOTTOM_THRESHOLD } as const;
 
 /**
  * Right rail — the chat surface.
@@ -126,7 +131,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
   // the scroller and restore it inside the measured rows and footer. Otherwise
   // a tall message can leave an entire viewport of phantom space below it.
   const fontScale = useAppearance((s) => s.fontScale);
-  const { scrollerRef, totalListHeightChanged, stopScroll } = useChatScroller(taskId);
+  const { scroller, scrollerRef } = useChatScroller();
   const containerRef = useRef<HTMLDivElement>(null);
 
   // "Waiting for first token": streaming is on, but the AI hasn't produced any
@@ -152,6 +157,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
      groups of tool rows. Dropping them here also keeps `animateIn` pointed at
      the last *visible* message rather than an invisible one. */
   const visible = useMemo(() => messages.filter(hasRenderableContent), [messages]);
+  const range = useTranscriptRange(scroller, taskId, visible.length);
+  const heightEstimates = useMemo(
+    () => visible.map((message) => estimateMessageHeight(message, fontScale)),
+    [visible, fontScale],
+  );
 
   /* Nothing to show and nothing on the way: the brand block takes the panel and
      the composer rises to the centerline. `agentRunning` is part of it so a turn
@@ -194,23 +204,12 @@ function LocalAgentPanel({ width }: { width?: number }) {
 
   useEffect(() => {
     if (lastUserId === null) return;
-    stopScroll();
-    /* Three jumps across successive frames, not one: this commit only adds the
-       bubble. The row's real height lands when Virtuoso measures it, and the
-       composer collapsing back to 2 rows (its own effect, on the cleared draft)
-       grows the scroller again — both move the bottom after we would have hit it. */
-    const jump = () => virtuosoRef.current?.scrollTo({ top: Number.MAX_SAFE_INTEGER });
-    jump();
-    let second = 0;
-    const first = requestAnimationFrame(() => {
-      jump();
-      second = requestAnimationFrame(jump);
+    // Keep the target attached to the last message through remeasurement.
+    const frame = requestAnimationFrame(() => {
+      virtuosoRef.current?.scrollToIndex(LAST_MESSAGE);
     });
-    return () => {
-      cancelAnimationFrame(first);
-      cancelAnimationFrame(second);
-    };
-  }, [lastUserId, stopScroll]);
+    return () => cancelAnimationFrame(frame);
+  }, [taskId, lastUserId]);
 
   /* an extension pushed text into the editor (set_editor_text) — pi treats this
      as replacing the draft, so mirror that and consume it so it applies once. */
@@ -426,12 +425,10 @@ function LocalAgentPanel({ width }: { width?: number }) {
 
   const canScroll = !(isAtTop && isAtBottom);
   const scrollToEdge = () => {
-    stopScroll();
     // Keep targeting the last row as newly measured messages move the bottom.
     virtuosoRef.current?.scrollToIndex({
-      index: isAtBottom ? 0 : "LAST",
-      align: isAtBottom ? "start" : "end",
-      behavior: "smooth",
+      ...(isAtBottom ? { index: 0 } : LAST_MESSAGE),
+      behavior: reducedMotion ? "auto" : "smooth",
     });
   };
 
@@ -528,9 +525,10 @@ function LocalAgentPanel({ width }: { width?: number }) {
         }}
       >
         <Virtuoso<ChatMessage>
+          key={range.key}
+          initialTopMostItemIndex={range.anchor}
           ref={virtuosoRef}
           scrollerRef={scrollerRef}
-          totalListHeightChanged={totalListHeightChanged}
           data={visible}
           atTopStateChange={setIsAtTop}
           atBottomStateChange={setIsAtBottom}
@@ -552,12 +550,18 @@ function LocalAgentPanel({ width }: { width?: number }) {
           // parked at the bottom — which silently disables the follow above for the
           // rest of the session. 48px absorbs that drift and is still far under one
           // message height, so a deliberate scroll up still detaches.
-          atBottomThreshold={48}
-          // buffer items above/below the viewport so fast scrolls stay filled.
-          increaseViewportBy={{ top: 600, bottom: 600 }}
+          atBottomThreshold={BOTTOM_THRESHOLD}
+          // A tall first item must not set the estimate for the entire session.
+          // Keep actual neighbors mounted even if one row spans several screens.
+          heightEstimates={heightEstimates}
+          increaseViewportBy={900}
+          minOverscanItemCount={4}
           computeItemKey={(_index, m) => m.id}
-          className="material"
-          style={{ height: "100%", zoom: 1 / fontScale }}
+          className="material chat-transcript"
+          style={{
+            height: "100%", zoom: 1 / fontScale,
+            "--chat-thumb": `${chatThumbHeight(visible.length)}px`,
+          } as React.CSSProperties}
           components={
             {
               // Top of the scroll area (does NOT stick) — only the empty-state
@@ -620,7 +624,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
             // straight out of the box Virtuoso measures. Every row then under-reports
             // by ~7px: the bottom spacer comes out short, scrollHeight grows as you
             // arrive, and the transcript can never reach its own end.
-            <div className="sd-measure" style={{ display: "flow-root", padding: "0 12px", zoom: fontScale }}>
+            <div data-chat-row={index} className="sd-measure" style={{ display: "flow-root", padding: "0 12px", zoom: fontScale }}>
               <MessageBubble
                 key={m.id}
                 m={m}
