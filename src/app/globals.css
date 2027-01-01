@@ -61,6 +61,7 @@
   --accent: var(--ios-blue);
   --accent-hover: #0071eb;
   --accent-muted: rgba(0, 122, 255, 0.12);
+  --slash-ink: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
   --focus-ring: rgba(0, 122, 255, 0.4);
 
   /* Agent / diff semantics */
@@ -431,6 +432,47 @@ body {
 :focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.composer-field {
+  position: relative;
+  margin-top: 14px;
+  overflow: hidden;
+}
+
+.composer-textarea,
+.composer-marker {
+  font: 13.5px/20px var(--font-ui);
+  letter-spacing: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.composer-marker {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  color: transparent;
+}
+
+.composer-marker span {
+  background: var(--accent-muted);
+  border-radius: 4px;
+  padding: 1px 3px;
+  margin-inline: -3px;
+  box-decoration-break: clone;
+}
+
+.composer-textarea {
+  position: relative;
+  display: block;
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  overflow-y: auto;
+  resize: none;
 }
 
 /* Composer textarea already gets its focus state from the rounded wrapper,

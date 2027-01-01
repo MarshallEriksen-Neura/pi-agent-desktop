@@ -1,0 +1,185 @@
+.output {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.gallery, .pending {
+  width: min(100%, 480px);
+  margin-block: 6px 10px;
+}
+
+.frame {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--separator);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.surface {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  max-width: 100%;
+  min-width: min(100%, 180px);
+  min-height: 112px;
+  border-radius: inherit;
+  cursor: zoom-in;
+  background: repeating-conic-gradient(var(--separator) 0 25%, transparent 0 50%) 0 0 / 20px 20px;
+}
+
+.surface img {
+  display: block;
+  max-width: 100%;
+  max-height: min(56vh, 460px);
+  object-fit: contain;
+}
+
+.info {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 38px 15px 13px;
+  background: linear-gradient(transparent, rgb(10 12 16 / 68%));
+  color: white;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  text-align: left;
+  text-shadow: 0 1px 3px rgb(0 0 0 / 40%);
+  border-radius: inherit;
+}
+
+.info svg { flex: none; }
+
+.save, .controls {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  color: white;
+  background: rgb(18 20 26 / 56%);
+  border: 1px solid rgb(255 255 255 / 22%);
+  border-radius: 24px;
+  backdrop-filter: blur(16px);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 10%);
+}
+
+.save { top: 10px; right: 10px; }
+.controls { bottom: 18px; padding: 3px; }
+.controls span { min-width: 44px; text-align: center; font-size: 13px; }
+.saveError {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(88vw, 360px);
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  background: var(--bg-base);
+  box-shadow: var(--shadow-md);
+  text-align: center;
+}
+
+.save :is(button, a), .controls :is(button, a) {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  color: inherit;
+  cursor: pointer;
+}
+
+.controls :is(button, a) { width: 38px; height: 38px; }
+.gallery :is(button, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.gallery button:disabled { cursor: wait; }
+
+.dialog {
+  position: fixed;
+  inset: 0;
+  max-width: none;
+  max-height: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+.dialog::backdrop { background: transparent; }
+
+.strip {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 3px 0;
+}
+
+.strip button {
+  width: 46px;
+  aspect-ratio: 1;
+  border-radius: 9px;
+  overflow: hidden;
+  cursor: pointer;
+  background: var(--bg-sunken);
+  opacity: .72;
+}
+
+.strip img { width: 100%; height: 100%; object-fit: cover; }
+.strip button[aria-pressed="true"] {
+  opacity: 1;
+  box-shadow: 0 0 0 2px var(--bg-base), 0 0 0 4px var(--accent);
+}
+
+.pending, .failed {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  min-height: 160px;
+  border-radius: var(--radius-lg);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.failed { width: min(240px, 100%); padding: 30px; }
+.pending {
+  min-height: 220px;
+  border: 1px solid var(--separator);
+  background: linear-gradient(110deg, var(--bg-elevated) 35%, var(--bg-base), var(--bg-elevated) 65%) 100% 0 / 300% 100%;
+}
+.pending svg { color: var(--accent); margin-bottom: 6px; }
+.pending small { max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (hover: hover) and (pointer: fine) {
+  .frame:not(:hover, :focus-within) .info { opacity: 0; }
+  .save :is(button, a):hover, .controls :is(button, a):hover { background: rgb(255 255 255 / 18%); }
+  .strip button:hover { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .info, .strip button { transition: opacity 160ms ease; }
+  .pending { animation: shimmer 2.6s ease-in-out infinite; }
+  .spinner { animation: spin 1s linear infinite; }
+}
+
+@media (pointer: coarse) {
+  .save :is(button, a), .controls :is(button, a) { width: 44px; height: 44px; }
+}
+
+@keyframes shimmer { to { background-position: 0 0; } }
+@keyframes spin { to { transform: rotate(360deg); } }

@@ -31,6 +31,7 @@ import { useT } from "@/lib/i18n";
 import { useImageComposer } from "./ImageGenerationControls";
 import { composeLongTextPrompt, isLongText } from "@/lib/long-text";
 import {
+  canSubmitDuringCompaction,
   filterSlashCommands,
   runBuiltinCommand,
   type SlashItem,
@@ -41,6 +42,7 @@ import { RemoteConversationPanel } from "./RemoteConversationPanel";
 import { ActivityLine, PiSpark, ShimmerText } from "./ActivityLine";import { PiMark } from "./PiMark";
 import { ComposerInput } from "./ComposerInput";
 import { RetryBanner } from "./RetryBanner";
+import { CompactionBanner } from "./CompactionBanner";
 import { ExtStatusLine, ExtWidgets } from "./ExtensionSurfaces";
 import { SessionHistoryMenu } from "./SessionHistoryMenu";
 import { ExecutionTargetPicker } from "./ExecutionTargetPicker";
@@ -89,9 +91,14 @@ export function AgentPanel({ width }: { width?: number } = {}) {
 /** The local pi conversation stream. */
 function LocalAgentPanel({ width }: { width?: number }) {
   const { agentRunning, startDemo } = useUI();
-  const { messages, streaming, generatingImage, generateImage, send, steer, followUp, abort, queue, stopping, withdrawn, dismissWithdrawn } = useChat();
+  const { messages, streaming, compacting, generatingImage, generateImage, send, steer, followUp, abort, queue, stopping, withdrawn, dismissWithdrawn } = useChat();
   /** how ⌘⏎ delivers a message typed while a turn is already running */
   const [delivery, setDelivery] = useState<DeliveryMode>("steer");
+  const notice = useChat((s) => s.compactionNotice);
+  const dismissCompaction = useChat((s) => s.dismissCompaction);
+  const summaryRetry = useChat((s) => [...s.activeRetries.values()].find(
+    (r) => r.scope === "summarization" && r.status === "loading"
+  ));
   const retrying = useChat((s) => {
     for (const st of s.activeRetries.values()) if (st.status === "loading") return true;
     return false;
@@ -119,7 +126,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
   // "Waiting for first token": streaming is on, but the AI hasn't produced any
   // visible content yet (no assistant text/thinking/tools/error). This is the
   // gap between sending and the first streamed character — show the Pi loader.
-  const waitingForFirstToken = streaming && (() => {
+  const waitingForFirstToken = streaming && !compacting && (() => {
     // A pending or rejected follow-up doesn't start a new assistant response.
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i];
@@ -144,7 +151,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
      the composer rises to the centerline. `agentRunning` is part of it so a turn
      that has been dispatched but hasn't rendered its first row yet doesn't flash
      the welcome state back up. */
-  const isEmpty = visible.length === 0 && !agentRunning && !streaming;
+  const isEmpty = visible.length === 0 && !agentRunning && !streaming && !notice;
 
   /* The descent is a position change, which is exactly what vestibular triggers
      are about — so honor the OS setting and let it cut instead. */
@@ -250,10 +257,8 @@ function LocalAgentPanel({ width }: { width?: number }) {
   /* slash-command menu — open while the draft is "/<partial-name>" */
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
-  const slashQuery =
-    !imageComposer.active && !slashDismissed && draft.startsWith("/") && !draft.includes(" ")
-      ? draft.slice(1)
-      : null;
+  const slashToken = imageComposer.active ? undefined : draft.match(/^\/\S*/)?.[0];
+  const slashQuery = slashToken?.slice(1).toLowerCase() ?? null;
   const slashItems = useMemo(
     () =>
       slashQuery !== null
@@ -261,7 +266,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
         : [],
     [slashQuery, piCommands, t]
   );
-  const slashOpen = slashItems.length > 0;
+  const slashOpen = !slashDismissed && slashToken === draft && slashItems.length > 0;
+  // After completion, keep the marker on the command while editing its arguments.
+  const slashCommand = slashOpen || slashItems.some((item) => item.name.toLowerCase() === slashQuery)
+    ? slashToken
+    : undefined;
 
   useEffect(() => setSlashIndex(0), [slashQuery]);
 
@@ -305,6 +314,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const submit = (alt = false) => {
     if (remoteReadOnly || stopping || generatingImage) return;
     const prompt = composeLongTextPrompt(longTextDraft, draft);
+    if (!canSubmitDuringCompaction(taskId, prompt)) return;
     if (imageComposer.blocked || (imageComposer.active && !prompt && !attachments.length)) return;
     if (imageComposer.active) {
       const { selected, options, mainModel, presets } = imageComposer;
@@ -386,7 +396,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
     // this handler first and stands down if it called preventDefault().
   };
 
-  const busy = streaming || agentRunning || retrying;
+  const busy = streaming || agentRunning || retrying || !!compacting;
 
   /* The plan's progress rides the status line rather than claiming a row of its
      own — see the header. `activeForm` is pi's present-tense phrasing for the step
@@ -395,6 +405,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
      the controls off the edge. */
   const plan = usePlanProgress(taskId);
   const statusText = useMemo(() => {
+    if (compacting) return t("compaction.working");
     const base = busy
       ? t("agent.working")
       : t("agent.statusLine", { status: t(`status.${piStatus}`) });
@@ -405,7 +416,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
     });
     const step = plan.active?.activeForm ?? plan.active?.subject;
     return step ? `${base} · ${progress} · ${step}` : `${base} · ${progress}`;
-  }, [busy, piStatus, plan, t]);
+  }, [busy, compacting, piStatus, plan, t]);
 
   const canScroll = !(isAtTop && isAtBottom);
   const scrollToEdge = () => {
@@ -753,8 +764,21 @@ function LocalAgentPanel({ width }: { width?: number }) {
           )}
           {/* extension widgets pinned above the editor */}
           <ExtWidgets placement="aboveEditor" />
+          {notice && (
+            <CompactionBanner
+              key={taskId}
+              notice={notice}
+              stopping={stopping}
+              retry={summaryRetry}
+              onStop={remoteReadOnly ? undefined : abort}
+              onRetry={remoteReadOnly || busy || stopping || generatingImage || piStatus !== "ready"
+                ? undefined : () => runBuiltinCommand(`/compact ${notice.customInstructions ?? ""}`)}
+              onDismiss={dismissCompaction}
+            />
+          )}
         </div>
         <ComposerInput
+          slashCommand={slashCommand}
           imageComposer={imageComposer}
           generatingImage={generatingImage}
           stopping={stopping}
@@ -768,6 +792,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
           attachments={attachments}
           setAttachments={setAttachments}
           streaming={streaming}
+          compacting={compacting}
           retrying={retrying}
           busy={busy}
           connecting={remote && piStatus === "connecting"}
@@ -779,9 +804,18 @@ function LocalAgentPanel({ width }: { width?: number }) {
           queue={queue}
           delivery={delivery}
           onDeliveryChange={setDelivery}
-          seamless={isEmpty}
+          seamless={isEmpty || !!notice}
         />
-        {stats && <SessionUsage stats={stats} />}
+        {messages.at(-1)?.truncated === "short" && notice?.phase !== "failed" && !busy && !remoteReadOnly && !stopping && !generatingImage && (
+          <div style={{ display: "flex", justifyContent: "flex-end", padding: "4px 12px" }}>
+            <button type="button" className="cursor-pointer hover:underline"
+              style={{ fontSize: 12, color: "var(--accent)" }}
+              onClick={() => runBuiltinCommand("/compact")}>
+              {t("compaction.action")}
+            </button>
+          </div>
+        )}
+        {stats && <SessionUsage stats={stats} limited={messages.at(-1)?.truncated === "short"} />}
         {/* extension widgets pinned below the editor */}
         <div style={{ padding: "0 12px 8px" }}>
           <ExtWidgets placement="belowEditor" />
@@ -818,14 +852,16 @@ type SessionUsageStats = {
  * summary reveals the cache split in a small panel that opens upward, keeping
  * the bottom edge of the chat usable while the composer is docked there.
  */
-function SessionUsage({ stats }: { stats: SessionUsageStats }) {
+function SessionUsage({ stats, limited }: { stats: SessionUsageStats; limited: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const contextPercent = typeof stats.contextUsage?.percent === "number"
     ? Math.max(0, Math.min(100, stats.contextUsage.percent))
     : null;
   const formatTokens = (value: number) => value.toLocaleString();
-  const summary = t("agent.usageTotal", {
+  // After context edits, the history estimate can be much lower than the
+  // request estimate. Surface an observed limit ahead of that percentage.
+  const summary = t(limited ? "agent.usageLimitedTotal" : "agent.usageTotal", {
     tokens: formatTokens(stats.tokens.total),
     cost: stats.cost.toFixed(4),
     context: contextPercent === null ? "—" : `${contextPercent.toFixed(1)}%`,
@@ -903,11 +939,7 @@ function SessionUsage({ stats }: { stats: SessionUsageStats }) {
           >
             <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10, marginBottom: 10 }}>
               <span style={{ fontSize: 12, fontWeight: 600 }}>{t("agent.usageLabel")}</span>
-              <span style={{ color: "var(--text-tertiary)", fontFamily: "var(--font-mono)", fontSize: 10 }}>{t("agent.usageTotal", {
-                tokens: formatTokens(stats.tokens.total),
-                cost: stats.cost.toFixed(4),
-                context: contextPercent === null ? "—" : `${contextPercent.toFixed(1)}%`,
-              })}</span>
+              <span style={{ color: "var(--text-tertiary)", fontFamily: "var(--font-mono)", fontSize: 10 }}>{summary}</span>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: "7px 12px", fontSize: 11 }}>
               <UsageMetric label={t("agent.usageInput")} value={formatTokens(stats.tokens.input)} />
@@ -921,6 +953,7 @@ function SessionUsage({ stats }: { stats: SessionUsageStats }) {
                   <span>{t("agent.usageContext")}</span>
                   <span style={{ fontFamily: "var(--font-mono)" }}>{contextPercent.toFixed(1)}%</span>
                 </div>
+                {limited && <div style={{ fontSize: 11, marginTop: 6 }}>{t("agent.usageEstimateHint")}</div>}
                 <div style={{ height: 4, marginTop: 6, overflow: "hidden", borderRadius: 999, background: "var(--separator)" }}>
                   <div style={{ width: `${contextPercent}%`, height: "100%", borderRadius: 999, background: "var(--accent)", transition: "width 0.2s ease" }} />
                 </div>

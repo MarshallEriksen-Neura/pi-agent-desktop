@@ -1,0 +1,73 @@
+.banner {
+  --tone: var(--accent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 8px 10px 8px 13px;
+  border: 1px solid color-mix(in srgb, var(--tone) 16%, var(--separator));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--tone) 5%, var(--bg-base));
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.5;
+  container-type: inline-size;
+}
+
+.banner[data-phase="success"] { --tone: var(--diff-add-text); }
+.banner[data-phase="failed"] { --tone: var(--diff-remove-text); }
+.banner[data-phase="cancelled"] { --tone: var(--text-secondary); }
+
+.icon { display: grid; color: var(--tone); flex: none; }
+.copy { display: flex; flex: 1; min-width: 0; align-items: baseline; flex-wrap: wrap; gap: 1px 12px; }
+.copy strong { font-weight: 550; text-wrap: balance; overflow-wrap: anywhere; }
+.copy span {
+  color: color-mix(in srgb, var(--text-secondary) 72%, var(--text-primary));
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  max-height: 4.5em;
+  overflow: auto;
+}
+.banner[data-phase="failed"] .copy span { flex-basis: 100%; }
+.time {
+  color: color-mix(in srgb, var(--text-secondary) 75%, var(--text-primary));
+  font: 12px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.banner button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 5px;
+  min-height: 28px;
+  border: none;
+  border-radius: 7px;
+  cursor: pointer;
+  font: inherit;
+}
+.action {
+  color: color-mix(in srgb, var(--tone) 68%, var(--text-primary));
+  background: color-mix(in srgb, var(--tone) 11%, transparent);
+  padding: 3px 9px;
+}
+.close { width: 28px; color: var(--text-secondary); background: transparent; }
+.banner button:hover { background: color-mix(in srgb, var(--tone) 17%, transparent); }
+.banner button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.banner button:disabled { opacity: .55; cursor: wait; }
+@container (max-width: 360px) {
+  .copy { display: contents; font-size: 11.5px; }
+  .copy strong { flex: 1; min-width: 0; }
+  .copy span { order: 1; flex-basis: 100%; padding-inline-start: 30px; }
+  .action { padding-inline: 6px; }
+  .action svg { display: none; }
+  .time { font-size: 11px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .top, .bottom { animation: fold 1.65s ease-in-out infinite; }
+  .bottom { --direction: -2.5px; }
+}
+@keyframes fold {
+  0%, 85%, 100% { transform: translateY(0); }
+  42% { transform: translateY(var(--direction, 2.5px)); }
+}

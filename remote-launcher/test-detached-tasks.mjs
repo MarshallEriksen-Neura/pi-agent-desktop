@@ -225,6 +225,7 @@ const stdoutRecord = (text) => ({ ts: 1_700_000_000_000, stream: "stdout", data:
 function attach(home, payload, options = {}) {
   const result = spawnSync(shell, [launcher, "--attach", encode({ protocolVersion: 1, ...payload })], {
     encoding: "utf8",
+    maxBuffer: options.maxBuffer ?? 1024 * 1024,
     env: launcherEnv(home),
     timeout: options.timeout ?? 30_000,
   });
@@ -604,6 +605,36 @@ test("--send reaches pi's stdin through the FIFO", { skip: !posix }, () => {
     // The writer lock is released, so a second send is not blocked by the first.
     assert.equal(run(home, ["--send", "task-send01"], { input: "second\n" }).ok, true);
     run(home, ["--stop", "task-send01"]);
+  });
+});
+
+test("detached image prompts survive keyed FIFO send and journal replay above 1 MiB", { skip: !posix }, () => {
+  withHome((home) => {
+    const id = "task-media01";
+    const pi = writeFakePi(home, `exec node -e '
+      require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+        const { images } = JSON.parse(line);
+        console.log(JSON.stringify({type:"message_start", message:{role:"user", content:images}}));
+      });'`);
+    assert.equal(startDetached(home, id, pi).ok, true);
+    try {
+      const data = "A".repeat(2 * 1024 * 1024);
+      const images = [{ type: "image", mimeType: "image/png", data }];
+      const payload = JSON.stringify({ type: "prompt", id: "p1", message: "图片", images }) + "\n";
+      const input = JSON.stringify({ idempotencyKey: "image-1", payload });
+      const sent = run(home, ["--send", id], { input });
+      assert.equal(sent.ok, true, JSON.stringify(sent));
+      assert.equal(sent.bytes, Buffer.byteLength(payload));
+      waitFor(home, id, () => readJournal(home, id).some(record => record.stream === "stdout"));
+      const frames = attach(home, { remoteTaskId: id, follow: false }, { maxBuffer: 4 * 1024 * 1024 });
+      const record = frames.find(frame => frame.stream === "stdout");
+      assert.ok(record);
+      assert.ok(!record.truncated);
+      assert.ok(JSON.parse(record.data).message.content[0].data === data);
+      assert.equal(run(home, ["--send", id], { input }).duplicate, true);
+    } finally {
+      run(home, ["--stop", id]);
+    }
   });
 });
 

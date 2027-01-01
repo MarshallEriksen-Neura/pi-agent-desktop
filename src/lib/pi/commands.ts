@@ -5,7 +5,8 @@
  * actions, merged with extension commands reported by `get_commands`.
  */
 
-import { getPiClient } from "./client";
+import { getPiClient, peekPiClient } from "./client";
+import { getChatStore } from "./chat";
 import { usePi, type PiCommandInfo } from "./store";
 import { useSessions } from "./sessions";
 import { useSubagents } from "./subagents";
@@ -16,9 +17,26 @@ import { t } from "../i18n";
 import type { TFunc } from "../i18n";
 import type { PiCommand } from "./protocol";
 
+/** Check before clearing drafts, including the gap before compaction_start. */
+export function canSubmitDuringCompaction(taskId: string, text: string): boolean {
+  const chat = getChatStore(taskId).getState();
+  const compact = /^\/compact(?:\s|$)/i.test(text);
+  if (peekPiClient(taskId)?.compactPending || chat.compacting === "manual" || (compact && chat.compacting)) {
+    useExtUi.getState().pushToast(t("compaction.inProgress"), "warning", 4000, taskId);
+    return false;
+  }
+  // Pi starts manual compaction by aborting the current turn.
+  if (compact && (chat.streaming || chat.stopping || [...chat.activeRetries.values()].some((r) => r.status === "loading"))) {
+    useExtUi.getState().pushToast(t("compaction.busy"), "warning", 4000, taskId);
+    return false;
+  }
+  return true;
+}
+
 async function runRpcCommand(command: PiCommand): Promise<boolean> {
+  const client = getPiClient();
   try {
-    const response = await getPiClient().request(command);
+    const response = await client.request(command);
     if (response.success) return true;
     useExtUi.getState().pushToast(
       t("rpc.commandFailed", {
@@ -26,10 +44,11 @@ async function runRpcCommand(command: PiCommand): Promise<boolean> {
         error: response.error || t("agent.taskFailed"),
       }),
       "error",
-      6000
+      6000,
+      client.taskId
     );
   } catch (error) {
-    useExtUi.getState().pushToast(piRequestErrorText(error), "error", 6000);
+    useExtUi.getState().pushToast(piRequestErrorText(error), "error", 6000, client.taskId);
   }
   return false;
 }
@@ -51,7 +70,10 @@ export const BUILTIN_COMMANDS: BuiltinSlashCommand[] = [
   {
     name: "compact",
     descKey: "cmd.compact",
-    run: (args) => void runRpcCommand(args ? { type: "compact", customInstructions: args } : { type: "compact" }),
+    run: (args) => {
+      const { taskId } = getPiClient();
+      if (canSubmitDuringCompaction(taskId, "/compact")) void getChatStore(taskId).getState().compact(args || undefined);
+    },
   },
   {
     name: "model",

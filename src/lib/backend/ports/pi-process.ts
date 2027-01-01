@@ -4,6 +4,13 @@ import type { ExecutionBinding } from "./execution-target";
 /** Task key used when the caller omits `taskId` — the primary conversation. */
 export const DEFAULT_TASK_ID = "default";
 
+/** Rejected before delivery. The process is still usable. */
+export class PiInputTooLargeError extends Error {
+  constructor(readonly limitBytes: number) {
+    super(`process input exceeded ${limitBytes} bytes`);
+  }
+}
+
 export interface PiProcessStartOptions {
   cwd?: string;
   resumePath?: string;

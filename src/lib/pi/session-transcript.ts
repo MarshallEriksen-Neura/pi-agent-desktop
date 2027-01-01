@@ -1,6 +1,7 @@
 import type { ChatMessage, ChatToolCall } from "./chat";
 import { diffStatFromResult } from "./diff-stat";
 import { toolMedia } from "./tool-media";
+import { outputTruncation } from "./protocol";
 
 /**
  * Structural subset of Pi 0.84's exported SessionEntry types used at the RPC
@@ -188,8 +189,11 @@ function assistantParts(message: UnknownRecord): {
 export function sessionEntriesToChatMessages(snapshot: PiEntriesSnapshot): ChatMessage[] {
   const messages: ChatMessage[] = [];
   const tools = new Map<string, ChatToolCall>();
+  let lastLimit: ChatMessage["truncated"];
 
   for (const entry of activeSessionBranch(snapshot)) {
+    // A context_edit can omit a failed attempt without recovering it.
+    if (entry.type === "compaction") lastLimit = undefined;
     if (entry.type !== "message") continue;
     const message = record(entry.message);
     if (!message) {
@@ -213,6 +217,7 @@ export function sessionEntriesToChatMessages(snapshot: PiEntriesSnapshot): ChatM
     }
 
     if (role === "assistant") {
+      lastLimit = outputTruncation(message);
       const parts = assistantParts(message);
       const stopReason = str(message.stopReason);
       const errorMessage = str(message.errorMessage);
@@ -257,5 +262,10 @@ export function sessionEntriesToChatMessages(snapshot: PiEntriesSnapshot): ChatM
     throw new SessionTranscriptError(`Pi message entry ${entry.id} has unsupported role ${String(role)}`);
   }
 
+  const last = messages.at(-1);
+  if (lastLimit && last?.role === "assistant" && !last.isError) {
+    last.truncated = lastLimit;
+    last.isError = true;
+  }
   return messages;
 }

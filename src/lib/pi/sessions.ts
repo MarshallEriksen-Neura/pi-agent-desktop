@@ -703,11 +703,11 @@ async function repaint(taskId: string): Promise<Error | null> {
     if (!meta) throw new Error(`Session ${taskId} is not in the active scope`);
     const chat = getChatStore(taskId);
     const before = chat.getState();
-    if (before.generatingImage) return null;
+    if (before.generatingImage || before.compacting) return null;
     const cached = await backendLoad(meta);
     // Do not suppress autosave during the read, or replace a turn that completed in the meantime.
     const current = useSessions.getState();
-    if (current.activeId !== taskId || chat.getState().messages !== before.messages ||
+    if (current.activeId !== taskId || chat.getState().compacting || chat.getState().messages !== before.messages ||
         !sameExecutionScope(meta.executionBinding, current.executionBinding)) return null;
     const messages = scopedImageTurns(cached, current.executionBinding);
     restoringTasks.add(taskId);
@@ -771,7 +771,7 @@ async function hydrateNativeFile(meta: ChatSessionMeta, epoch: number): Promise<
     const state = useSessions.getState();
     if (epoch !== hydrationEpoch || state.activeId !== meta.id) return true;
     const chat = getChatStore(meta.id).getState();
-    if (chat.generatingImage) return true;
+    if (chat.generatingImage || chat.compacting) return true;
     const messages = withImageTurns(sessionEntriesToChatMessages(nativeSnapshotFromJsonl(raw)), chat.messages);
 
     restoringTasks.add(meta.id);
@@ -874,7 +874,7 @@ async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
       if (!current()) return;
       if (snapshot?.serverId === meta.remoteServerId && snapshot?.session?.id === meta.authoritySessionId && snapshot?.transcript) {
         const chat = getChatStore(meta.id).getState();
-        if (chat.streaming || chat.generatingImage || chat.waiting) return;
+        if (chat.streaming || chat.compacting || chat.generatingImage || chat.waiting) return;
         const native = sessionEntriesToChatMessages(nativeSnapshotFromJsonl(snapshot.transcript));
         if (native.length > 0) {
           const messages = withImageTurns(native, chat.messages, binding);
@@ -1000,7 +1000,7 @@ async function hydrateNativeTranscript(
     }
     const nativeMessages = sessionEntriesToChatMessages(response.data);
     const chatState = getChatStore(meta.id).getState();
-    if (chatState.generatingImage) return;
+    if (chatState.generatingImage || chatState.compacting) return;
     if (meta.executionBinding?.kind === "ssh" && (chatState.streaming || chatState.waiting)) return;
     const cachedMessages = chatState.messages;
     if (nativeMessages.length === 0 && cachedMessages.length > 0) {
@@ -1153,7 +1153,9 @@ async function ensureTaskStarted(
  */
 function releaseIdleTask(taskId: string | null | undefined): void {
   if (!taskId || !liveTasks.has(taskId)) return;
-  if (getChatStore(taskId).getState().generatingImage) return;
+  // Manual compaction keeps the RPC process busy even when no agent turn is streaming.
+  const chat = getChatStore(taskId).getState();
+  if (chat.generatingImage || chat.compacting) return;
   if (sessionPathSyncing.has(taskId)) return;
   // A failed flush must not discard the only copy of unsaved messages.
   if (dirtyTasks.has(taskId)) return;

@@ -18,8 +18,6 @@ import {
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useT } from "@/lib/i18n";
-import { getPort } from "@/lib/backend/composition/container";
-import { useExtUi } from "@/lib/pi/ext-ui";
 import { isLongText, longTextPreview, longTextStats } from "@/lib/long-text";
 import { useMessageActions } from "@/lib/pi/message-actions";
 import { useSessions } from "@/lib/pi/sessions";
@@ -48,6 +46,7 @@ import { openHtmlFile } from "@/lib/open-external";
 import { ActivityLine } from "./ActivityLine";
 import { DiffStatBadge } from "./DiffStatBadge";
 import { ImageLightbox } from "./ImageLightbox";
+import { ToolOutput } from "./ToolOutput";
 import { LongTextModal } from "./LongTextModal";
 import { useChat, type ChatMessage } from "@/lib/pi/chat";
 import {
@@ -493,18 +492,19 @@ function AssistantMessage({
           />
         ) : (
           <div key={row.tool.id}>
-            <ToolRow
-              tool={row.tool}
-              // only the freshly-started row slides in; earlier rows are already
-              // settled, so a virtualized re-mount must not replay the whole list
-              animateIn={animateIn && i === rows.length - 1}
-            />
-            <ToolOutput tool={row.tool} />
+            {!m.imageGeneration && (
+              <ToolRow
+                tool={row.tool}
+                // Only animate the freshly-started row, never a virtualized re-mount.
+                animateIn={animateIn && i === rows.length - 1}
+              />
+            )}
+            <ToolOutput tool={row.tool} generation={m.imageGeneration} />
           </div>
         ),
       )}
 
-      {(hasText(m) || m.streaming) && (
+      {(hasText(m) || (m.streaming && !m.imageGeneration)) && (
         <div style={{ position: "relative", display: "flex", gap: 4, alignItems: "flex-start", minWidth: 0 }}>
           {/* minWidth:0 — a flex item defaults to min-width:auto, which refuses to
               shrink under its content's intrinsic width. Without it a long URL or
@@ -635,30 +635,6 @@ function AssistantMessage({
       )}
     </motion.div>
   );
-}
-
-function ToolOutput({ tool }: { tool: ChatToolCall }) {
-  const t = useT();
-  const [preview, setPreview] = useState<string | null>(null);
-  if (!tool.images?.length && !tool.omittedImages && tool.durationMs === undefined) return null;
-  const saveImage = tool.images?.length ? getPort("piConfiguration").saveToolImage : undefined;
-  return <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", fontSize: 12, color: "var(--text-secondary)" }}>
-    {tool.durationMs !== undefined && <span>{(tool.durationMs / 1000).toFixed(2)} s</span>}
-    {tool.images?.map((src, i) => (
-      <div key={i} style={{ display: "grid", gap: 4 }}>
-        <button type="button" aria-label={t("agent.viewImage")} onClick={() => setPreview(src)}>
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={src} alt={t("agent.viewImage")} loading="lazy" decoding="async"
-            style={{ maxWidth: "min(240px, 100%)", maxHeight: 220, borderRadius: 10, cursor: "zoom-in" }} />
-        </button>
-        {saveImage ? <button type="button" onClick={() => void saveImage(src).catch(() =>
-          useExtUi.getState().pushToast(t("agent.saveImageFailed"), "error", 5000))}>{t("agent.saveImage")}</button> :
-        <a href={src} download={"pi-" + (i + 1) + "." + src.slice(11, src.indexOf(";"))}>{t("agent.saveImage")}</a>}
-      </div>
-    ))}
-    {tool.omittedImages && <span>{t("agent.outputImagesLimit")}</span>}
-    {preview && <ImageLightbox src={preview} onClose={() => setPreview(null)} />}
-  </div>;
 }
 
 /**
@@ -1017,7 +993,9 @@ function ErrorNotice({ m }: { m: ChatMessage }) {
   const latest = useChat((s) => s.messages.at(-1)?.id === m.id);
   const streaming = useChat((s) => s.streaming);
 
-  const summary = m.errorText ?? t("agent.taskFailed");
+  const summary = m.truncated
+    ? t(m.truncated === "short" ? "agent.outputBudgetLow" : "agent.outputTruncated")
+    : m.errorText ?? t("agent.taskFailed");
   const detail = (m.errorDetail ?? "").trim();
   const hintKey = errorHintKey(`${summary}\n${detail}`);
   // Short single-line detail is the most useful part of the notice — showing it
@@ -1098,7 +1076,7 @@ function ErrorNotice({ m }: { m: ChatMessage }) {
           )}
 
           <div style={{ display: "flex", gap: 4, marginTop: 6 }}>
-            {!streaming && latest && (
+            {!streaming && latest && m.truncated !== "short" && (
               <button onClick={() => void retryLast()} style={errorActionStyle}>
                 <RotateCcw size={11} />
                 {t("agent.errorRetry")}

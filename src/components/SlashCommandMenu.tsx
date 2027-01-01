@@ -35,11 +35,10 @@ export function SlashCommandMenu({
     <AnimatePresence>
       {open && (
         <motion.div
-          initial={{ opacity: 0, y: 6, scale: 0.98 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: 6, scale: 0.98 }}
-          transition={{ type: "spring", stiffness: 500, damping: 32 }}
-          className="material-thick"
+          initial={{ y: 4 }}
+          animate={{ y: 0 }}
+          exit={{ y: 4 }}
+          transition={{ duration: 0.12, ease: "easeOut" }}
           role="listbox"
           style={{
             position: "absolute",
@@ -50,6 +49,8 @@ export function SlashCommandMenu({
             maxHeight: 240,
             overflowY: "auto",
             padding: 6,
+            // Wallpaper settings can make even the base surface translucent.
+            background: "linear-gradient(var(--material-thick), var(--material-thick)), Canvas",
             border: "1px solid var(--separator)",
             borderRadius: "var(--radius-md)",
             boxShadow: "var(--shadow-lg)",
@@ -64,6 +65,7 @@ export function SlashCommandMenu({
                 ref={active ? activeRef : undefined}
                 role="option"
                 aria-selected={active}
+                title={`/${c.name} ${c.description}`.trimEnd()}
                 /* mousedown so the composer input never loses focus */
                 onMouseDown={(e) => {
                   e.preventDefault();
@@ -77,16 +79,19 @@ export function SlashCommandMenu({
                   padding: "7px 10px",
                   borderRadius: 8,
                   cursor: "pointer",
-                  background: active ? "var(--separator)" : "transparent",
+                  background: active ? "var(--accent-muted)" : "transparent",
                 }}
               >
                 <span
                   style={{
                     fontSize: 12.5,
                     fontFamily: "var(--font-mono)",
-                    fontWeight: 500,
-                    color: "var(--accent)",
-                    flexShrink: 0,
+                    fontWeight: 600,
+                    color: "var(--slash-ink)",
+                    maxWidth: "55%",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
                   }}
                 >
                   /{c.name}
@@ -96,7 +101,9 @@ export function SlashCommandMenu({
                     flex: 1,
                     minWidth: 0,
                     fontSize: 12,
-                    color: "var(--text-secondary)",
+                    color: active
+                      ? "var(--text-primary)"
+                      : "color-mix(in srgb, var(--text-primary) 55%, var(--text-secondary))",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
@@ -106,10 +113,13 @@ export function SlashCommandMenu({
                 </span>
                 <span
                   style={{
-                    fontSize: 10,
+                    fontSize: 11,
                     fontFamily: "var(--font-mono)",
-                    color: "var(--text-tertiary)",
-                    flexShrink: 0,
+                    color: "color-mix(in srgb, var(--text-secondary) 80%, var(--text-primary))",
+                    maxWidth: "25%",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
                   }}
                 >
                   {c.source === "builtin" ? t("slash.builtin") : c.source}

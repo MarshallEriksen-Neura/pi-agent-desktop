@@ -134,9 +134,23 @@ export interface PiState {
   sessionId?: string;
   sessionName?: string;
   isStreaming?: boolean;
+  isCompacting?: boolean;
 }
 
 /* ── Events (stdout) ── */
+export type CompactionReason = "manual" | "threshold" | "overflow";
+
+/** Pi's Responses adapter floors context-clamped requests at 16 output tokens.
+ * A length stop alone can also be an ordinary, full-length answer. */
+export function outputTruncation(message: unknown): "short" | "length" | undefined {
+  const m = message as { role?: unknown; stopReason?: unknown; rawStopReason?: unknown; usage?: { output?: unknown } } | null;
+  if (m?.role !== "assistant") return;
+  const capped = m.rawStopReason === "incomplete.max_output_tokens";
+  if (m.stopReason !== "length" && !capped) return;
+  const count = m.usage?.output;
+  return capped && typeof count === "number" && Number.isInteger(count) && count >= 0 && count <= 16
+    ? "short" : "length";
+}
 
 /**
  * One streaming delta inside `message_update`. Only the `*_delta` variants carry
@@ -208,9 +222,10 @@ export type PiEvent =
       isError?: boolean;
     }
   | { type: "queue_update"; steering?: unknown[]; followUp?: unknown[] }
-  | { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
+  | { type: "compaction_start"; reason: CompactionReason }
   | {
       type: "compaction_end";
+      reason?: CompactionReason;
       result?: unknown;
       aborted?: boolean;
       willRetry?: boolean;

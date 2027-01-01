@@ -87,12 +87,25 @@ impl LaunchSpec {
 pub struct ProcessLimits {
     pub max_input_bytes: usize,
     pub max_output_line_bytes: usize,
-    /// Optional larger stdout limit for Pi tool results, including SSH envelopes.
+    /// Optional larger stdout limit for image-bearing RPC events and history.
     pub max_tool_result_bytes: usize,
     pub command_capacity: usize,
     pub event_capacity: usize,
     pub write_timeout: Duration,
     pub poll_interval: Duration,
+}
+
+impl ProcessLimits {
+    pub fn desktop_rpc() -> Self {
+        // Pi accepts JSONL of any representable length. Don't impose a desktop
+        // byte cap on requests or their image-bearing replies. No allocation
+        // uses these ceilings as its capacity.
+        Self {
+            max_input_bytes: usize::MAX,
+            max_tool_result_bytes: usize::MAX,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ProcessLimits {
@@ -777,12 +790,22 @@ fn read_bounded_lines<R: BufRead>(
                     || (prefix.starts_with(r#"{"type":"event""#)
                         && prefix.contains(r#""stream":"stdout""#)
                         && prefix.contains(r#"\"type\":\"response\",\"command\":\"get_entries\""#));
-                if history
-                    || prefix.starts_with(r#"{"type":"tool_execution_end""#)
-                    || (prefix.starts_with(r#"{"type":"event""#)
-                        && prefix.contains(r#""stream":"stdout""#)
-                        && prefix.contains(r#""data":"{\"type\":\"tool_execution_end\""#))
-                {
+                // Pi echoes the full user message on both message events and
+                // includes it again in agent_end.messages.
+                let media_event = [
+                    "tool_execution_end",
+                    "message_start",
+                    "message_end",
+                    "agent_end",
+                ]
+                .iter()
+                .any(|kind| {
+                    prefix.starts_with(&format!(r#"{{"type":"{kind}""#))
+                        || (prefix.starts_with(r#"{"type":"event""#)
+                            && prefix.contains(r#""stream":"stdout""#)
+                            && prefix.contains(&format!(r#""data":"{{\"type\":\"{kind}\""#)))
+                });
+                if history || media_event {
                     limit = max_tool_result_bytes;
                 }
             }
@@ -985,6 +1008,54 @@ mod tests {
             frame_json_line(r#"{"message":"too large"}"#, 8),
             Err(ProcessError::InputTooLarge { limit: 8 })
         ));
+    }
+
+    #[test]
+    fn desktop_rpc_accepts_image_prompts_above_the_default_input_limit() {
+        let limits = ProcessLimits::desktop_rpc();
+        let image = "A".repeat(1024 * 1024);
+        let prompt = format!(
+            r#"{{"type":"prompt","images":[{{"type":"image","mimeType":"image/png","data":"{image}"}}]}}"#
+        );
+        assert!(matches!(
+            frame_json_line(&prompt, ProcessLimits::default().max_input_bytes),
+            Err(ProcessError::InputTooLarge { .. })
+        ));
+        assert_eq!(limits.max_input_bytes, usize::MAX);
+        assert_eq!(limits.max_tool_result_bytes, usize::MAX);
+        assert_eq!(limits.max_output_line_bytes, DEFAULT_MAX_OUTPUT_LINE_BYTES);
+        let framed = frame_json_line(&prompt, limits.max_input_bytes).unwrap();
+        assert_eq!(framed.len(), prompt.len() + 1);
+        assert!(matches!(
+            frame_json_line("{}\n{}", limits.max_input_bytes),
+            Err(ProcessError::InvalidJsonLine)
+        ));
+    }
+
+    #[test]
+    fn desktop_rpc_allows_bounded_image_echoes_only_on_selected_events() {
+        let data = "A".repeat(512);
+        for kind in ["message_start", "message_end", "agent_end"] {
+            let direct = format!(r#"{{"type":"{kind}","message":"{data}"}}"#);
+            let remote = format!(
+                r#"{{"type":"event","stream":"stdout","data":{}}}"#,
+                serde_json::to_string(&direct).unwrap()
+            );
+            let other = format!(r#"{{"type":"message_update","delta":"{data}"}}"#);
+            let input = format!("{direct}\n{remote}\n{other}\n{direct}{data}\nnext\n");
+            let mut lines = Vec::new();
+            let mut errors = Vec::new();
+            read_bounded_lines(
+                BufReader::with_capacity(17, input.as_bytes()),
+                128,
+                1024,
+                |line| lines.push(line),
+                |error| errors.push(error.code),
+            )
+            .unwrap();
+            assert_eq!(lines, [direct, remote, "next".into()]);
+            assert_eq!(errors, ["process_output_line_too_large"; 2]);
+        }
     }
 
     #[test]

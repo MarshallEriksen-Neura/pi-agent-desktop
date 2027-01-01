@@ -54,7 +54,7 @@ if [ "$mode" = "--capabilities" ]; then
     printf '%s\n' 'capabilities_invalid_arguments' >&2
     exit 64
   fi
-  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":46,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","workspace-upload-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-vision-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability$image_capability" ']}'
+  printf '%s%s%s\n' '{"launcherProtocolVersion":1,"launcherRevision":47,"statusVersion":1,"capabilities":["run-v1","preflight-v1","provider-sync-v1","capabilities-v1","detached-tasks-v1","attach-v1","workspace-v1","workspace-writes-v1","workspace-upload-v1","repository-read-v1","repository-write-v1","repository-batch-write-v1","repository-phase3-v1","repository-integration-v1","repository-integration-v2","pi-packages-read-v1","pi-packages-mutate-v1","pi-skills-read-v1","pi-skills-mutate-v1","pi-cli-read-v1","pi-cli-update-v1","pi-models-read-v1","pi-models-mutate-v1","pi-models-credentials-v1","pi-models-types-v1","pi-models-identity-v1","pi-models-limits-v1","pi-models-vision-v1","pi-models-thinking-v1","pi-models-auto-thinking-v1","pi-mcp-inspect-v1","pi-mcp-config-read-v1","pi-mcp-config-write-v1","pi-session-fork-v1","pi-remote-sessions-v1","pi-task-control-v1","pi-remote-session-pin-v1","pi-remote-sessions-sync-v1"' "$questionnaire_capability$image_capability" ']}'
   exit 0
 fi
 
@@ -1746,7 +1746,6 @@ const TASK_READ_ONLY_COMMANDS = new Set([
   "get_available_thinking_levels", "get_session_stats", "get_fork_messages",
   "get_entries", "get_tree", "get_commands",
 ]);
-const MAX_SEND_BYTES = 1024 * 1024;
 const STATUS_THROTTLE_MS = 1_000;
 // Where the "journal adds a hop, so latency is bounded but nonzero" cost lands.
 const ATTACH_POLL_MS = 100;
@@ -5687,18 +5686,8 @@ function runTaskMode() {
 
     // Read stdin before taking the lock: the bytes arrive over ssh, and holding an
     // exclusive lock across a network read would stall every other writer.
-    const chunks = [];
-    let size = 0;
-    const buffer = Buffer.alloc(64 * 1024);
-    for (;;) {
-      let count;
-      try { count = fs.readSync(0, buffer, 0, buffer.length, null); } catch { break; }
-      if (count === 0) break;
-      size += count;
-      if (size > MAX_SEND_BYTES) taskFail("taskPayloadInvalid", "stdin exceeded its size limit");
-      chunks.push(Buffer.from(buffer.subarray(0, count)));
-    }
-    let bytes = Buffer.concat(chunks, size);
+    let bytes;
+    try { bytes = fs.readFileSync(0); } catch { taskFail("taskPayloadInvalid", "stdin read failed"); }
 
     // A keyed envelope is recognised only by its exact shape, so a bare pi command
     // — which is also a JSON object — can never be mistaken for one.
@@ -6358,8 +6347,8 @@ function runTaskMode() {
             if (!dropping) {
               if (stream === "stdout" && length <= MAX_EVENT_BYTES && length + piece.length > MAX_EVENT_BYTES) {
                 const prefix = Buffer.concat([...chunks, piece], 512).toString("utf8");
-                if (/^\s*\{\s*"type"\s*:\s*"tool_execution_end"/.test(prefix) ||
-                    prefix.includes('"type":"response","command":"get_entries"')) limit = 34 * MAX_EVENT_BYTES;
+                if (/^\s*\{\s*"type"\s*:\s*"(?:tool_execution_end|message_start|message_end|agent_end)"/.test(prefix) ||
+                    prefix.includes('"type":"response","command":"get_entries"')) limit = Infinity;
               }
               if (length + piece.length > limit) {
                 emit(stream, Buffer.concat([...chunks, piece], MAX_EVENT_BYTES), true);
@@ -6497,7 +6486,7 @@ function runTaskMode() {
     // writer closes, which would end input forwarding after the first --send.
     try {
       const net = require("node:net");
-      let inputPending = Buffer.alloc(0);
+      const inputChunks = [];
       const forwardInput = (line) => {
         let envelope = null;
         try { envelope = JSON.parse(line.toString("utf8")); } catch { /* bare Pi command */ }
@@ -6518,7 +6507,7 @@ function runTaskMode() {
             !/^[a-f0-9]{32}$/.test(envelope.attemptId) || typeof envelope.payload !== "string") return;
         let payloadBytes;
         try { payloadBytes = Buffer.from(envelope.payload, "base64"); } catch { return; }
-        if (payloadBytes.length === 0 || payloadBytes.length > MAX_SEND_BYTES ||
+        if (payloadBytes.length === 0 ||
             crypto.createHash("sha256").update(payloadBytes).digest("hex").slice(0, 32) !== envelope.fingerprint) return;
         const sendsPath = path.join(directory, "stdin.sends.json");
         const now = Date.now();
@@ -6547,14 +6536,17 @@ function runTaskMode() {
         try { child.stdin.write(payloadBytes, finalizeSend); } catch (error) { finalizeSend(error); }
       };
       const observeInput = (chunk) => {
-        inputPending = inputPending.length > 0 ? Buffer.concat([inputPending, chunk]) : chunk;
-        for (;;) {
-          const index = inputPending.indexOf(0x0a);
-          if (index === -1) break;
-          forwardInput(inputPending.subarray(0, index));
-          inputPending = inputPending.subarray(index + 1);
+        // Keep each fragment once. Recopying the entire prefix on every FIFO
+        // read makes large Base64 prompts quadratic in size.
+        let start = 0;
+        while (start < chunk.length) {
+          const end = chunk.indexOf(0x0a, start);
+          inputChunks.push(chunk.subarray(start, end < 0 ? chunk.length : end));
+          if (end < 0) break;
+          forwardInput(Buffer.concat(inputChunks));
+          inputChunks.length = 0;
+          start = end + 1;
         }
-        if (inputPending.length > MAX_SEND_BYTES * 2) inputPending = Buffer.alloc(0);
       };
       const fifoFd = fs.openSync(
         path.join(directory, "stdin.pipe"),

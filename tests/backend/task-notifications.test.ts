@@ -84,7 +84,7 @@ test("desktop task alerts follow successful settlements, even with a stale Windo
     emit("agent_start");
     reply("partial");
     emit("agent_settled", { aborted: true });
-    for (const reason of ["aborted", "error"]) {
+    for (const reason of ["aborted", "error", "length"]) {
       emit("agent_start");
       reply("partial", reason);
       emit("agent_settled");

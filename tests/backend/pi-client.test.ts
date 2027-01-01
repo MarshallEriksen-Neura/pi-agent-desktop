@@ -77,6 +77,7 @@ class FakePiProcess implements PiProcessPort {
 
 test("/compact forwards optional instructions to Pi without changing their contents", async () => {
   const { runBuiltinCommand } = await import("../../src/lib/pi/commands");
+  const { clearChatStore } = await import("../../src/lib/pi/chat");
   const process = new FakePiProcess();
   const client = configurePiClientForTests(process);
   try {
@@ -89,10 +90,132 @@ test("/compact forwards optional instructions to Pi without changing their conte
         type: "compact", customInstructions: "保留 API  约定\n和文件路径",
       });
       process.emitLine({ type: "response", command: "compact", id, success: true });
+      await Promise.resolve();
     }
     assert.equal(process.sent.length, 2);
   } finally {
+    clearChatStore(client.taskId);
     resetPiClientForTests();
+  }
+});
+
+test("/compact protects the active turn, pending summary and cancellation until the matching response", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runBuiltinCommand, canSubmitDuringCompaction } = await import("../../src/lib/pi/commands");
+  const { getChatStore, clearChatStore } = await import("../../src/lib/pi/chat");
+  const process = new FakePiProcess();
+  const client = configurePiClientForTests(process);
+  const chat = getChatStore(client.taskId);
+  try {
+    await client.start();
+    chat.getState().init();
+    chat.setState({ streaming: true });
+    assert.equal(runBuiltinCommand("/compact"), true);
+    assert.equal(process.sent.length, 0);
+    chat.setState({ streaming: false, compacting: "manual" });
+    assert.equal(canSubmitDuringCompaction(client.taskId, "another prompt"), false);
+    chat.setState({ compacting: "overflow" });
+    assert.equal(runBuiltinCommand("/compact"), true);
+    assert.equal(process.sent.length, 0);
+    chat.setState({ compacting: undefined });
+    runBuiltinCommand("/compact first");
+    const start = chat.getState().compactionNotice;
+    assert.equal(start?.phase, "running");
+    assert.equal(start?.customInstructions, "first");
+    process.emitLine({ type: "compaction_start", reason: "manual" });
+    assert.equal(chat.getState().compactionNotice, start);
+    const id = (process.sent[0] as { id: string }).id;
+    assert.equal(client.compactPending, true);
+    assert.equal(canSubmitDuringCompaction(client.taskId, "hello"), false);
+    runBuiltinCommand("/compact second");
+    context.mock.timers.tick(60_000);
+    assert.deepEqual(process.sent.map((c) => c.type), ["compact", "get_state"]);
+    const probe = process.sent[1] as { id: string };
+    process.emitLine({ type: "response", command: "get_state", id: probe.id, success: true, data: { isCompacting: true } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    process.emitLine({ type: "compaction_end", reason: "manual", aborted: true });
+    assert.equal(chat.getState().compactionNotice?.phase, "cancelled");
+    runBuiltinCommand("/compact");
+    assert.equal(process.sent.length, 2);
+    process.emitLine({ type: "response", command: "compact", id, success: false, error: "Compaction cancelled" });
+    assert.equal(client.compactPending, false);
+    assert.equal(canSubmitDuringCompaction(client.taskId, "hello"), true);
+    runBuiltinCommand("/compact third");
+    assert.equal(process.sent.length, 3);
+    await Promise.resolve();
+    assert.equal(chat.getState().compactionNotice?.customInstructions, "third");
+    process.emitLine({ type: "response", command: "compact", id: (process.sent[2] as { id: string }).id, success: true });
+    await Promise.resolve();
+    assert.equal(chat.getState().compactionNotice?.phase, "success");
+  } finally {
+    clearChatStore(client.taskId);
+    resetPiClientForTests();
+  }
+});
+
+test("manual compact keeps retry instructions on failure, ignores late replies and never retains the summary", async () => {
+  const { getChatStore, clearChatStore } = await import("../../src/lib/pi/chat");
+  const process = new FakePiProcess();
+  const client = configurePiClientForTests(process);
+  const chat = getChatStore(client.taskId);
+  try {
+    await client.start();
+    chat.getState().init();
+    const pending = chat.getState().compact("retain filenames");
+    const id = (process.sent[0] as { id: string }).id;
+    process.emitLine({ type: "response", command: "compact", id, success: false, error: "503 provider unavailable" });
+    await pending;
+    const failed = chat.getState().compactionNotice;
+    assert.equal(failed?.phase, "failed");
+    assert.equal(failed?.error, "503 provider unavailable");
+    const retry = chat.getState().compact(failed?.customInstructions);
+    const cmd = process.sent[1] as { id: string; customInstructions?: string };
+    assert.equal(cmd.customInstructions, "retain filenames");
+    process.emitLine({ type: "compaction_end", reason: "manual", result: {
+      summary: "sensitive content", tokensBefore: 83424, estimatedTokensAfter: 45499,
+    } });
+    const done = chat.getState().compactionNotice;
+    assert.equal(done?.phase, "success");
+    assert.equal(done?.tokensBefore, 83424);
+    assert.equal(done?.estimatedTokensAfter, 45499);
+    assert.equal(done?.customInstructions, undefined);
+    assert.doesNotMatch(JSON.stringify(done), /sensitive content/);
+    chat.getState().dismissCompaction();
+    process.emitLine({ type: "response", command: "compact", id: cmd.id, success: true, data: { summary: "sensitive content" } });
+    await retry;
+    assert.equal(chat.getState().compactionNotice, undefined);
+    const next = chat.getState().compact();
+    chat.getState().load([]);
+    process.emitLine({ type: "response", command: "compact", id: (process.sent[2] as { id: string }).id, success: false, error: "stale" });
+    await next;
+    assert.equal(chat.getState().compactionNotice, undefined);
+    const disconnected = chat.getState().compact();
+    process.emitExit(1);
+    await disconnected;
+    assert.equal(chat.getState().compactionNotice?.phase, "failed");
+    assert.equal(chat.getState().compacting, undefined);
+  } finally {
+    clearChatStore(client.taskId);
+    resetPiClientForTests();
+  }
+});
+
+test("a lost compact response is bounded when Pi is idle or its state probe fails", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const idle of [true, false]) {
+    const process = new FakePiProcess();
+    const client = new PiClient("test-task", process);
+    const pending = client.request({ type: "compact" }, 100);
+    context.mock.timers.tick(100);
+    const probe = process.sent[1] as { id: string };
+    if (idle) {
+      process.emitLine({ type: "response", command: "get_state", id: probe.id, success: true, data: { isCompacting: false } });
+    } else {
+      context.mock.timers.tick(5_000);
+    }
+    await assert.rejects(pending, (e: unknown) =>
+      e instanceof PiRequestError && e.kind === "timeout" && e.command === "compact");
+    assert.equal(client.compactPending, false);
   }
 });
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { useT } from "@/lib/i18n";
@@ -8,13 +8,14 @@ import { useT } from "@/lib/i18n";
 interface ImageLightboxProps {
   src: string | null;
   onClose: () => void;
+  controls?: ReactNode;
 }
 
 /**
  * Full-screen lightbox for previewing images (pasted attachments, sent images).
  * Click backdrop or press Escape to dismiss.
  */
-export function ImageLightbox({ src, onClose }: ImageLightboxProps) {
+export function ImageLightbox({ src, onClose, controls }: ImageLightboxProps) {
   const t = useT();
 
   // Close on Escape
@@ -82,7 +83,7 @@ export function ImageLightbox({ src, onClose }: ImageLightboxProps) {
             // eslint-disable-next-line @next/next/no-img-element
             style={{
               maxWidth: "min(92vw, 1200px)",
-              maxHeight: "88vh",
+              maxHeight: controls ? "calc(100dvh - 152px)" : "88vh",
               objectFit: "contain",
               borderRadius: 12,
               boxShadow: "0 8px 48px rgba(0,0,0,0.55)",
@@ -93,6 +94,7 @@ export function ImageLightbox({ src, onClose }: ImageLightboxProps) {
               cursor: "default",
             }}
           />
+          {controls}
         </motion.div>
       )}
     </AnimatePresence>

@@ -4,7 +4,7 @@ import type {
   PiProcessPort,
   PiProcessStartOptions,
 } from "../ports/pi-process";
-import { DEFAULT_TASK_ID } from "../ports/pi-process";
+import { DEFAULT_TASK_ID, PiInputTooLargeError } from "../ports/pi-process";
 import type { ExecutionBinding } from "../ports/execution-target";
 import { desktopInvoke } from "./invoke";
 import { ensureThinkingDefaults } from "../../pi/auto-thinking";
@@ -268,6 +268,10 @@ export class DesktopPiProcessPort implements PiProcessPort {
         ...(controllerId ? { controllerId } : {}),
       });
     } catch (error) {
+      // An older desktop backend may enforce a smaller limit than the UI.
+      const detail = error instanceof Error ? error.message : String(error);
+      const rejected = /^write to pi failed: process input exceeded (\d+) bytes$/.exec(detail);
+      if (rejected) throw new PiInputTooLargeError(Number(rejected[1]));
       if (controllerId && String(error).includes("taskControlRequired")) control?.onDenied();
       throw error;
     }

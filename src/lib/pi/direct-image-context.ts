@@ -1,6 +1,6 @@
 import type { ChatMessage } from "./chat";
 import type { PiImage } from "./protocol";
-import { dataUrlToPiImage, MAX_TOOL_IMAGES, MAX_TOTAL_CHARS, validToolImage } from "./tool-media";
+import { dataUrlToPiImage, MAX_TOOL_IMAGES, validToolImage } from "./tool-media";
 
 /** Only the first ordinary chat turn after a drawing needs a bridge into Pi's history. */
 function precedingDrawing(messages: readonly ChatMessage[], before: number, target: string) {
@@ -42,17 +42,14 @@ export function withDrawingContext(
   const drawing = message.startsWith("/") ? undefined : precedingDrawing(history, before, target);
   if (!drawing) return { message, images: explicit };
   const images = [...explicit];
-  let size = images.reduce((sum, image) => sum + image.data.length, 0);
+  // Explicit attachments don't consume a separate budget for the previous drawing.
   if (vision) for (const url of drawing.images) {
-    if (images.length >= MAX_TOOL_IMAGES) break;
     if (typeof url !== "string") continue;
     const output = dataUrlToPiImage(url);
     if (!output || !validToolImage(output.mimeType, output.data)) continue;
     const { mimeType, data } = output;
-    if (size + data.length > MAX_TOTAL_CHARS ||
-        images.some(image => image.mimeType === mimeType && image.data === data)) continue;
+    if (images.some(image => image.mimeType === mimeType && image.data === data)) continue;
     images.push(output);
-    size += data.length;
   }
   return { message: prefix(drawing.prompt, explicit.length, images.length - explicit.length) + message, images };
 }

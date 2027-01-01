@@ -5,9 +5,11 @@ import type { StoreApi, UseBoundStore } from "zustand";
 import type { RecordedDiffStat } from "./diff-stat";
 import { getPiClient, PiRequestError } from "./client";
 import { piRequestErrorText } from "./request-error";
+import { outputTruncation } from "./protocol";
 import type {
   PiCommand,
   PiEvent,
+  CompactionReason,
   AssistantMessageEvent,
   PiImage,
   InputReceipt,
@@ -67,6 +69,8 @@ export interface ChatMessage {
   streaming: boolean;
   /** true when this message represents a failed run (pi error / crash / not connected) */
   isError?: boolean;
+  /** Unrecovered output limit. Short Responses completions can signal exhausted context. */
+  truncated?: "length" | "short";
   /** one-line human summary of the failure — the headline of the error notice */
   errorText?: string;
   /** raw upstream/technical detail, shown monospaced under the summary */
@@ -113,9 +117,24 @@ export interface RetryState {
   rounds?: number;
 }
 
+export interface CompactionNotice {
+  phase: "running" | "success" | "cancelled" | "failed";
+  reason: CompactionReason;
+  startedAt: number;
+  endedAt?: number;
+  tokensBefore?: number;
+  estimatedTokensAfter?: number;
+  error?: string;
+  customInstructions?: string;
+}
+
 interface ChatStore {
   messages: ChatMessage[];
   streaming: boolean;
+  compacting?: CompactionReason;
+  compactionNotice?: CompactionNotice;
+  compact: (customInstructions?: string) => Promise<void>;
+  dismissCompaction: () => void;
   generatingImage: boolean;
   generateImage: (request: ImageTurnRequest) => Promise<void>;
   initialized: boolean;
@@ -394,10 +413,14 @@ export function createChatStore(taskId: string) {
   const promptRequestIds = new Map<string, string>();
   let promptWait: AbortController | undefined;
   let directCandidate: QueueEntry | undefined;
+  // Pi can omit a length-limited attempt and retry after compaction.
+  // Only a settled run with no replacement reply is a terminal truncation.
+  let pendingLength: { kind: NonNullable<ChatMessage["truncated"]>; detail?: string } | undefined;
   const deliveryWaits = new Set<AbortController>();
   const cancelPromptWaits = () => {
     promptWait?.abort();
     directCandidate = undefined;
+    pendingLength = undefined;
     for (const wait of deliveryWaits) wait.abort();
     deliveryWaits.clear();
   };
@@ -413,6 +436,41 @@ export function createChatStore(taskId: string) {
 
   return create<ChatStore>()((set, get) => {
     const piStore = () => getPiStore(taskId);
+
+    // The event and the RPC reply describe the same manual run. The object
+    // identifies that run even when a retry starts in the same millisecond.
+    const finishCompaction = (
+      run: CompactionNotice | undefined,
+      phase: Exclude<CompactionNotice["phase"], "running">,
+      result?: unknown,
+      error?: string,
+    ) => {
+      if (run?.phase !== "running" || get().compactionNotice !== run) return;
+      const counts = result as { tokensBefore?: unknown; estimatedTokensAfter?: unknown } | undefined;
+      const count = (value: unknown) =>
+        typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+      const notice: CompactionNotice = {
+        reason: run.reason, startedAt: run.startedAt, endedAt: Date.now(), phase,
+      };
+      if (phase === "success") {
+        notice.tokensBefore = count(counts?.tokensBefore);
+        notice.estimatedTokensAfter = count(counts?.estimatedTokensAfter);
+      } else if (phase === "failed") {
+        notice.error = error ? formatUpstreamError(error).slice(0, 500) : t("compaction.interrupted");
+        notice.customInstructions = run.customInstructions;
+      }
+      // Some hosts omit summarization_retry_finished on cancellation or exit.
+      // A stale retry would keep Stop visible and prevent a manual retry.
+      if (get().activeRetries.has(SUMMARY_RETRY_ID)) get().removeRetry(SUMMARY_RETRY_ID);
+      set((s) => ({
+        compacting: undefined,
+        compactionNotice: notice,
+        ...(phase === "success" && run.reason === "manual" ? {
+          messages: s.messages.map((m) => m.truncated
+            ? { ...m, truncated: undefined, errorText: t("agent.outputTruncated") } : m),
+        } : {}),
+      }));
+    };
 
     const reflectRequestFailure = (error: unknown) => {
       if (
@@ -511,12 +569,18 @@ export function createChatStore(taskId: string) {
       },
     });
 
+    const manualCompactionBlocksInput = () => {
+      if (get().compacting !== "manual" && !client.compactPending) return false;
+      useExtUi.getState().pushToast(t("compaction.inProgress"), "info", 4000, taskId);
+      return true;
+    };
+
     const deliverMidTurn = async (
       kind: DeliveryMode,
       text: string,
       images?: string[]
     ): Promise<void> => {
-      if (get().stopping || get().generatingImage) return;
+      if (get().stopping || get().generatingImage || manualCompactionBlocksInput()) return;
       const trimmed = text.trim();
       const piImages = (images ?? [])
         .map(dataUrlToPiImage)
@@ -779,10 +843,30 @@ export function createChatStore(taskId: string) {
       stopping: false,
       withdrawn: "",
       dismissWithdrawn: () => set({ withdrawn: "" }),
+      dismissCompaction: () => {
+        if (get().compactionNotice?.phase !== "running") set({ compactionNotice: undefined });
+      },
+      compact: async (customInstructions) => {
+        const s = get();
+        if (s.compacting || client.compactPending || s.streaming || s.stopping || s.generatingImage) return;
+        const run: CompactionNotice = { phase: "running", reason: "manual", startedAt: Date.now(), customInstructions };
+        set({ compacting: "manual", compactionNotice: run });
+        try {
+          const response = await client.request(
+            customInstructions ? { type: "compact", customInstructions } : { type: "compact" }, 60_000,
+          );
+          if (response.success) finishCompaction(run, "success", response.data);
+          else if (response.error === "Compaction cancelled") finishCompaction(run, "cancelled");
+          else finishCompaction(run, "failed", undefined, response.error);
+        } catch (error) {
+          finishCompaction(run, "failed", undefined, piRequestErrorText(error));
+        }
+      },
       activeRetries: new Map(),
 
       dispose: () => {
         lifecycle++;
+        set({ compacting: undefined, compactionNotice: undefined });
         discardImage();
         cancelPromptWaits();
         unsubscribeExtUi?.();
@@ -834,6 +918,7 @@ export function createChatStore(taskId: string) {
 
         client.on("agent_start", () => {
           promptActivityRevision += 1;
+          pendingLength = undefined;
           activeRunStarted = true;
           replyReady = false;
           activeRunHadOutput = false;
@@ -850,6 +935,7 @@ export function createChatStore(taskId: string) {
             return;
           }
           if (role && role !== "assistant") return;
+          pendingLength = undefined;
           replyReady = false;
           ensureAssistant();
         });
@@ -868,11 +954,13 @@ export function createChatStore(taskId: string) {
         });
 
         client.onExit((code, exit) => {
+          finishCompaction(get().compactionNotice, get().stopping ? "cancelled" : "failed");
           if (imageRun) return;
           lifecycle++;
           cancelPromptWaits();
           set((s) => ({
             stopping: false,
+            compacting: undefined,
             queue: [],
             messages: finishQueued(s.messages, s.queue, "unknown"),
           }));
@@ -1051,6 +1139,14 @@ export function createChatStore(taskId: string) {
           }
 
           const snapshot = e.message as { stopReason?: string } | undefined;
+          if (role === "assistant") {
+            const kind = outputTruncation(snapshot);
+            pendingLength = kind && { kind };
+            if (kind) {
+              ensureAssistant();
+              replyReady = false;
+            }
+          }
           if (snapshot?.stopReason === "aborted" || snapshot?.stopReason === "toolUse") {
             replyReady = false;
           }
@@ -1103,15 +1199,21 @@ export function createChatStore(taskId: string) {
           if (imageRun) return;
           const aborted = e.type === "agent_settled" && e.aborted;
           const { streaming, stopping, messages } = get();
+          if (get().compacting !== "manual") {
+            finishCompaction(get().compactionNotice, aborted || stopping ? "cancelled" : "failed");
+          }
           const finished = !aborted && !stopping && streaming;
+          const truncated = finished && pendingLength;
+          pendingLength = undefined;
           const emptyTerminal = finished && activeRunStarted && !activeRunHadOutput;
           const last = messages[messages.length - 1];
-          const notify = finished && replyReady && last?.role === "assistant" &&
+          const notify = finished && !truncated && replyReady && last?.role === "assistant" &&
             !last.isError && useUI.getState().notificationSettings.enabled;
           replyReady = false;
           set((s) => {
             const common = {
               streaming: false,
+              compacting: s.compacting === "manual" ? s.compacting : undefined,
               waiting: false,
               queue: [],
               // Same for a retry pi never closed with `auto_retry_end`: the turn is
@@ -1119,6 +1221,19 @@ export function createChatStore(taskId: string) {
               activeRetries: dropLoadingRetries(s.activeRetries),
             };
             const messages = finishQueued(s.messages, s.queue, "unknown");
+            if (truncated) {
+              return {
+                ...common,
+                messages: patchLastAssistant(messages, (m) => ({
+                  ...m,
+                  streaming: false,
+                  truncated: truncated.kind,
+                  isError: true,
+                  errorText: t(truncated.kind === "short" ? "agent.outputBudgetLow" : "agent.outputTruncated"),
+                  errorDetail: truncated.detail,
+                })),
+              };
+            }
             if (emptyTerminal) {
               return {
                 ...common,
@@ -1235,28 +1350,25 @@ export function createChatStore(taskId: string) {
           if (e.type !== "summarization_retry_finished") return;
           if (!get().activeRetries.has(SUMMARY_RETRY_ID)) return;
           get().removeRetry(SUMMARY_RETRY_ID);
-          useExtUi.getState().pushToast(t("summarization.finished"), "info", 3500);
+          if (!get().compacting) useExtUi.getState().pushToast(t("summarization.finished"), "info", 3500);
         });
 
-        // Context compaction: `aborted` is benign (user/agent cancelled it),
-        // `errorMessage` is a real failure. `willRetry` means pi re-sends the prompt
-        // by itself, so staying silent there avoids a confusing double signal.
+        client.on("compaction_start", (e) => {
+          if (e.type !== "compaction_start" || get().compacting) return;
+          set({
+            compacting: e.reason,
+            compactionNotice: { phase: "running", reason: e.reason, startedAt: Date.now() },
+          });
+        });
+
         client.on("compaction_end", (e: PiEvent) => {
           if (e.type !== "compaction_end") return;
-          if (e.errorMessage) {
-            useExtUi
-              .getState()
-              .pushToast(
-                t("compaction.failed", {
-                  error: formatUpstreamError(e.errorMessage).slice(0, 120),
-                }),
-                "error",
-                6000
-              );
-            return;
-          }
-          if (e.aborted) {
-            useExtUi.getState().pushToast(t("compaction.aborted"), "info", 4000);
+          const run = get().compactionNotice;
+          if (run?.phase !== "running" || (e.reason && run.reason !== e.reason)) return;
+          const phase = e.aborted ? "cancelled" : e.errorMessage || !e.result ? "failed" : "success";
+          finishCompaction(run, phase, e.result, e.errorMessage);
+          if (run.reason !== "manual" && !e.willRetry && pendingLength && (e.errorMessage || e.aborted)) {
+            pendingLength.detail = e.errorMessage ? formatUpstreamError(e.errorMessage) : t("compaction.aborted");
           }
         });
 
@@ -1289,7 +1401,7 @@ export function createChatStore(taskId: string) {
       },
 
       send: async (text, images) => {
-        if (get().stopping || get().generatingImage) return;
+        if (get().stopping || get().generatingImage || manualCompactionBlocksInput()) return;
         const trimmed = text.trim();
         const piImages = (images ?? [])
           .map(dataUrlToPiImage)
@@ -1354,7 +1466,7 @@ export function createChatStore(taskId: string) {
 
       retryLast: async () => {
         const s = get();
-        if (s.streaming || s.stopping) return;
+        if (s.streaming || s.stopping || manualCompactionBlocksInput()) return;
 
         // The prompt to re-run is the last user message; everything after it is the
         // failed turn, which this retry replaces. pi has no `regenerate` command, so
@@ -1442,8 +1554,10 @@ export function createChatStore(taskId: string) {
         const stopped = await stopping;
         if (generation !== lifecycle) return;
         if (!stopped) { set({ stopping: false }); return; }
+        finishCompaction(s.compactionNotice, "cancelled");
         set((st) => ({
           stopping: false,
+          compacting: undefined,
           streaming: false,
           waiting: false,
           queue: [],
@@ -1457,7 +1571,10 @@ export function createChatStore(taskId: string) {
         discardImage();
         cancelPromptWaits();
         promptRequestIds.clear();
-        set({ messages: [], streaming: false, generatingImage: false, stopping: false, withdrawn: "", waiting: false, queue: [] });
+        set({
+          messages: [], streaming: false, compacting: undefined, compactionNotice: undefined,
+          activeRetries: new Map(), generatingImage: false, stopping: false, withdrawn: "", waiting: false, queue: [],
+        });
       },
 
       load: (messages) => {
@@ -1472,6 +1589,9 @@ export function createChatStore(taskId: string) {
         }
         set({
           streaming: false,
+          compacting: undefined,
+          compactionNotice: undefined,
+          activeRetries: new Map(),
           generatingImage: false,
           stopping: false, withdrawn: "",
           waiting: false,

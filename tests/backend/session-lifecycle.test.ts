@@ -162,6 +162,15 @@ test("switching away and back rebuilds the chat client and restores autosave", a
     getPiStore("first").setState({ status: "ready" });
     replacement.setState({ streaming: false });
 
+    // Manual /compact can run without a streaming turn or a running Pi status.
+    const notice = { phase: "running", reason: "manual", startedAt: Date.now() } as const;
+    replacement.setState({ compacting: "manual", compactionNotice: notice });
+    await useSessions.getState().switchSession("second");
+    assert.equal(getChatStore("second").getState().compactionNotice, undefined);
+    await useSessions.getState().switchSession("first");
+    assert.equal(getChatStore("first").getState().compactionNotice, notice);
+    replacement.setState({ compacting: undefined, compactionNotice: undefined });
+
     // A failed flush must preserve the only copy of unsaved messages.
     await replacement.getState().send("not persisted yet");
     replacement.setState({ streaming: false });

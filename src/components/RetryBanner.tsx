@@ -181,11 +181,14 @@ function RetryBannerItem({
  */
 export function RetryBanner() {
   const activeRetries = useChat((s) => s.activeRetries);
+  const compacting = useChat((s) => s.compacting);
   const removeRetry = useChat((s) => s.removeRetry);
   const abort = useChat((s) => s.abort);
   const t = useT();
 
-  const items = [...activeRetries.entries()].map(([id, state]) => {
+  const items = [...activeRetries.entries()].filter(([, state]) =>
+    !compacting || state.scope !== "summarization"
+  ).map(([id, state]) => {
     let message: string;
     if (state.status === "loading") {
       let head = t(

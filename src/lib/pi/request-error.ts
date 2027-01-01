@@ -7,6 +7,11 @@ import { PiRequestError } from "./client";
 export function piRequestErrorText(error: unknown): string {
   if (error instanceof PiRequestError) {
     switch (error.kind) {
+      case "input-too-large":
+        if (!error.limitBytes) break;
+        return t("agent.piInputTooLarge", {
+          limit: String(error.limitBytes / (1024 * 1024)),
+        });
       case "send":
         return t("agent.piSendFailed", {
           command: error.command,

@@ -10,6 +10,7 @@ import { ImageLightbox } from "./ImageLightbox";
 import { LongTextModal } from "./LongTextModal";
 import { FileMentionMenu, type MentionStatus } from "./FileMentionMenu";
 import type { DeliveryMode, QueueEntry } from "@/lib/pi/chat";
+import type { CompactionReason } from "@/lib/pi/protocol";
 import { useT } from "@/lib/i18n";
 import { isLongText, longTextStats } from "@/lib/long-text";
 import { useUI } from "@/lib/store";
@@ -29,12 +30,14 @@ interface ComposerInputProps {
   imageComposer?: ReturnType<typeof useImageComposer>;
   stopping?: boolean;
   draft: string;
+  slashCommand?: string;
   setDraft: (value: string) => void;
   longTextDraft: string | null;
   setLongTextDraft: (value: string | null) => void;
   attachments: string[];
   setAttachments: (value: string[]) => void;
   streaming: boolean;
+  compacting?: CompactionReason;
   /** true while an auto-retry is in flight — also surfaces the Stop button */
   retrying?: boolean;
   busy: boolean;
@@ -69,12 +72,14 @@ export function ComposerInput({
   generatingImage,
   stopping = false,
   draft,
+  slashCommand,
   setDraft,
   longTextDraft,
   setLongTextDraft,
   attachments,
   setAttachments,
   streaming,
+  compacting,
   retrying = false,
   busy,
   connecting = false,
@@ -89,6 +94,7 @@ export function ComposerInput({
   seamless = false,
 }: ComposerInputProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const markerRef = useRef<HTMLDivElement>(null);
   const t = useT();
   const [previewSrc, setPreviewSrc] = useState<string | null>(null);
   const [editorTarget, setEditorTarget] = useState<"document" | "instruction" | null>(null);
@@ -102,9 +108,12 @@ export function ComposerInput({
   const showLongEditor = Boolean(draft.trim()) && (isLongText(draft) || textareaOverflowing);
   const hasLongTextDraft = Boolean(longTextDraft?.trim());
   const directImage = imageComposer?.active;
-  const canSend = !readOnly && !stopping && !generatingImage && !imageComposer?.blocked && !(directImage && busy)
+  const canSend = !readOnly && compacting !== "manual" && !stopping && !generatingImage && !imageComposer?.blocked && !(directImage && busy)
     && Boolean(draft.trim() || hasLongTextDraft || (!directImage && attachments.length > 0));
   const documentStats = longTextDraft !== null ? longTextStats(longTextDraft) : null;
+  // The compaction banner takes over Stop while it is visible.
+  const buttonSpace = compacting ? (canSend ? 52 : 14) : (streaming || retrying ? 90 : 52);
+  const fieldPadding = `0 ${buttonSpace + (showLongEditor ? 38 : 0)}px 0 14px`;
 
   /* ── @-mention completion ──────────────────────────────────────────────────
      Caret-based, unlike the slash menu: `@` can open a token anywhere in the
@@ -124,7 +133,7 @@ export function ComposerInput({
      spaces, and any query containing `@` matches no command name — but saying so
      here makes it structural instead of an argument, and costs only the
      pathological `/a=@b` case. Without it both would claim Enter. */
-  const slashPrefixActive = draft.startsWith("/") && !draft.includes(" ");
+  const slashPrefixActive = /^\/\S*$/.test(draft);
   const mentionToken =
     mentionDismissed || slashPrefixActive ? null : mentionTokenAt(draft, caret);
   const mentionQuery = mentionToken?.query ?? null;
@@ -505,48 +514,46 @@ export function ComposerInput({
           }
         }}
       >
-        {/* Textarea */}
-        <textarea
-          ref={textareaRef}
-          value={draft}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            setCaret(e.target.selectionStart ?? e.target.value.length);
-            setMentionDismissed(false); // typing re-opens an escaped menu
-          }}
-          onKeyDown={handleKeyDown}
-          onKeyUp={syncCaret}
-          onClick={syncCaret}
-          onSelect={syncCaret}
-          onPaste={onPaste}
-          placeholder={
-            generatingImage ? t("agent.drawWorking") : streaming
-              ? t(delivery === "steer" ? "agent.composerSteer" : "agent.composerQueue")
-              : busy
-                ? t("agent.composerBusy")
-                : connecting
-                  ? t("agent.composerConnecting")
-                  : t(imageComposer?.active ? "agent.drawPlaceholder" : "agent.composerIdle")
-          }
-          rows={2}
-          className="composer-textarea"
-          style={{
-            display: "block",
-            width: "100%",
-            marginTop: 14,
-            // room for the send button, plus Stop next to it while streaming
-            padding: `0 ${(streaming || retrying ? 90 : 52) + (showLongEditor ? 38 : 0)}px 0 14px`,
-            border: "none",
-            outline: "none",
-            background: "transparent",
-            overflowY: "auto",
-            fontSize: 13.5,
-            lineHeight: "20px",
-            color: "var(--text-primary)",
-            fontFamily: "var(--font-ui)",
-            resize: "none",
-          }}
-        />
+        <div className="composer-field">
+          {/* Paint only the token background. The native textarea owns text, selection and IME. */}
+          {slashCommand && (
+            <div ref={markerRef} className="composer-marker" aria-hidden="true" style={{ padding: fieldPadding }}>
+              <span>{slashCommand}</span>
+            </div>
+          )}
+          <textarea
+            ref={textareaRef}
+            value={draft}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setCaret(e.target.selectionStart ?? e.target.value.length);
+              setMentionDismissed(false); // typing re-opens an escaped menu
+            }}
+            onScroll={(e) => {
+              if (markerRef.current) markerRef.current.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`;
+            }}
+            onKeyDown={handleKeyDown}
+            onKeyUp={syncCaret}
+            onClick={syncCaret}
+            onSelect={syncCaret}
+            onPaste={onPaste}
+            placeholder={
+              compacting === "manual" ? t("compaction.draft") : generatingImage ? t("agent.drawWorking") : streaming
+                ? t(delivery === "steer" ? "agent.composerSteer" : "agent.composerQueue")
+                : busy
+                  ? t("agent.composerBusy")
+                  : connecting
+                    ? t("agent.composerConnecting")
+                    : t(imageComposer?.active ? "agent.drawPlaceholder" : "agent.composerIdle")
+            }
+            rows={2}
+            className="composer-textarea"
+            style={{
+              padding: fieldPadding,
+              color: slashCommand && draft.trimEnd() === slashCommand ? "var(--slash-ink)" : "var(--text-primary)",
+            }}
+          />
+        </div>
 
         {/* Send / Stop buttons — top right. While a turn is running both are
             present: the left one delivers into the run, Stop kills it. */}
@@ -582,7 +589,7 @@ export function ComposerInput({
               <Maximize2 size={14} />
             </motion.button>
           )}
-          {(streaming || retrying) && canSend && (
+          {(streaming || retrying || compacting) && canSend && (
             <motion.button
               onClick={() => onSubmit()}
               whileTap={{ scale: 0.9 }}
@@ -610,7 +617,7 @@ export function ComposerInput({
               {delivery === "steer" ? <Zap size={14} /> : <ListPlus size={14} />}
             </motion.button>
           )}
-          {streaming || retrying ? (
+          {compacting ? null : streaming || retrying ? (
             <motion.button
               onClick={onAbort}
               disabled={readOnly || stopping}

@@ -7,6 +7,7 @@ import {
 } from "../../src/lib/backend/desktop/pi-process";
 import type { ExecutionBinding } from "../../src/lib/backend/ports/execution-target";
 import { PiClient } from "../../src/lib/pi/client";
+import { PiInputTooLargeError } from "../../src/lib/backend/ports/pi-process";
 import { takeRemoteTaskControl, useRemoteTaskControl } from "../../src/lib/pi/remote-task-control";
 import type { RemoteTaskControlRequest } from "../../src/lib/backend/ports/remote-profiles";
 
@@ -75,6 +76,41 @@ const REMOTE_BINDING: ExecutionBinding = {
   remoteCwd: "/srv/work",
   launcherProtocolVersion: 1,
 };
+
+test("desktop forwards image prompts beyond the former byte limits without truncation", async () => {
+  const backend = new FakeDesktopBackend();
+  const port = new DesktopPiProcessPort("media", undefined, backend.dependencies);
+  await port.start();
+  try {
+    const data = "A".repeat(37 * 1024 * 1024);
+    await port.send({ type: "prompt", message: "看图", images: [{ type: "image", mimeType: "image/png", data }] });
+    const line = backend.calls.find(call => call.command === "pi_send")?.args?.line;
+    const sent = JSON.parse(String(line));
+    assert.equal(sent.images[0].data.length, data.length);
+    assert.ok(sent.images[0].data === data);
+    assert.equal(sent.message, "看图");
+  } finally {
+    await port.stop();
+  }
+});
+
+test("desktop recognizes an input limit rejection from an older Pi bridge", async () => {
+  const backend = new FakeDesktopBackend();
+  const port = new DesktopPiProcessPort("media", undefined, {
+    ...backend.dependencies,
+    invoke: async <T>(command: string, args?: Record<string, unknown>) => {
+      if (command === "pi_send") throw new Error("write to pi failed: process input exceeded 1048576 bytes");
+      return backend.dependencies.invoke<T>(command, args);
+    },
+  });
+  await port.start();
+  try {
+    await assert.rejects(port.send({ type: "prompt", message: "test" }),
+      (error) => error instanceof PiInputTooLargeError && error.limitBytes === 1048576);
+  } finally {
+    await port.stop();
+  }
+});
 
 test("local startup waits for thinking settings, attached SSH starts immediately and reattach skips preparation", async () => {
   const backend = new FakeDesktopBackend();

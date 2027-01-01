@@ -97,6 +97,19 @@ test("a direct drawing reaches the next chat prompt once, including on retry, wi
   assert.equal(prompts[3].images, undefined);
 });
 
+test("large explicit attachments do not crowd out the previous drawing", async () => {
+  const { ports, prompts } = setup();
+  const chat = getChatStore("draw");
+  getPiStore("draw").setState({ status: "ready" });
+  ports.piConfiguration.generateImage = async () => [png];
+  await chat.getState().generateImage(request);
+  const extra = "data:image/jpeg;base64," + "A".repeat(32 * 1024 * 1024);
+  await chat.getState().send("compare", [extra]);
+  assert.equal(prompts[0].images?.length, 2);
+  assert.equal(prompts[0].images?.[0].data.length, 32 * 1024 * 1024);
+  assert.equal(prompts[0].images?.[1].data, "eA==");
+});
+
 test("a queued drawing follow-up keeps the original bubble and visible question", async () => {
   const { ports, prompts, replies } = setup();
   const chat = getChatStore("draw");

@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { PiProcessExit, PiProcessPort } from "../../src/lib/backend/ports/pi-process";
+import { PiInputTooLargeError, type PiProcessExit, type PiProcessPort } from "../../src/lib/backend/ports/pi-process";
 import type { PiCommand } from "../../src/lib/pi/protocol";
 import { configurePiClientForTests, resetPiClientForTests } from "../../src/lib/pi/client";
 import { resetPiStoreForTests, getPiStore } from "../../src/lib/pi/store";
@@ -346,12 +346,32 @@ test("retryLast also names its streaming behavior", async () => {
   }
 });
 
+test("a legacy input limit rejection leaves Pi connected for the next message", async () => {
+  const { process, chat } = setup();
+  try {
+    const send = process.send.bind(process);
+    process.send = async (cmd) => {
+      if (cmd.type === "prompt" && cmd.images?.length) throw new PiInputTooLargeError(1024 * 1024);
+      return send(cmd);
+    };
+    await chat.getState().send("image", ["data:image/png;base64,AA=="]);
+    assert.equal(chat.getState().messages.at(-1)?.errorText, en["agent.piInputTooLarge"].replace("{limit}", "1"));
+    assert.equal(chat.getState().streaming, false);
+    assert.equal(getPiStore(TASK).getState().status, "ready");
+    await chat.getState().send("text only");
+    assert.ok(process.sent.some(cmd => cmd.type === "prompt" && cmd.message === "text only"));
+  } finally {
+    teardown();
+  }
+});
+
 test("retryLast reuses the request identity after an ambiguous send failure", async () => {
   const { process, chat } = setup();
   try {
     process.failPromptOnce = true;
     await chat.getState().send("retry safely");
     assert.equal(chat.getState().messages.at(-1)?.isError, true);
+    assert.equal(getPiStore(TASK).getState().status, "disconnected");
 
     // A real retry happens after the detached channel reports usable again.
     getPiStore(TASK).setState({ status: "ready", lastError: null });
@@ -534,6 +554,135 @@ test("a refused prompt does not claim the task stopped", async () => {
   } finally {
     teardown();
   }
+});
+
+test("a 16-token length stop retains the partial reply and the recovery error only at settlement", () => {
+  const { process, chat } = setup();
+  try {
+    process.emit({ type: "agent_start" });
+    process.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial" } });
+    process.emit({ type: "message_end", message: {
+      role: "assistant", stopReason: "length", rawStopReason: "incomplete.max_output_tokens", usage: { output: 16 },
+    } });
+    process.emit({ type: "agent_end", willRetry: false });
+    process.emit({ type: "compaction_start", reason: "overflow" });
+    assert.equal(chat.getState().compacting, "overflow");
+    assert.equal(chat.getState().messages.at(-1)?.isError, undefined);
+    process.emit({ type: "compaction_end", reason: "overflow", aborted: false, willRetry: false, errorMessage: "summary failed" });
+    assert.equal(chat.getState().compacting, undefined);
+    assert.equal(chat.getState().streaming, true);
+    process.emit({ type: "agent_settled" });
+    const last = chat.getState().messages.at(-1);
+    assert.equal(chat.getState().streaming, false);
+    assert.equal(last?.truncated, "short");
+    assert.equal(last?.text, "partial");
+    assert.equal(last?.isError, true);
+    assert.equal(last?.errorText, en["agent.outputBudgetLow"]);
+    assert.equal(last?.errorDetail, "summary failed");
+    assert.equal(useExtUi.getState().toasts.length, 0);
+
+    process.emit({ type: "compaction_start", reason: "manual" });
+    process.emit({ type: "compaction_end", reason: "manual", aborted: true });
+    assert.equal(chat.getState().messages.at(-1)?.truncated, "short");
+    process.emit({ type: "compaction_start", reason: "manual" });
+    process.emit({ type: "compaction_end", reason: "manual", aborted: false, result: { tokensBefore: 124458 } });
+    assert.equal(chat.getState().messages.at(-1)?.truncated, undefined);
+    assert.equal(chat.getState().messages.at(-1)?.text, "partial");
+  } finally { teardown(); }
+});
+
+test("a successful automatic length retry produces no truncation error or duplicate send", () => {
+  const { process, chat } = setup();
+  try {
+    process.emit({ type: "agent_start" });
+    process.emit({ type: "message_end", message: { role: "assistant", stopReason: "length" } });
+    process.emit({ type: "compaction_start", reason: "overflow" });
+    process.emit({ type: "compaction_end", reason: "overflow", aborted: false, willRetry: true, result: {} });
+    assert.equal(chat.getState().streaming, true);
+    process.emit({ type: "agent_start" });
+    process.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "complete" } });
+    process.emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+    process.emit({ type: "agent_settled" });
+    assert.equal(chat.getState().messages.at(-1)?.text, "complete");
+    assert.ok(!chat.getState().messages.some((m) => m.isError || m.truncated));
+    assert.equal(useExtUi.getState().toasts.length, 0);
+    assert.equal(process.sent.length, 0);
+  } finally { teardown(); }
+});
+
+test("ordinary length stops and aborted recovery do not imply an exhausted context window", () => {
+  const { process, chat } = setup();
+  try {
+    process.emit({ type: "agent_start" });
+    process.emit({ type: "message_end", message: {
+      role: "assistant", stopReason: "length", rawStopReason: "incomplete.max_output_tokens", usage: { output: 16384 },
+    } });
+    process.emit({ type: "agent_settled" });
+    assert.equal(chat.getState().messages.at(-1)?.truncated, "length");
+    assert.equal(chat.getState().messages.at(-1)?.errorText, en["agent.outputTruncated"]);
+    process.emit({ type: "agent_start" });
+    process.emit({ type: "message_end", message: { role: "assistant", stopReason: "length" } });
+    process.emit({ type: "compaction_start", reason: "overflow" });
+    process.emit({ type: "compaction_end", aborted: true });
+    process.emit({ type: "agent_settled", aborted: true });
+    assert.equal(chat.getState().messages.at(-1)?.isError, undefined);
+    assert.equal(chat.getState().compacting, undefined);
+    assert.equal(chat.getState().streaming, false);
+  } finally { teardown(); }
+});
+
+test("automatic compaction notices follow their task and ignore stale or malformed results", () => {
+  const { process, chat } = setup();
+  try {
+    process.emit({ type: "compaction_start", reason: "threshold" });
+    const running = chat.getState().compactionNotice;
+    assert.equal(running?.phase, "running");
+    assert.equal(running?.reason, "threshold");
+    chat.getState().dismissCompaction();
+    process.emit({ type: "compaction_end", reason: "manual", aborted: true });
+    assert.equal(chat.getState().compactionNotice, running);
+    process.emit({ type: "compaction_end", reason: "threshold", result: {
+      tokensBefore: -3, estimatedTokensAfter: "1000", summary: "secret",
+    } });
+    const done = chat.getState().compactionNotice;
+    assert.equal(done?.phase, "success");
+    assert.equal(done?.startedAt, running?.startedAt);
+    assert.equal(typeof done?.endedAt, "number");
+    assert.equal(done?.tokensBefore, undefined);
+    assert.equal(done?.estimatedTokensAfter, undefined);
+    assert.equal(useExtUi.getState().toasts.length, 0);
+    process.emit({ type: "compaction_start", reason: "overflow" });
+    process.emit({ type: "summarization_retry_scheduled", attempt: 1, maxAttempts: 3, delayMs: 30 });
+    assert.equal(chat.getState().activeRetries.size, 1);
+    process.emit({ type: "compaction_end", errorMessage: "provider unavailable" });
+    assert.equal(chat.getState().activeRetries.size, 0);
+    assert.equal(chat.getState().compactionNotice?.error, "provider unavailable");
+    assert.equal(chat.getState().compactionNotice?.phase, "failed");
+    chat.getState().clear();
+    process.emit({ type: "compaction_end", reason: "overflow", aborted: true });
+    assert.equal(chat.getState().compactionNotice, undefined);
+  } finally { teardown(); }
+});
+
+test("manual compaction blocks prompt paths and leaves Stop available without a streaming turn", async () => {
+  const { process, chat } = setup();
+  try {
+    process.emit({ type: "compaction_start", reason: "manual" });
+    assert.equal(chat.getState().compacting, "manual");
+    await chat.getState().send("blocked");
+    await chat.getState().steer("blocked");
+    await chat.getState().followUp("blocked");
+    assert.equal(process.sent.length, 0);
+    assert.equal(chat.getState().messages.length, 0);
+    await chat.getState().abort();
+    assert.deepEqual(process.sent.map((c) => c.type), ["clear_queue", "abort"]);
+    assert.equal(chat.getState().compacting, undefined);
+    assert.equal(chat.getState().compactionNotice?.phase, "cancelled");
+    process.emit({ type: "compaction_start", reason: "threshold" });
+    chat.getState().load([]);
+    assert.equal(chat.getState().compacting, undefined);
+    assert.equal(chat.getState().compactionNotice, undefined);
+  } finally { teardown(); }
 });
 
 test("agent_settled still wins over late content", () => {

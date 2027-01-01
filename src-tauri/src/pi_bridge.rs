@@ -593,64 +593,62 @@ pub fn pi_start(
     let target_for_sink = target_id.clone();
     let activity = Arc::new(PiActivity::default());
     let activity_for_sink = activity.clone();
-    let process =
-        PiProcess::spawn(
-            generation,
-            &spec,
-            ProcessLimits {
-                // Up to 32 MiB of inline images plus RPC and detached SSH framing.
-                max_tool_result_bytes: 36 * 1024 * 1024,
-                ..ProcessLimits::default()
-            },
-            move |event| match event {
-                ProcessEvent::Stdout(line) => {
-                    update_busy_from_line(&activity_for_sink, &line);
-                    let _ = app.emit(
-                        "pi://line",
-                        PiLineEvent {
-                            task_id: task_for_sink.clone(),
-                            generation,
-                            target_id: target_for_sink.clone(),
-                            line,
-                        },
-                    );
-                }
-                ProcessEvent::Stderr(line) => {
+    let process = PiProcess::spawn(
+        generation,
+        &spec,
+        ProcessLimits::desktop_rpc(),
+        move |event| match event {
+            ProcessEvent::Stdout(line) => {
+                update_busy_from_line(&activity_for_sink, &line);
+                let _ = app.emit(
+                    "pi://line",
+                    PiLineEvent {
+                        task_id: task_for_sink.clone(),
+                        generation,
+                        target_id: target_for_sink.clone(),
+                        line,
+                    },
+                );
+            }
+            ProcessEvent::Stderr(line) => {
+                let _ = app.emit(
+                    "pi://stderr",
+                    PiLineEvent {
+                        task_id: task_for_sink.clone(),
+                        generation,
+                        target_id: target_for_sink.clone(),
+                        line,
+                    },
+                );
+            }
+            ProcessEvent::Exit(exit) => {
+                let _ = app.emit(
+                    "pi://exit",
+                    PiExitEvent {
+                        task_id: task_for_sink.clone(),
+                        generation,
+                        target_id: target_for_sink.clone(),
+                        code: exit.code,
+                    },
+                );
+            }
+            ProcessEvent::Diagnostic(diagnostic) => {
+                if diagnostic.code == "process_output_line_too_large" {
                     let _ = app.emit(
                         "pi://stderr",
                         PiLineEvent {
                             task_id: task_for_sink.clone(),
                             generation,
                             target_id: target_for_sink.clone(),
-                            line,
-                        },
-                    );
-                }
-                ProcessEvent::Exit(exit) => {
-                    let _ = app.emit(
-                        "pi://exit",
-                        PiExitEvent {
-                            task_id: task_for_sink.clone(),
-                            generation,
-                            target_id: target_for_sink.clone(),
-                            code: exit.code,
-                        },
-                    );
-                }
-                ProcessEvent::Diagnostic(diagnostic) => {
-                    if diagnostic.code == "process_output_line_too_large" {
-                        let _ = app.emit("pi://stderr", PiLineEvent {
-                            task_id: task_for_sink.clone(),
-                            generation,
-                            target_id: target_for_sink.clone(),
                             line: diagnostic.code.to_string(),
-                        });
-                    }
-                    eprintln!("[pi-process:{}] {}", diagnostic.code, diagnostic.detail);
+                        },
+                    );
                 }
-            },
-        )
-        .map_err(|error| format!("failed to spawn Pi CLI `{executable_label}`: {error}"))?;
+                eprintln!("[pi-process:{}] {}", diagnostic.code, diagnostic.detail);
+            }
+        },
+    )
+    .map_err(|error| format!("failed to spawn Pi CLI `{executable_label}`: {error}"))?;
     runtime.processes.insert(
         task,
         ManagedProcess {

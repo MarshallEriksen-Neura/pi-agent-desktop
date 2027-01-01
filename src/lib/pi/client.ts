@@ -4,11 +4,13 @@ import {
   type PiCommand,
   type PiEvent,
   type PiResponse,
+  type PiState,
   parsePiLine,
 } from "./protocol";
 import { getPort } from "../backend/composition/container";
 import {
   DEFAULT_TASK_ID,
+  PiInputTooLargeError,
   type PiProcessExit,
   type PiProcessPort,
   type PiProcessStartOptions,
@@ -20,13 +22,14 @@ type EventCb = (e: PiEvent) => void;
 /** Cross-task listener — receives the originating task id alongside the event. */
 type AnyTaskEventCb = (taskId: string, e: PiEvent) => void;
 
-export type PiRequestErrorKind = "send" | "timeout" | "exit" | "stopped";
+export type PiRequestErrorKind = "send" | "input-too-large" | "timeout" | "exit" | "stopped";
 
 interface PiRequestErrorOptions {
   kind: PiRequestErrorKind;
   command: string;
   requestId: string;
   detail?: string;
+  limitBytes?: number;
   timeoutMs?: number;
   exitCode?: number | null;
 }
@@ -37,6 +40,7 @@ export class PiRequestError extends Error {
   readonly command: string;
   readonly requestId: string;
   readonly detail?: string;
+  readonly limitBytes?: number;
   readonly timeoutMs?: number;
   readonly exitCode?: number | null;
 
@@ -48,6 +52,7 @@ export class PiRequestError extends Error {
     this.command = options.command;
     this.requestId = options.requestId;
     this.detail = options.detail;
+    this.limitBytes = options.limitBytes;
     this.timeoutMs = options.timeoutMs;
     this.exitCode = options.exitCode;
   }
@@ -77,6 +82,14 @@ function errorDetail(error: unknown): string {
   }
 }
 
+function sendFailure(command: string, requestId: string, error: unknown): PiRequestError {
+  const limitBytes = error instanceof PiInputTooLargeError ? error.limitBytes : undefined;
+  return new PiRequestError({
+    kind: limitBytes === undefined ? "send" : "input-too-large",
+    command, requestId, detail: errorDetail(error), limitBytes,
+  });
+}
+
 function exitCode(exit: PiProcessExit): number | null {
   return exit.code ?? null;
 }
@@ -104,6 +117,14 @@ export class PiClient {
    * never missed, regardless of when consumers register listeners.
    */
   lastSessionId = "";
+
+  /** Compact replies arrive after the summary, including after compaction_end. */
+  get compactPending(): boolean {
+    for (const request of this.pending.values()) {
+      if (request.command === "compact") return true;
+    }
+    return false;
+  }
 
   constructor(taskId: string, process: PiProcessPort) {
     this.taskId = taskId;
@@ -190,12 +211,7 @@ export class PiClient {
     try {
       await this.process.send(cmd);
     } catch (error) {
-      throw new PiRequestError({
-        kind: "send",
-        command: cmd.type,
-        requestId: (cmd as { id?: string }).id ?? "-",
-        detail: errorDetail(error),
-      });
+      throw sendFailure(cmd.type, (cmd as { id?: string }).id ?? "-", error);
     }
   }
 
@@ -226,8 +242,18 @@ export class PiClient {
           detail: "The local response wait was cancelled",
         }));
       };
-      const timer = setTimeout(() => {
+      const onDeadline = async () => {
         if (this.pending.get(id) !== pending) return;
+        // Manual compact only replies after summarization. Extend the wait
+        // while Pi confirms it is working, never resend the command.
+        if (cmd.type === "compact") {
+          const state = await this.request<PiState>({ type: "get_state" }, 5_000).catch(() => null);
+          if (this.pending.get(id) !== pending) return;
+          if (state?.success && state.data?.isCompacting) {
+            pending.timer = setTimeout(onDeadline, timeoutMs);
+            return;
+          }
+        }
         const error = new PiRequestError({
           kind: "timeout",
           command: cmd.type,
@@ -243,10 +269,10 @@ export class PiClient {
         }
         this.pending.delete(id);
         pending.reject(error);
-      }, timeoutMs);
+      };
       const pending: PendingRequest = {
         command: cmd.type,
-        timer,
+        timer: setTimeout(onDeadline, timeoutMs),
         resolve: (response) => {
           cleanup();
           resolve(response as PiResponse<T>);
@@ -266,12 +292,7 @@ export class PiClient {
         if (this.pending.get(id) !== pending) return;
         this.pending.delete(id);
         clearTimeout(pending.timer);
-        pending.reject(new PiRequestError({
-          kind: "send",
-          command: cmd.type,
-          requestId: id,
-          detail: errorDetail(error),
-        }));
+        pending.reject(sendFailure(cmd.type, id, error));
       });
     });
   }

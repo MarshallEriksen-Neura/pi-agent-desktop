@@ -17,6 +17,28 @@ function entry(
   return { type: "message", id, parentId, timestamp, message };
 }
 
+test("restores a short output stop through context edits until compaction or a new answer", () => {
+  const entries = [
+    entry("u", null, { role: "user", content: "continue" }),
+    entry("a", "u", {
+      role: "assistant", content: "partial", stopReason: "length",
+      rawStopReason: "incomplete.max_output_tokens", usage: { output: 16 },
+    }),
+    { type: "context_edit", id: "e", parentId: "a", targetId: "a", replacement: null },
+  ];
+  const last = sessionEntriesToChatMessages({ entries, leafId: "e" }).at(-1);
+  assert.equal(last?.text, "partial");
+  assert.equal(last?.truncated, "short");
+  assert.equal(last?.isError, true);
+  for (const next of [
+    { type: "compaction", id: "next", parentId: "e", summary: "checkpoint" },
+    entry("next", "e", { role: "assistant", content: "complete", stopReason: "stop" }),
+  ]) {
+    const restored = sessionEntriesToChatMessages({ entries: [...entries, next], leafId: "next" });
+    assert.ok(!restored.some((m) => m.truncated || m.isError));
+  }
+});
+
 test("restores bounded raster image results without trusting file paths or active content", () => {
   const img = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" };
   const messages = sessionEntriesToChatMessages({ leafId: "res", entries: [
