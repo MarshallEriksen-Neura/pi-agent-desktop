@@ -10,6 +10,7 @@ import {
 } from "@appica/ui-react/collapsible";
 import { Spinner } from "@appica/ui-react/spinner";
 import { AGENT_PANEL_WIDTH_DEFAULT, useUI } from "@/lib/store";
+import { useAppearance } from "@/lib/appearance";
 import { useChatScroller } from "@/lib/use-chat-scroller";
 import {
   effectiveBindings,
@@ -120,6 +121,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const [isAtTop, setIsAtTop] = useState(true);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
+  // Virtuoso measures rows and the viewport with getBoundingClientRect(), but
+  // scrollTop and spacer padding use layout pixels. Cancel the root zoom on
+  // the scroller and restore it inside the measured rows and footer. Otherwise
+  // a tall message can leave an entire viewport of phantom space below it.
+  const fontScale = useAppearance((s) => s.fontScale);
   const { scrollerRef, totalListHeightChanged, stopScroll } = useChatScroller(taskId);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -421,8 +427,10 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const canScroll = !(isAtTop && isAtBottom);
   const scrollToEdge = () => {
     stopScroll();
-    virtuosoRef.current?.scrollTo({
-      top: isAtBottom ? 0 : Number.MAX_SAFE_INTEGER,
+    // Keep targeting the last row as newly measured messages move the bottom.
+    virtuosoRef.current?.scrollToIndex({
+      index: isAtBottom ? 0 : "LAST",
+      align: isAtBottom ? "start" : "end",
       behavior: "smooth",
     });
   };
@@ -549,7 +557,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
           increaseViewportBy={{ top: 600, bottom: 600 }}
           computeItemKey={(_index, m) => m.id}
           className="material"
-          style={{ height: "100%" }}
+          style={{ height: "100%", zoom: 1 / fontScale }}
           components={
             {
               // Top of the scroll area (does NOT stick) — only the empty-state
@@ -572,7 +580,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
               // produced nothing visible yet, so it reads as the first row of the
               // activity list rather than a loading panel.
               Footer: () => (
-              <div className="sd-measure" style={{ display: "flow-root", padding: "0 12px 6px" }}>
+              <div className="sd-measure" style={{ display: "flow-root", padding: "0 12px 6px", zoom: fontScale }}>
                 <AnimatePresence>
                   {waitingForFirstToken && (
                     <motion.div
@@ -612,7 +620,7 @@ function LocalAgentPanel({ width }: { width?: number }) {
             // straight out of the box Virtuoso measures. Every row then under-reports
             // by ~7px: the bottom spacer comes out short, scrollHeight grows as you
             // arrive, and the transcript can never reach its own end.
-            <div className="sd-measure" style={{ display: "flow-root", padding: "0 12px" }}>
+            <div className="sd-measure" style={{ display: "flow-root", padding: "0 12px", zoom: fontScale }}>
               <MessageBubble
                 key={m.id}
                 m={m}

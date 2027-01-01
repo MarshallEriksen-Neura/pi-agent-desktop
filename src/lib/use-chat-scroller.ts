@@ -1,6 +1,5 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 
-const EASE_MS = 135;
 const PRECISION_GAP_MS = 160;
 
 function hasNestedScroller(target: EventTarget | null, transcript: HTMLElement) {
@@ -13,25 +12,21 @@ function hasNestedScroller(target: EventTarget | null, transcript: HTMLElement) 
 }
 
 function attachWheel(node: HTMLElement, content: HTMLElement | null) {
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   let height = 0;
   let boost = 0;
   let precisionUntil = 0;
-  let frame: number | null = null;
-  let remaining = 0;
-  let lastFrame = 0;
-  let end = 0;
-
-  function stop() {
-    if (frame !== null) cancelAnimationFrame(frame);
-    frame = null;
-    remaining = 0;
-  }
+  // Kept as a stable boundary for prompt/session transitions. Each wheel step
+  // is applied synchronously, so there is no animation queue to cancel.
+  function stop() {}
 
   function updateHeight(total: number) {
-    const screens = height ? total / height : 0;
+    // Prefer the scroller's current layout height. Virtuoso may publish its
+    // virtual total one render before its spacer has been committed, and using
+    // that transient value for a pending animation is what used to overshoot
+    // the rendered range.
+    const currentTotal = Math.max(total, node.scrollHeight);
+    const screens = height ? currentTotal / height : 0;
     boost = screens > 3 ? Math.min(3, 0.65 * Math.log2(screens / 3)) : 0;
-    if (!boost) stop();
   }
 
   // Virtuoso reports its virtual height. The plain remote transcript has a
@@ -44,18 +39,6 @@ function attachWheel(node: HTMLElement, content: HTMLElement | null) {
   observer.observe(node);
   if (content) observer.observe(content);
   measure();
-
-  function tick(now: number) {
-    frame = null;
-    // Ease only the unconsumed distance so row measurements can adjust scrollTop.
-    const timeLeft = Math.max(0, end - now);
-    const ratio = Math.min(1, timeLeft / (end - lastFrame));
-    const next = Math.round(remaining * ratio ** 3);
-    node.scrollTop += remaining - next;
-    remaining = next;
-    lastFrame = now;
-    if (remaining) frame = requestAnimationFrame(tick);
-  }
 
   function onWheel(event: WheelEvent) {
     const mode = event.deltaMode;
@@ -75,36 +58,28 @@ function attachWheel(node: HTMLElement, content: HTMLElement | null) {
 
     const delta = pixels ? event.deltaY : event.deltaY * (parseFloat(getComputedStyle(node).lineHeight) || 16);
     const weight = pixels ? Math.min(1, (Math.abs(delta) - 40) / 60) : 1;
-    const step = Math.min(Math.abs(delta) * (1 + boost * weight), height * 0.75);
+    // Keep the jump below the transcript's 600px Virtuoso overscan. This is
+    // deliberately based on layout pixels after the zoom compensation in the
+    // panel, so the guarantee holds at every supported text scale.
+    const step = Math.min(Math.abs(delta) * (1 + boost * weight), height * 0.5, 480);
     if (step <= Math.abs(delta)) return stop();
 
     event.preventDefault();
-    if (reducedMotion.matches) {
-      stop();
-      node.scrollTop += Math.sign(delta) * step;
-      return;
-    }
-    if (delta * remaining < 0) stop();
-    // Merge successive notches into one animation with a bounded tail.
-    remaining = Math.sign(delta) * Math.round(Math.min(height, Math.abs(remaining) + step));
-    end = now + EASE_MS;
-    if (frame === null) {
-      lastFrame = now;
-      frame = requestAnimationFrame(tick);
-    }
+    // Apply one bounded native-layout step per wheel event. Queueing an eased
+    // scroll across frames allowed Virtuoso to remeasure a row while the old
+    // target was still pending, producing a blank virtual range. A single
+    // clamped step preserves the long-transcript acceleration and lets
+    // Virtuoso receive a normal scroll event immediately.
+    const max = Math.max(0, node.scrollHeight - node.clientHeight);
+    node.scrollTop = Math.min(max, Math.max(0, node.scrollTop + Math.sign(delta) * step));
   }
 
   node.addEventListener("wheel", onWheel, { passive: false });
-  node.addEventListener("pointerdown", stop);
-  node.addEventListener("keydown", stop);
   return {
     stop, updateHeight,
     detach() {
-      stop();
       observer.disconnect();
       node.removeEventListener("wheel", onWheel);
-      node.removeEventListener("pointerdown", stop);
-      node.removeEventListener("keydown", stop);
     },
   };
 }
