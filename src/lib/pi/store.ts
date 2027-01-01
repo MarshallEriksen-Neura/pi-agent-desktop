@@ -340,6 +340,12 @@ export function createPiStore(taskId: string, executionBinding?: ExecutionBindin
           if (!activityHooked) {
             activityHooked = true;
             client.on("agent_start", () => set({ status: "running" }));
+            client.on("extension_ui_request", (event) => {
+              if (event.type === "extension_ui_request" && event.method === "notify" &&
+                  (event.message === "pi-desktop:vision-rejected" || event.message === "pi-desktop:vision-unavailable")) {
+                void refreshThinkingSnapshot();
+              }
+            });
             client.on("agent_settled", () => {
               set({ status: "ready" });
               void refreshStats();

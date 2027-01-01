@@ -20,7 +20,7 @@ export type EditableModel = Pick<CustomModelDef,
 export type ModelFields = { [K in Exclude<keyof EditableModel, "id">]?: EditableModel[K] | null } & {
   compat?: Partial<Record<ThinkingFlag, boolean | null>>;
 };
-export const CHAT_CAPABILITY_KEYS = ["reasoning", "thinkingLevelMap", "contextWindow", "maxTokens", "compat"] as const;
+export const CHAT_CAPABILITY_KEYS = ["reasoning", "thinkingLevelMap", "contextWindow", "maxTokens", "compat", "input"] as const;
 export type ChatCapabilities = Pick<CustomModelDef, typeof CHAT_CAPABILITY_KEYS[number]>;
 export type ModelConfigurationChange =
   | { kind: "provider.remove"; providerId: string }

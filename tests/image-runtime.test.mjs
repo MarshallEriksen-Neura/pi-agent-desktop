@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile, mkdtemp, unlink, rmdir, readdir } from "node:fs/promises";
+import { readFile, writeFile, mkdtemp, unlink, rmdir, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -23,7 +23,7 @@ test("Agent registration preserves existing image APIs and avoids taking over na
     getRegisteredNativeProvider: name => name === "native" ? {} : undefined,
   };
   extension.default({
-    on: (event, handler) => { assert.equal(event, "session_start"); handler({}, { modelRegistry: registry }); },
+    on: (event, handler) => { if (event === "session_start") handler({}, { modelRegistry: registry }); },
     registerProvider: (name, options) => registered.set(name, options),
   });
   assert.deepEqual([...registered.keys()], ["mock"]);
@@ -31,6 +31,73 @@ test("Agent registration preserves existing image APIs and avoids taking over na
   assert.equal(images["openai-responses-image"], original);
   assert.equal(typeof images["openai-images"].generateImages, "function");
   assert.equal(images["openrouter-images"], undefined);
+});
+
+test("automatic chat vision respects explicit inputs, native metadata, blocks and scoped provider rejections", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "desktop-vision-"));
+  const prior = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(async () => {
+    if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prior;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const file = join(dir, "models.json");
+  const baseUrl = "https://example.invalid/v1";
+  const models = [{ id: "custom" }, { id: "manual", input: ["text"] }, { id: "overridden" },
+    { id: "plain" }, { id: "custom", type: "image" }, { id: "other", type: "classifier" }];
+  const config = { providers: { proxy: { baseUrl, models, modelOverrides: { overridden: { input: ["text"] } } } } };
+  const save = () => writeFile(file, JSON.stringify(config));
+  await save();
+  const api = "openai-responses";
+  const events = {};
+  const notes = [];
+  let blocked = false;
+  const model = id => ({ provider: "proxy", api, baseUrl, id, input: ["text"] });
+  const ctx = { model: model("custom"), ui: { notify: text => notes.push(text) }, modelRegistry: {
+    find: (provider, id) => provider === "openai" && id === "plain" ? { api, input: ["text"] } : undefined,
+  } };
+  extension.default({
+    on: (name, fn) => { events[name] = fn; },
+    getSettings: () => ({ images: { blockImages: blocked } }),
+  });
+  const run = (name, event = {}) => events[name](event, ctx);
+  run("session_start");
+  assert.deepEqual(ctx.model.input, ["text", "image"]);
+  for (const id of ["plain", "manual", "other", "overridden", "builtin"]) {
+    const selected = model(id);
+    run("model_select", { model: selected });
+    assert.deepEqual(selected.input, ["text"], id);
+  }
+  blocked = true;
+  assert.deepEqual(run("input", { images: [{}] }), { action: "handled" });
+  assert.equal(notes.pop(), "pi-desktop:vision-blocked");
+  blocked = false;
+  const fail = (errorMessage, image = true) => {
+    run("message_end", { message: { role: "user", content: [{ type: image ? "image" : "text" }] } });
+    run("message_end", { message: { role: "assistant", provider: "proxy", model: "custom",
+      stopReason: "error", errorMessage } });
+  };
+  const unsupported = "This model does not support image inputs.";
+  fail(unsupported, false);
+  fail("This model does not support image format webp");
+  fail("429 rate limited");
+  assert.deepEqual(notes, []);
+  fail(unsupported);
+  assert.equal(notes.pop(), "pi-desktop:vision-rejected");
+  assert.equal(await readFile(file, "utf8"), JSON.stringify(config));
+  ctx.model = model("custom");
+  run("session_start");
+  assert.deepEqual(ctx.model.input, ["text"]);
+  assert.deepEqual(run("input", { images: [{}] }), { action: "handled" });
+  assert.equal(notes.pop(), "pi-desktop:vision-unavailable");
+  assert.equal(run("input", { text: "hello" }), undefined);
+  models[0].input = ["text", "image"];
+  await save();
+  ctx.model.input = ["text", "image"];
+  run("session_start");
+  assert.equal(run("input", { images: [{}] }), undefined);
+  assert.deepEqual(ctx.model.input, ["text", "image"]);
 });
 
 // Optional integration with the same installed Pi entry point the Tauri host resolves.
@@ -132,7 +199,9 @@ test("installed Pi resolves scoped credentials and routes direct and Agent image
   try {
     const registry = new pi.ModelRegistry(runtime);
     extension.default({
-      on: (_, handler) => handler({}, { modelRegistry: registry, model: runtime.getModel("fixture", "main") }),
+      on: (event, handler) => {
+        if (event === "session_start") handler({}, { modelRegistry: registry, model: runtime.getModel("fixture", "main") });
+      },
       registerProvider: (name, config) => registry.registerProvider(name, config),
     });
     const result = await registry.generateImages(registry.getModelOfType("image", "fixture", id),

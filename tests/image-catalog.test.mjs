@@ -9,6 +9,18 @@ import test from "node:test";
 
 const source = (await Promise.all(["protocols", "runtime", "sidecar"].map(part =>
   readFile(new URL(`../src-tauri/src/image_${part}.mjs`, import.meta.url), "utf8")))).join("\n");
+const runtimeSource = await readFile(new URL("../src-tauri/src/image_runtime.mjs", import.meta.url), "utf8");
+const { readChatVision, rememberVisionRejection } = await import("data:text/javascript;base64," +
+  Buffer.from(runtimeSource + "\nexport { readChatVision, rememberVisionRejection };").toString("base64"));
+
+function useProfile(t, dir) {
+  const original = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (original === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = original;
+  });
+}
 const protocol = {
   id: "custom-paint", label: "Painter", path: "paint",
   body: { model: "$model", text: "$prompt" }, resultPath: "images.*.b64_json",
@@ -139,6 +151,17 @@ async function loopback(t) {
       res.writeHead(302, { location: "/other/models" }).end();
     } else if (req.url === "/error/models") {
       res.writeHead(403).end("leaked-key");
+    } else if (req.url === "/vision/models") {
+      res.end(JSON.stringify({ data: [
+        { id: "private-vision", input_modalities: ["text", "image"] },
+        { id: "private-text", architecture: { input_modalities: ["text"] } },
+        { id: "private-input", input: ["IMAGE"] },
+        { id: "private-yes", capabilities: { vision: true } },
+        { id: "private-no", capabilities: { vision: false } },
+        { id: "private-editor", supported_endpoints: ["images/edits"] },
+        { id: "private-output", output_modalities: ["image"] },
+        { id: "private-unknown" },
+      ] }));
     } else if (req.url.startsWith("/google/models")) {
       if (req.url.includes("pageToken=")) res.end(JSON.stringify({ models: [{ name: "models/plain" }] }));
       else res.end(JSON.stringify({ models: [{ name: "models/custom", outputModalities: ["IMAGE"] }], nextPageToken: "next" }));
@@ -191,6 +214,73 @@ async function verifyDiscovery(t, dist) {
     assert.equal(requests.length, 5);
   }
 }
+
+test("chat vision caches explicit provider declarations only and honors scoped, expiring rejections", async t => {
+  const { configure, run, dir } = await fixture(t);
+  const { root } = await loopback(t);
+  const provider = "private-provider";
+  const base = root + "/vision";
+  useProfile(t, dir);
+  await configure({ [provider]: { baseUrl: base, apiKey: "fixture-secret" } });
+  const check = id => readChatVision(provider, base, id);
+  const discover = () => run({ operation: "discover", provider });
+  const cache = join(dir, ".pi-desktop-vision-catalog-v1.json");
+  await run({ operation: "catalog" });
+  assert.equal(check("private-vision"), undefined);
+  await assert.rejects(readFile(cache), { code: "ENOENT" });
+  const result = await discover();
+  assert.equal(result.catalog.models.length, 8);
+  assert.deepEqual(Object.keys(result.catalog).sort(), ["issues", "models", "protocols"]);
+  assert.deepEqual(result.catalog.models.map(m => check(m.id)),
+    [true, false, true, true, false, undefined, undefined, undefined]);
+  assert.equal(readChatVision("other", base, "private-vision"), undefined);
+  assert.equal(readChatVision(provider, base + "/other", "private-vision"), undefined);
+  assert.doesNotMatch(await readFile(cache, "utf8"), /private-|127\.0\.0\.1|fixture-secret/);
+  rememberVisionRejection(provider, base, "private-vision");
+  assert.equal(check("private-vision"), false);
+  assert.equal(check("private-yes"), true);
+  assert.equal(readChatVision("other", base, "private-vision"), undefined);
+  assert.equal(readChatVision(provider, base + "/other", "private-vision"), undefined);
+  await discover();
+  assert.equal(check("private-vision"), false);
+  const rejected = join(dir, ".pi-desktop-vision-rejected-v1.json");
+  assert.doesNotMatch(await readFile(rejected, "utf8"), /private-|127\.0\.0\.1|fixture-secret/);
+  const other = join(dir, "project");
+  await mkdir(other);
+  process.env.PI_CODING_AGENT_DIR = other;
+  assert.equal(check("private-vision"), undefined);
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.mock.timers.tick(8 * 86400000);
+  assert.equal(check("private-vision"), true);
+  t.mock.timers.tick(23 * 86400000);
+  assert.equal(check("private-vision"), undefined);
+});
+
+test("unsafe vision files are ignored and cannot block provider discovery or overwrite another file", async t => {
+  const { configure, run, dir } = await fixture(t);
+  const { root } = await loopback(t);
+  const base = root + "/vision";
+  useProfile(t, dir);
+  await configure({ demo: { baseUrl: base } });
+  const cache = join(dir, ".pi-desktop-vision-catalog-v1.json");
+  const rejected = join(dir, ".pi-desktop-vision-rejected-v1.json");
+  const other = join(dir, "other");
+  await writeFile(other, "keep");
+  await link(other, cache);
+  await link(other, rejected);
+  assert.ok((await run({ operation: "discover", provider: "demo" })).catalog);
+  rememberVisionRejection("demo", base, "private-vision");
+  assert.equal(readChatVision("demo", base, "private-vision"), undefined);
+  assert.equal(await readFile(other, "utf8"), "keep");
+  assert.equal(await readFile(cache, "utf8"), "keep");
+  assert.equal(await readFile(rejected, "utf8"), "keep");
+  await unlink(rejected);
+  await unlink(cache);
+  await writeFile(cache, "x".repeat(2 * 1024 * 1024 + 1));
+  assert.ok((await run({ operation: "discover", provider: "demo" })).catalog);
+  assert.equal(readChatVision("demo", base, "private-vision"), undefined);
+});
 
 test("discovery separates image, edit, vision and unknown models and refuses redirects", t => verifyDiscovery(t));
 test("installed Pi resolves provider-level discovery auth with no configured model entries",

@@ -17,7 +17,7 @@ import {
   matchesBinding,
   shortcutById,
 } from "@/lib/shortcuts";
-import { useChat, getChatStore, type ChatMessage, type DeliveryMode } from "@/lib/pi/chat";
+import { useChat, getChatStore, imageInputIssue, type ChatMessage, type DeliveryMode } from "@/lib/pi/chat";
 import { usePi, getPiStore } from "@/lib/pi/store";
 import { sessionDisplayName, useSessions, type ChatSessionMeta } from "@/lib/pi/sessions";
 import { focusSession, useTaskContext } from "@/lib/pi/task-context";
@@ -325,6 +325,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
     const text = prompt;
     const images = attachments;
     if (!text && images.length === 0) return;
+    const issue = images.length ? imageInputIssue(taskId) : undefined;
+    if (issue) {
+      useExtUi.getState().pushToast(issue, "warning", 7500, taskId);
+      return;
+    }
     setDraft("");
     setLongTextDraft(null);
     setAttachments([]);

@@ -293,7 +293,7 @@ struct CapabilitiesReply {
 
 /// This build's embedded launcher revision. Must equal `launcherRevision` in
 /// `remote-launcher/pi-desktop-launcher`; a test pins the two together.
-const LAUNCHER_REVISION: u32 = 45;
+const LAUNCHER_REVISION: u32 = 46;
 /// The task-state version this build's launcher reads and writes.
 const LAUNCHER_STATUS_VERSION: u32 = 1;
 
@@ -3925,6 +3925,16 @@ pub async fn remote_pi_management_request(
                 });
             if edits_thinking && !probe.capabilities.iter().any(|c| c == "pi-models-thinking-v1") {
                 return Err("launcher-upgrade-required: pi-models-thinking-v1".into());
+            }
+            let edits_chat_input = operation == "mutateModels"
+                && request["changes"].as_array().is_some_and(|changes| {
+                    changes.iter().any(|change| {
+                        change["kind"] == "model.capabilities"
+                            && change["fields"].get("input").is_some()
+                    })
+                });
+            if edits_chat_input && !probe.capabilities.iter().any(|c| c == "pi-models-vision-v1") {
+                return Err("launcher-upgrade-required: pi-models-vision-v1".into());
             }
             let edits_chat_limits = operation == "mutateModels"
                 && request["changes"].as_array().is_some_and(|changes| {

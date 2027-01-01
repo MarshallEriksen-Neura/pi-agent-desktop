@@ -46,6 +46,14 @@ test("SSH chat overrides send only changed fields, using null to restore Pi limi
   }]);
 });
 
+test("SSH chat vision overrides can force text and return to automatic input", () => {
+  const auto = { providers: { p: {} } };
+  const off = { providers: { p: { modelOverrides: { m: { input: ["text" as const] } } } } };
+  const edit = { kind: "model.capabilities", providerId: "p", modelId: "m" };
+  assert.deepEqual(remoteModelChanges(auto, off), [{ ...edit, fields: { input: ["text"] } }]);
+  assert.deepEqual(remoteModelChanges(off, auto), [{ ...edit, fields: { input: null } }]);
+});
+
 test("SSH model diffs keep typed metadata and omit credentials", () => {
   const changes = remoteModelChanges({ providers: {} }, { providers: { custom: {
     models: [{ id: "paint", api: "openrouter-images", type: "image", output: ["image"], headers: { secret: "hidden" } },

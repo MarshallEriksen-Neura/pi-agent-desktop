@@ -2,6 +2,7 @@
 
 import { create } from "zustand";
 import { getChatStore, clearChatStore, clearChatStores, type ChatMessage } from "./chat";
+import { restoreDrawingPrompts } from "./direct-image-context";
 import { getPiStore, clearPiStore, clearPiStores } from "./store";
 import { getPiClient, disposeAllPiClients, disposePiClient } from "./client";
 import { prepareRemoteBinding } from "./remote-task-binding";
@@ -744,7 +745,7 @@ function withImageTurns(native: ChatMessage[], cached: ChatMessage[], binding?: 
     }
     merged.push(message);
   }
-  return merged.concat(native.slice(offset));
+  return restoreDrawingPrompts(merged.concat(native.slice(offset)), piManagementTargetKey(binding, null));
 }
 
 /**

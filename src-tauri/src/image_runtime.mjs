@@ -2,7 +2,7 @@
 import * as imageFs from "node:fs";
 import * as imagePath from "node:path";
 import { homedir as imageHome } from "node:os";
-import { createHash as imageHash } from "node:crypto";
+import { createHash as imageHash, randomUUID as imageUuid } from "node:crypto";
 
 const directImageApis = new Set(["openai-images", "openai-responses-image", "google-generative-ai-image", "xai-images"]);
 
@@ -10,6 +10,96 @@ function imageProtocolDirectory() {
   const home = imageHome();
   const root = process.env.PI_CODING_AGENT_DIR || imagePath.join(home, ".pi", "agent");
   return imagePath.resolve(root.replace(/^~(?=[/\\]|$)/, () => home), "image-apis");
+}
+
+// Keep provider declarations and actual rejections separate so a parallel
+// discovery cannot replace a rejection. Neither file holds raw configuration.
+const visionSnapshots = new Map();
+const visionCacheBytes = 2 * 1024 * 1024;
+const visionCacheLimit = 16384;
+const visionDay = 86400000;
+
+function visionKey(provider, baseUrl, modelId) {
+  if (![provider, baseUrl, modelId].every(v => typeof v === "string" && v.trim())) throw Error("missingModel");
+  return imageHash("sha256").update(JSON.stringify([provider, baseUrl, modelId])).digest("hex");
+}
+
+function visionSnapshot(kind) {
+  const dir = imagePath.dirname(imageProtocolDirectory());
+  if (!imageFs.lstatSync(dir).isDirectory()) throw Error("unavailable");
+  const file = imagePath.join(dir, ".pi-desktop-vision-" + kind + "-v1.json");
+  const info = imageFs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return { file, entries: new Map() };
+  if (!info.isFile() || info.nlink !== 1 || info.size > visionCacheBytes) throw Error("unavailable");
+  const previous = visionSnapshots.get(kind);
+  const stamp = [info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+  if (previous?.file === file && previous.stamp === stamp) return previous;
+  const fd = imageFs.openSync(file, imageFs.constants.O_RDONLY | (imageFs.constants.O_NOFOLLOW ?? 0)
+    | (imageFs.constants.O_NONBLOCK ?? 0));
+  try {
+    const actual = imageFs.fstatSync(fd);
+    if (!actual.isFile() || actual.ino !== info.ino || actual.nlink !== 1 || actual.size !== info.size) throw Error("conflict");
+    const bytes = Buffer.alloc(actual.size);
+    if (imageFs.readSync(fd, bytes) !== actual.size) throw Error("unavailable");
+    const rows = JSON.parse(bytes.toString("utf8"));
+    if (!Array.isArray(rows) || rows.length > visionCacheLimit) throw Error("invalidResponse");
+    const entries = new Map();
+    for (const row of rows) {
+      if (!Array.isArray(row) || typeof row[0] !== "string" || !/^[a-f0-9]{64}$/.test(row[0]) ||
+          typeof row[1] !== "boolean" || !Number.isSafeInteger(row[2])) continue;
+      entries.set(row[0], [row[1], row[2]]);
+    }
+    const snapshot = { file, entries, stamp };
+    visionSnapshots.set(kind, snapshot);
+    return snapshot;
+  } finally { imageFs.closeSync(fd); }
+}
+
+function readChatVision(provider, baseUrl, modelId) {
+  try {
+    const key = visionKey(provider, baseUrl, modelId);
+    const now = Date.now();
+    for (const kind of ["rejected", "catalog"]) {
+      const entry = visionSnapshot(kind).entries.get(key);
+      if (entry && entry[1] > now) return kind === "rejected" ? false : entry[0];
+    }
+  } catch { /* Missing or unsafe caches do not prevent startup. */ }
+}
+
+function writeChatVision(kind, provider, baseUrl, models) {
+  try {
+    const { file, entries } = visionSnapshot(kind);
+    const now = Date.now();
+    const until = now + (kind === "rejected" ? 7 : 30) * visionDay;
+    const next = new Map(entries);
+    let changed = false;
+    for (const [id, supported] of models) {
+      const key = visionKey(provider, baseUrl, id);
+      if (next.delete(key)) changed = true;
+      if (typeof supported === "boolean") {
+        next.set(key, [supported, until]);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const rows = [...next].filter(([, entry]) => entry[1] > now).slice(-visionCacheLimit)
+      .map(([key, entry]) => [key, ...entry]);
+    const content = JSON.stringify(rows);
+    if (Buffer.byteLength(content) > visionCacheBytes) return;
+    const tmp = file + "." + imageUuid() + ".tmp";
+    const fd = imageFs.openSync(tmp, "wx", 0o600);
+    try {
+      try { imageFs.writeFileSync(fd, content); } finally { imageFs.closeSync(fd); }
+      imageFs.renameSync(tmp, file);
+      visionSnapshots.delete(kind);
+    } finally {
+      try { imageFs.unlinkSync(tmp); } catch { /* Already renamed. */ }
+    }
+  } catch { /* A read-only profile must still support discovery and chat. */ }
+}
+
+function rememberVisionRejection(provider, baseUrl, modelId) {
+  writeChatVision("rejected", provider, baseUrl, [[modelId, false]]);
 }
 
 // Each extension is a declarative descriptor in the active Pi profile. Loading

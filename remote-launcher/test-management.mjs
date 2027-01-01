@@ -352,7 +352,7 @@ test("capabilities advertise independently gated read and mutation support", () 
     });
     assert.equal(result.status, 0, result.stderr);
     const reply = JSON.parse(result.stdout.trim());
-    assert.equal(reply.launcherRevision, 45);
+    assert.equal(reply.launcherRevision, 46);
     for (const capability of [
       "pi-packages-read-v1",
       "pi-packages-mutate-v1",
@@ -369,6 +369,7 @@ test("capabilities advertise independently gated read and mutation support", () 
       "pi-models-types-v1",
       "pi-models-identity-v1",
       "pi-models-limits-v1",
+      "pi-models-vision-v1",
       "pi-models-thinking-v1",
       "pi-models-auto-thinking-v1",
       "pi-session-fork-v1",
@@ -972,13 +973,13 @@ test("chat limit overrides round-trip and clear without exposing private model f
       operation: "mutateModels", scope: "global", expectedState,
       changes: [{ kind: "model.capabilities", providerId: "p", modelId: "m", fields }],
     });
-    for (const invalid of [{ contextWindow: 0 }, { maxTokens: 1.5 }]) {
+    for (const invalid of [{ contextWindow: 0 }, { maxTokens: 1.5 }, { input: ["video"] }]) {
       assert.equal(update(read.result.stateToken, invalid).ok, false);
     }
-    const limits = { contextWindow: 400000, maxTokens: 32000 };
+    const limits = { contextWindow: 400000, maxTokens: 32000, input: ["text", "image"] };
     const changed = update(read.result.stateToken, limits);
     assert.deepEqual(changed.result.data.providers.p.modelOverrides.m, { ...limits, reasoning: true });
-    const cleared = update(changed.result.stateToken, { contextWindow: null, maxTokens: null });
+    const cleared = update(changed.result.stateToken, { contextWindow: null, maxTokens: null, input: null });
     assert.deepEqual(cleared.result.data.providers.p.modelOverrides.m, { reasoning: true });
     assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).providers.p.modelOverrides.m, { ...hidden, reasoning: true });
   });

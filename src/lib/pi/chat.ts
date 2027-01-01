@@ -28,7 +28,9 @@ import {
   focusSession,
 } from "./task-context";
 import { DEFAULT_TASK_ID } from "../backend/ports/pi-process";
-import { toolMedia } from "./tool-media";
+import { dataUrlToPiImage, toolMedia } from "./tool-media";
+import { withDrawingContext } from "./direct-image-context";
+import { usePiSettings } from "./settings";
 import { getPort } from "../backend/composition/container";
 import { imageGenerationError, type ImageGenerationRequest } from "./image-generation";
 
@@ -96,6 +98,8 @@ export interface QueueEntry {
   unconfirmed?: boolean;
   /** original text, or "" for an item pi reported that we never sent ourselves */
   text: string;
+  /** Pi echoes the full prompt including any desktop-only drawing context. */
+  wireText?: string;
 }
 
 export interface RetryState {
@@ -147,6 +151,15 @@ interface ChatStore {
 
 export type ChatStoreApi = UseBoundStore<StoreApi<ChatStore>>;
 
+export function imageInputIssue(taskId: string): string | undefined {
+  const binding = getChatRecoveryTarget(taskId)?.executionBinding;
+  if (binding?.kind !== "ssh" && usePiSettings.getState().effective().images?.blockImages) {
+    return t("agent.visionBlocked");
+  }
+  const input = getPiStore(taskId).getState().currentModel?.input;
+  if (Array.isArray(input) && !input.includes("image")) return t("agent.visionUnavailable");
+}
+
 /**
  * The one retry row. pi retries a request sequentially, so every attempt is the
  * same event in the user's eyes — a fresh key per `auto_retry_start` used to
@@ -195,9 +208,10 @@ function reconcileQueue(
     for (const entry of mine) {
       if (entry.unconfirmed) sending.push(entry);
       else {
-        const matches = confirmed.get(entry.text) ?? [];
+        const key = entry.wireText ?? entry.text;
+        const matches = confirmed.get(key) ?? [];
         matches.push(entry);
-        confirmed.set(entry.text, matches);
+        confirmed.set(key, matches);
       }
     }
     const texts = items.map(queueItemText);
@@ -210,15 +224,17 @@ function reconcileQueue(
         out.push(match);
         continue;
       }
-      if (direct && direct.kind === kind && direct.text === text) {
+      if (direct && direct.kind === kind && (direct.wireText ?? direct.text) === text) {
         out.push(direct);
         direct = undefined;
         continue;
       }
       // Templates and input hooks can change the text before Pi queues it.
-      const index = sending.findIndex((q) => q.text === text);
+      const index = sending.findIndex((q) => (q.wireText ?? q.text) === text);
       const entry = sending.splice(Math.max(0, index), 1)[0];
-      out.push({ id: entry?.id ?? nextId(), kind, text });
+      out.push(entry?.wireText === text
+        ? { id: entry.id, kind, text: entry.text, wireText: text }
+        : { id: entry?.id ?? nextId(), kind, text });
     }
     out.push(...sending);
   }
@@ -236,12 +252,6 @@ function finishQueued(messages: ChatMessage[], entries: QueueEntry[], status: No
     ...updated.filter((m) => m.deliveryStatus !== "pending"),
     ...updated.filter((m) => m.deliveryStatus === "pending"),
   ];
-}
-
-/** "data:image/png;base64,AAAA…" → pi RPC ImageContent, or null if not a base64 data URL */
-function dataUrlToPiImage(dataUrl: string): PiImage | null {
-  const m = /^data:([^;,]+);base64,(.+)$/.exec(dataUrl);
-  return m ? { type: "image", data: m[2], mimeType: m[1] } : null;
 }
 
 /** immutable update of the last assistant message */
@@ -471,6 +481,16 @@ export function createChatStore(taskId: string) {
       useExtUi.getState().pushToast(message, "warning", 6000);
     };
 
+    const preparePrompt = (message: string, images: PiImage[], before: number) => {
+      const binding = getChatRecoveryTarget(taskId)?.executionBinding;
+      const prompt = withDrawingContext(get().messages, before, piManagementTargetKey(binding, null),
+        message, images, !imageInputIssue(taskId));
+      if (prompt.message !== message && !prompt.images.length) {
+        useExtUi.getState().pushToast(t("agent.drawingTextOnly"), "warning", 6000, taskId);
+      }
+      return prompt;
+    };
+
     // Direct steer/follow_up commands only enqueue, even when Pi has become
     // idle in transit. Let Pi select start vs queue atomically for every send.
     const requestPrompt = (
@@ -503,7 +523,13 @@ export function createChatStore(taskId: string) {
         .filter((x): x is PiImage => x !== null);
       if (!trimmed && piImages.length === 0) return;
 
+      const issue = piImages.length ? imageInputIssue(taskId) : undefined;
+      if (issue) {
+        useExtUi.getState().pushToast(issue, "warning", 7500, taskId);
+        return;
+      }
       const messageId = nid();
+      const prompt = preparePrompt(trimmed, piImages, get().messages.length);
       const wait = new AbortController();
       deliveryWaits.add(wait);
 
@@ -524,7 +550,8 @@ export function createChatStore(taskId: string) {
             deliveryStatus: "pending",
           },
         ],
-        queue: [...s.queue, { id: messageId, kind, text: trimmed, unconfirmed: true }],
+        queue: [...s.queue, { id: messageId, kind, text: trimmed, unconfirmed: true,
+          ...(prompt.message !== trimmed ? { wireText: prompt.message } : {}) }],
       }));
 
       /** roll back the optimistic queue entry and mark the bubble undelivered */
@@ -540,7 +567,7 @@ export function createChatStore(taskId: string) {
 
       try {
         const res = await requestPrompt(
-          `prompt-${messageId}`, trimmed, piImages, kind, wait.signal, promptActivityRevision
+          `prompt-${messageId}`, prompt.message, prompt.images, kind, wait.signal, promptActivityRevision
         );
         if (wait.signal.aborted) return;
         if (!res.success) {
@@ -595,6 +622,11 @@ export function createChatStore(taskId: string) {
       message: string,
       images: PiImage[]
     ): Promise<void> => {
+      const issue = images.length ? imageInputIssue(taskId) : undefined;
+      if (issue) {
+        set(appendAssistantError(issue));
+        return;
+      }
       const requestId = promptRequestIds.get(userMessageId) ?? `prompt-${userMessageId}`;
       promptRequestIds.set(userMessageId, requestId);
       // Only one direct prompt wait belongs to this store. A new idle send can
@@ -604,10 +636,13 @@ export function createChatStore(taskId: string) {
       promptWait = wait;
       // A send from a stale idle view may also be queued. Keep it off the
       // visible queue unless Pi reports it there.
-      directCandidate = { id: userMessageId, kind: "followUp", text: message };
+      // Both send and retry have already put this user bubble at the end.
+      const prompt = preparePrompt(message, images, get().messages.length - 1);
+      directCandidate = { id: userMessageId, kind: "followUp", text: message,
+        ...(prompt.message !== message ? { wireText: prompt.message } : {}) };
       const activityAtSend = promptActivityRevision;
       try {
-        const res = await requestPrompt(requestId, message, images, "followUp", wait.signal, activityAtSend);
+        const res = await requestPrompt(requestId, prompt.message, prompt.images, "followUp", wait.signal, activityAtSend);
         if (wait.signal.aborted) return;
         promptRequestIds.delete(userMessageId);
         // A NACK here is a refusal, not a failed run: pi throws only from the

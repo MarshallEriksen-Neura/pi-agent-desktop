@@ -102,7 +102,7 @@ export interface PiModel {
   contextWindow?: number;
   maxTokens?: number;
   reasoning?: boolean;
-  input?: number; // $/Mtok
+  input?: ("text" | "image")[] | number; // RPC modalities or legacy $/Mtok
   output?: number;
 }
 

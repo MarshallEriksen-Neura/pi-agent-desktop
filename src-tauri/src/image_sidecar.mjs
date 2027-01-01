@@ -32,13 +32,13 @@ function imageModalities(value) {
   return Array.isArray(value) ? value.filter(v => typeof v === "string").map(v => v.toLowerCase()) : [];
 }
 
-function discoveredModel(provider, record, google) {
+function discoveredModel(provider, record, google, vision) {
   const raw = typeof record === "string" ? record : record?.id ?? record?.name;
   if (!catalogName(raw)) return;
   const id = raw.trim().replace(/^models\//, "");
   if (!id) return;
   const inputTypes = imageModalities(record.input_modalities ?? record.inputModalities ??
-    record.architecture?.input_modalities ?? record.modalities?.input ?? record.input);
+    record.architecture?.input_modalities ?? record.architecture?.inputModalities ?? record.modalities?.input ?? record.input);
   const outputs = imageModalities(record.output_modalities ?? record.outputModalities ??
     record.architecture?.output_modalities ?? record.modalities?.output ?? record.output);
   const endpoints = imageModalities(record.supported_endpoints ?? record.supportedEndpoints ?? record.endpoints);
@@ -46,6 +46,13 @@ function discoveredModel(provider, record, google) {
   const imageEndpoint = paths.includes("images/generations");
   const editEndpoint = paths.includes("images/edits");
   const capabilities = record.capabilities;
+  // Generation/edit routes and output modalities are not evidence of chat
+  // vision. An ID-only response must leave automatic detection undecided.
+  if (!vision.has(id) || vision.get(id) === undefined) {
+    const accepts = typeof capabilities?.vision === "boolean" ? capabilities.vision
+      : inputTypes.includes("image") ? true : inputTypes.includes("text") ? false : undefined;
+    if (accepts !== undefined) vision.set(id, accepts);
+  }
   const explicitGeneration = capabilities?.image_generation ?? capabilities?.imageGeneration;
   const explicitEdit = capabilities?.image_edit ?? capabilities?.imageEditing;
   const edit = explicitEdit === true || editEndpoint;
@@ -97,6 +104,7 @@ async function discoverImages(runtime, provider, signal) {
     else headers.set("authorization", "Bearer " + auth.apiKey);
   }
   const models = new Map();
+  const vision = new Map();
   const pages = new Set();
   let remaining = 8 * 1024 * 1024;
   do {
@@ -117,7 +125,7 @@ async function discoverImages(runtime, provider, signal) {
     const records = json?.data ?? json?.models;
     if (!Array.isArray(records)) throw Error("invalidResponse");
     for (const record of records) {
-      const model = discoveredModel(provider, record, google);
+      const model = discoveredModel(provider, record, google, vision);
       if (model && !models.has(model.id)) models.set(model.id, model);
       if (models.size > 8192) throw Error("tooLarge");
     }
@@ -129,7 +137,7 @@ async function discoverImages(runtime, provider, signal) {
     url.searchParams.set("pageToken", token);
   } while (true);
   if (!models.size) throw Error("noModels");
-  return { models: [...models.values()], ...readImageProtocols() };
+  return { catalog: { models: [...models.values()], ...readImageProtocols() }, vision, baseUrl: configured.baseUrl };
 }
 
 // A crashed sidecar must not permanently disable profile edits. Never reclaim
@@ -218,9 +226,11 @@ async function handleImageCatalog(runtime, request) {
   const signal = AbortSignal.timeout(20000);
   try {
     let catalog;
+    let discovery;
     switch (request.operation) {
       case "discover":
-        catalog = await discoverImages(runtime, request.provider, signal);
+        discovery = await discoverImages(runtime, request.provider, signal);
+        catalog = discovery.catalog;
         break;
       case "saveProtocol":
       case "removeProtocol":
@@ -233,6 +243,7 @@ async function handleImageCatalog(runtime, request) {
       default: throw Error("invalidRequest");
     }
     if (Buffer.byteLength(JSON.stringify(catalog)) > 2 * 1024 * 1024 - 32) throw Error("tooLarge");
+    if (discovery) writeChatVision("catalog", request.provider, discovery.baseUrl, discovery.vision);
     return { catalog };
   } catch (error) {
     if (signal.aborted) throw Error("timeout");

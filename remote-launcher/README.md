@@ -24,7 +24,7 @@ To place it manually instead, install it anywhere on an absolute path and set th
 install -m 0755 pi-desktop-launcher ~/.local/bin/pi-desktop-launcher
 ```
 
-Direct image generation requires the desktop-installed launcher (revision 44 or later with `pi-image-generation-v1`). Remote model discovery and custom protocol management require revision 45 or later with `pi-image-catalog-v1`. The raw shell template has no embedded image helper. Reinstall it from **Settings › Remote agent** if the capability is missing, then restart existing Pi sessions to load the Agent image extension.
+Direct image generation requires the desktop-installed launcher (revision 44 or later with `pi-image-generation-v1`). Remote model discovery and custom protocol management require revision 45 or later with `pi-image-catalog-v1`. Automatic image input for custom chat models requires revision 46 or later. The raw shell template has no embedded image helper. Reinstall it from **Settings › Remote agent** if the capability is missing, then restart existing Pi sessions to load the Agent image extension.
 
 Catalog requests use the same channel and specify one operation (`catalog`, `discover`, `saveProtocol` or `removeProtocol`). Catalog input is limited to 24 KiB and the reply to 2 MiB. Only explicit generation requests can return image data. Protocol edits and removals require the current revision. Creation uses a null expected revision. Provider credentials stay on the remote host.
 

@@ -255,6 +255,15 @@ export const useExtUi = create<ExtUiStore>((set, get) => ({
 
       switch (req.method) {
         case "notify":
+          if (req.message === "pi-desktop:vision-blocked") {
+            get().pushToast(t("agent.visionBlocked"), "warning", 7500, taskId);
+            return;
+          }
+          if (req.message === "pi-desktop:vision-rejected" || req.message === "pi-desktop:vision-unavailable") {
+            const key = req.message === "pi-desktop:vision-rejected" ? "agent.visionRejected" : "agent.visionUnavailable";
+            get().pushToast(t(key), "warning", 7500, taskId);
+            return;
+          }
           get().pushToast(req.message ?? "", req.notifyType ?? "info", 3800, taskId);
           return;
 

@@ -1622,6 +1622,33 @@ function useTokenLimits(source?: ChatCapabilities, runtime?: PiModel) {
   return { limits, invalid, fields };
 }
 
+function ChatImageInput({ value, onChange, override, inherited }: {
+  value: boolean | undefined;
+  onChange: (value: boolean | undefined) => void;
+  override?: CustomModelDef["input"];
+  inherited?: CustomModelDef["input"];
+}) {
+  const t = useT();
+  const hint = override ? t("models.chatImageInputOverridden", {
+    mode: t(override.includes("image") ? "models.chatImageInput.on" : "models.chatImageInput.off"),
+  }) : inherited ? t("models.chatImageInputInherited", {
+    mode: t(inherited.includes("image") ? "models.chatImageInput.on" : "models.chatImageInput.off"),
+  }) : t("models.chatImageInputHint");
+  return (
+    <fieldset className="min-w-0">
+      <legend className="mb-1.5 text-xs font-medium text-[var(--muted-foreground)]">{t("models.chatImageInput")}</legend>
+      <Segmented
+        options={["auto", "on", "off"] as const}
+        compact
+        value={value === undefined ? "auto" : value ? "on" : "off"}
+        labelOf={(mode) => t(`models.chatImageInput.${mode}`)}
+        onChange={(mode) => onChange(mode === "auto" ? undefined : mode === "on")}
+      />
+      <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">{hint}</p>
+    </fieldset>
+  );
+}
+
 function ModelDialog({
   open,
   providerId,
@@ -1651,7 +1678,8 @@ function ModelDialog({
   const [name, setName] = useState(model?.name ?? "");
   const [kind, setKind] = useState(model?.type ?? "chat");
   const [api, setApi] = useState(model?.api ?? "");
-  const [vision, setVision] = useState(model?.input?.includes("image") ?? false);
+  // An omitted input list leaves chat image support on automatic detection.
+  const [vision, setVision] = useState(model?.input?.includes("image"));
   const [outputText, setOutputText] = useState(model?.output?.includes("text") ?? false);
   const [sampling, setSampling] = useState(JSON.stringify(model?.samplingParamsByThinkingLevel, null, 2) ?? "");
   const [invalid, setInvalid] = useState(false);
@@ -1666,7 +1694,7 @@ function ModelDialog({
   const imageCatalog = useImageCatalog(open && kind === "image", binding);
   const selectedProtocol = imageCatalog.catalog.protocols.find((item) => item.id === api);
   const textOnly = !!selectedProtocol && !selectedProtocol.editPath;
-  const acceptsImages = vision && !textOnly;
+  const acceptsImages = vision === true && !textOnly;
   const recommendation = kind === "image" ? recommendImageApi(providerId, id.trim(), provider, imageCatalog.catalog) : undefined;
 
   useEffect(() => { setEditor(undefined); }, [binding, open, model]);
@@ -1677,7 +1705,7 @@ function ModelDialog({
       setName(model?.name ?? "");
       setKind(model?.type ?? "chat");
       setApi(model?.api ?? "");
-      setVision(model?.input?.includes("image") ?? false);
+      setVision(model?.input?.includes("image"));
       setOutputText(model?.output?.includes("text") ?? false);
       setSampling(JSON.stringify(model?.samplingParamsByThinkingLevel, null, 2) ?? "");
       setInvalid(false);
@@ -1691,7 +1719,10 @@ function ModelDialog({
     if (!id.trim() || missingApi) { setInvalid(true); return; }
     const next: CustomModelDef = { ...model, id: id.trim(), name: name.trim() || undefined,
       type: kind === "chat" && !model?.type ? undefined : kind, api: api.trim() || undefined };
-    if (textOnly || acceptsImages !== (model?.input?.includes("image") ?? false)) {
+    if (kind === "chat") {
+      if (vision === undefined) delete next.input;
+      else if (vision !== model?.input?.includes("image")) next.input = vision ? ["text", "image"] : ["text"];
+    } else if (textOnly || acceptsImages !== (model?.input?.includes("image") ?? false)) {
       next.input = acceptsImages ? ["text", "image"] : ["text"];
     }
     if (kind === "image") next.output = outputText ? ["text", "image"] : ["image"];
@@ -1741,7 +1772,7 @@ function ModelDialog({
               setDraft(undefined);
               setInvalid(false);
               setKind(value);
-              setVision(value === "image");
+              setVision(value === "chat" ? undefined : value === "image");
               setApi(value === "classifier" ? "typesafe-system-one" : "");
             }}
           />
@@ -1794,7 +1825,9 @@ function ModelDialog({
               }} />
           </Field>
         )}
-        <InsetGroup>
+        {kind === "chat" ? (
+          <ChatImageInput value={vision} onChange={setVision} override={override?.input} />
+        ) : <InsetGroup>
           <GroupRow first title={t("models.inputImage")} detail={textOnly ? t("imageEditor.textOnly") : undefined} trailing={
             <Switch aria-label={t("models.inputImage")} checked={acceptsImages} disabled={textOnly} onCheckedChange={setVision}
               size="md" className="data-checked:bg-(--success)" />
@@ -1803,7 +1836,7 @@ function ModelDialog({
             <Switch aria-label={t("models.outputText")} checked={outputText} onCheckedChange={setOutputText}
               size="md" className="data-checked:bg-(--success)" />
           } />}
-        </InsetGroup>
+        </InsetGroup>}
         {kind === "chat" && <>
         {tokens.fields}
         {(override?.contextWindow !== undefined || override?.maxTokens !== undefined) && (
@@ -2029,6 +2062,7 @@ function CapabilityDialog({
             onClick={() =>
               onSave({
                 ...tokens.limits,
+                input: thinking.input,
                 reasoning: thinking.reasoning,
                 thinkingLevelMap: normalizeThinkingLevelMap(thinking.thinkingLevelMap ?? {}),
                 compat: thinking.compat,
@@ -2049,6 +2083,10 @@ function CapabilityDialog({
             {providerId} / {modelId}
           </p>
         </div>
+        <ChatImageInput value={thinking.input?.includes("image")} inherited={inherited?.input}
+          onChange={(enabled) => setThinking({ ...thinking,
+            input: enabled === undefined ? undefined : enabled ? ["text", "image"] : ["text"],
+          })} />
         {tokens.fields}
         <ThinkingCapabilitiesEditor value={thinking} onChange={setThinking} api={api}
           source={definition ? catalog(providerId, api, modelId) : undefined}

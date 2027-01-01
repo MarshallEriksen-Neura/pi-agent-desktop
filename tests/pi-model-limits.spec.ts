@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-test("model editors display runtime limits without copying them into models.json", async () => {
+test("model editors keep runtime limits implicit and round-trip automatic and manual image input", async () => {
   const { GlobalRegistrator } = await import("@happy-dom/global-registrator");
   GlobalRegistrator.register();
   Reflect.deleteProperty(Element.prototype, "animate");
@@ -17,6 +17,7 @@ test("model editors display runtime limits without copying them into models.json
   try {
     await config.writeSettings("models", JSON.stringify({ providers: { proxy: {
       api: "openai-completions", baseUrl: "https://example.test", models: [{ id: "custom" }],
+      modelOverrides: { custom: { input: ["text", "image"] } },
     } } }), null);
     usePi.setState({ models: [
       { provider: "proxy", id: "custom", contextWindow: 128000, maxTokens: 16384 },
@@ -24,15 +25,41 @@ test("model editors display runtime limits without copying them into models.json
     ] });
     const ui = render(React.createElement(page.default));
     fireEvent.click(await ui.findByTitle("custom"));
+    const imageMode = (name: string) => ui.getByRole("button", { name });
+    assert.equal(imageMode("Auto").getAttribute("aria-pressed"), "true");
+    assert.ok(ui.getByText(/The image input override \(Force on\) takes precedence/));
     assert.equal((ui.getByLabelText("Context window") as HTMLInputElement).value, "");
     assert.match(ui.container.textContent ?? document.body.textContent ?? "", /128000.*16384/);
     fireEvent.change(ui.getByLabelText("Display name"), { target: { value: "Renamed" } });
     fireEvent.submit(document.querySelector("#model-form")!);
     await waitFor(async () => assert.deepEqual((await stored()).models, [{ id: "custom", name: "Renamed" }]));
+    assert.deepEqual((await stored()).modelOverrides, { custom: { input: ["text", "image"] } });
+
+    const save = () => ui.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
+    fireEvent.click(ui.getByRole("button", { name: "Edit model capabilities for Renamed" }));
+    assert.equal(imageMode("Force on").getAttribute("aria-pressed"), "true");
+    fireEvent.click(imageMode("Auto"));
+    fireEvent.click(save());
+    await waitFor(async () => assert.equal((await stored()).modelOverrides, undefined));
+
+    for (const [previous, mode, input] of [
+      ["Auto", "Force off", ["text"]],
+      ["Force off", "Force on", ["text", "image"]],
+      ["Force on", "Auto", undefined],
+    ] as const) {
+      fireEvent.click(await ui.findByTitle("custom"));
+      assert.equal(imageMode(previous).getAttribute("aria-pressed"), "true");
+      fireEvent.click(imageMode(mode));
+      fireEvent.submit(document.querySelector("#model-form")!);
+      await waitFor(async () => assert.deepEqual((await stored()).models, [
+        { id: "custom", name: "Renamed", ...(input ? { input } : {}) },
+      ]));
+    }
 
     const edit = () => fireEvent.click(ui.getByRole("button", { name: "Edit model capabilities for builtin" }));
-    const save = () => ui.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
     edit();
+    assert.equal(imageMode("Auto").getAttribute("aria-pressed"), "true");
+    fireEvent.click(imageMode("Force off"));
     const context = await ui.findByLabelText("Context window");
     fireEvent.change(context, { target: { value: "0" } });
     assert.equal(save().disabled, true);
@@ -40,9 +67,18 @@ test("model editors display runtime limits without copying them into models.json
     fireEvent.change(ui.getByLabelText("Max output tokens"), { target: { value: "32768" } });
     fireEvent.click(save());
     await waitFor(async () => assert.deepEqual((await stored()).modelOverrides, {
-      builtin: { contextWindow: 400000, maxTokens: 32768 },
+      builtin: { contextWindow: 400000, maxTokens: 32768, input: ["text"] },
     }));
     edit();
+    assert.equal(imageMode("Force off").getAttribute("aria-pressed"), "true");
+    fireEvent.click(imageMode("Force on"));
+    fireEvent.click(save());
+    await waitFor(async () => assert.deepEqual((await stored()).modelOverrides, {
+      builtin: { contextWindow: 400000, maxTokens: 32768, input: ["text", "image"] },
+    }));
+    edit();
+    assert.equal(imageMode("Force on").getAttribute("aria-pressed"), "true");
+    fireEvent.click(imageMode("Auto"));
     for (const label of ["Context window", "Max output tokens"]) {
       fireEvent.change(await ui.findByLabelText(label), { target: { value: "" } });
     }
