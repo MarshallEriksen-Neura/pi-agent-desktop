@@ -12,6 +12,7 @@ import {
 } from "./remote-session-history";
 import {
   nativeSnapshotFromJsonl,
+  preserveTranscriptRowKeys,
   sessionEntriesToChatMessages,
   type PiEntriesSnapshot,
 } from "./session-transcript";
@@ -696,20 +697,28 @@ function scopedImageTurns(cached: ChatMessage[], binding?: ExecutionBinding): Ch
     (imageGeneration.targetKey ?? "local:") === target);
 }
 
+// load() also clears active prompts, queues and streaming state. An outstanding
+// history read may finish after a new turn has already started AND completed.
+function canRestore(taskId: string, before: ChatMessage[]): boolean {
+  const chat = getChatStore(taskId).getState();
+  return chat.messages === before && !chat.streaming && !chat.waiting &&
+    !chat.generatingImage && !chat.compacting;
+}
+
 /** Repaint a task's chat from a stored transcript without tripping the autosave. */
 async function repaint(taskId: string): Promise<Error | null> {
   try {
     const meta = useSessions.getState().sessions.find((session) => session.id === taskId);
     if (!meta) throw new Error(`Session ${taskId} is not in the active scope`);
     const chat = getChatStore(taskId);
-    const before = chat.getState();
-    if (before.generatingImage || before.compacting) return null;
+    const before = chat.getState().messages;
+    if (!canRestore(taskId, before)) return null;
     const cached = await backendLoad(meta);
     // Do not suppress autosave during the read, or replace a turn that completed in the meantime.
     const current = useSessions.getState();
-    if (current.activeId !== taskId || chat.getState().compacting || chat.getState().messages !== before.messages ||
+    if (current.activeId !== taskId || !canRestore(taskId, before) ||
         !sameExecutionScope(meta.executionBinding, current.executionBinding)) return null;
-    const messages = scopedImageTurns(cached, current.executionBinding);
+    const messages = preserveTranscriptRowKeys(scopedImageTurns(cached, current.executionBinding), before);
     restoringTasks.add(taskId);
     try {
       chat.getState().load(messages);
@@ -722,6 +731,10 @@ async function repaint(taskId: string): Promise<Error | null> {
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error));
   }
+}
+
+function restoredTranscript(native: ChatMessage[], cached: ChatMessage[], binding?: ExecutionBinding) {
+  return preserveTranscriptRowKeys(withImageTurns(native, cached, binding), cached);
 }
 
 /** Direct images are stored only in the desktop cache. Pi can split a single
@@ -763,6 +776,7 @@ async function hydrateNativeFile(meta: ChatSessionMeta, epoch: number): Promise<
   }
 
   try {
+    const before = getChatStore(meta.id).getState().messages;
     const raw = await sessionDependencies().repository.readNativeTranscript(
       sessionScope(meta),
       meta.sessionPath
@@ -770,9 +784,8 @@ async function hydrateNativeFile(meta: ChatSessionMeta, epoch: number): Promise<
     if (!raw) return false;
     const state = useSessions.getState();
     if (epoch !== hydrationEpoch || state.activeId !== meta.id) return true;
-    const chat = getChatStore(meta.id).getState();
-    if (chat.generatingImage || chat.compacting) return true;
-    const messages = withImageTurns(sessionEntriesToChatMessages(nativeSnapshotFromJsonl(raw)), chat.messages);
+    if (!canRestore(meta.id, before)) return true;
+    const messages = restoredTranscript(sessionEntriesToChatMessages(nativeSnapshotFromJsonl(raw)), before);
 
     restoringTasks.add(meta.id);
     try {
@@ -870,14 +883,14 @@ async function openRemoteHistory(meta: ChatSessionMeta): Promise<void> {
     // Fetch an on-disk snapshot before connecting. At runtime Pi still supplies
     // the authoritative active branch, including formats this client cannot parse.
     try {
+      const before = getChatStore(meta.id).getState().messages;
       const snapshot = await remoteSessionRequest(meta, "read");
       if (!current()) return;
       if (snapshot?.serverId === meta.remoteServerId && snapshot?.session?.id === meta.authoritySessionId && snapshot?.transcript) {
-        const chat = getChatStore(meta.id).getState();
-        if (chat.streaming || chat.compacting || chat.generatingImage || chat.waiting) return;
+        if (!canRestore(meta.id, before)) return;
         const native = sessionEntriesToChatMessages(nativeSnapshotFromJsonl(snapshot.transcript));
         if (native.length > 0) {
-          const messages = withImageTurns(native, chat.messages, binding);
+          const messages = restoredTranscript(native, before, binding);
           restoringTasks.add(meta.id);
           try {
             getChatStore(meta.id).getState().load(messages);
@@ -994,15 +1007,14 @@ async function hydrateNativeTranscript(
   cacheError: Error | null
 ): Promise<void> {
   try {
+    const cachedMessages = getChatStore(meta.id).getState().messages;
     const response = await getPiClient(meta.id).request<PiEntriesSnapshot>({ type: "get_entries" });
     if (!response.success || !response.data) {
       throw new Error(response.error || "Pi returned no session entries");
     }
+    if (epoch !== hydrationEpoch || useSessions.getState().activeId !== meta.id ||
+        !canRestore(meta.id, cachedMessages)) return;
     const nativeMessages = sessionEntriesToChatMessages(response.data);
-    const chatState = getChatStore(meta.id).getState();
-    if (chatState.generatingImage || chatState.compacting) return;
-    if (meta.executionBinding?.kind === "ssh" && (chatState.streaming || chatState.waiting)) return;
-    const cachedMessages = chatState.messages;
     if (nativeMessages.length === 0 && cachedMessages.length > 0) {
       // A remote empty branch is not authoritative enough to erase a cached transcript.
       console.warn(
@@ -1010,10 +1022,7 @@ async function hydrateNativeTranscript(
       );
       return;
     }
-    const state = useSessions.getState();
-    if (epoch !== hydrationEpoch || state.activeId !== meta.id) return;
-
-    const messages = withImageTurns(nativeMessages, cachedMessages, meta.executionBinding);
+    const messages = restoredTranscript(nativeMessages, cachedMessages, meta.executionBinding);
     restoringTasks.add(meta.id);
     try {
       getChatStore(meta.id).getState().load(messages);

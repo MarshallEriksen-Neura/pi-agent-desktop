@@ -720,7 +720,6 @@ body {
 .ai-elements-tool-content {
   padding: 8px 10px 10px;
   border-top: 1px solid var(--separator);
-  animation: pi-ai-elements-slide-in 160ms ease both;
 }
 .ai-elements-reasoning-content { color: var(--text-tertiary); font-size: 12px; line-height: 1.55; white-space: pre-wrap; }
 .ai-elements-tool-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-weight: 600; }
@@ -730,7 +729,6 @@ body {
 .ai-elements-tool-badge.status-error { color: var(--danger); }
 .ai-elements-tool-detail { padding: 2px 0; color: var(--text-tertiary); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ai-elements-tool-status-running { animation: pi-icon-breathe 1.4s ease-in-out infinite; }
-@keyframes pi-ai-elements-slide-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
 
 .sd-bridge h1,
 .sd-bridge h2,

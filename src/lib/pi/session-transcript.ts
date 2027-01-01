@@ -22,6 +22,58 @@ export interface PiEntriesSnapshot {
   leafId: string | null;
 }
 
+// The real Pi entry ID is required by fork and must reach the persistent cache.
+// A symbol survives the chat store's object spreads, but not JSON serialization:
+// a new store can safely start its own msg-* counter after loading native IDs.
+const rowKey = Symbol("transcriptRowKey");
+type DisplayMessage = ChatMessage & { [rowKey]?: string };
+
+export function transcriptRowKey(message: DisplayMessage): string {
+  return message[rowKey] ?? message.id;
+}
+
+function matchesProvisionalRow(old: ChatMessage, next: ChatMessage): boolean {
+  if (!/^msg-\d+$/.test(old.id) || old.role !== next.role || old.imageGeneration || next.imageGeneration ||
+      old.deliveryStatus === "pending" || old.deliveryStatus === "withdrawn") return false;
+  const tools = next.tools ?? [];
+  if ((old.tools?.length ?? 0) !== tools.length) return false;
+  if (tools.length) {
+    return tools.every((tool, i) => tool.id === old.tools[i].id && tool.name === old.tools[i].name);
+  }
+  return old.text === next.text && (old.thinking ?? "") === next.thinking &&
+    (old.images?.length ?? 0) === (next.images?.length ?? 0) &&
+    (old.images ?? []).every((image, i) => image === next.images?.[i]);
+}
+
+/** Reconcile the displayed and authoritative projections of ONE task. Compare
+ * users in order, not by searching for prompt text (e.g. repeated "continue").
+ * Pi can split assistant output differently; restart alignment at the next user.
+ * Only the rendering key carries over, never stale text, status or tool data. */
+export function preserveTranscriptRowKeys(next: ChatMessage[], previous: ChatMessage[]): ChatMessage[] {
+  if (!previous.length || !next.length) return next;
+  const previousById = new Map(previous.map((message) => [message.id, message]));
+  const taken = new Set(next.map((message) => message.id));
+  let cursor = 0;
+  let aligned = true;
+  return next.map((message): DisplayMessage => {
+    if (message.role === "user") {
+      while (cursor < previous.length && previous[cursor].role !== "user") cursor++;
+    }
+    const candidate = previous[cursor];
+    const exact = previousById.get(message.id);
+    const paired = candidate && candidate.role === message.role;
+    if (paired) cursor++;
+    const matches = paired && (candidate.id === message.id || matchesProvisionalRow(candidate, message));
+    if (message.role === "user" && !matches) aligned = false;
+    const old = exact ?? (aligned && matches ? candidate : undefined);
+    if (!old || old.role !== message.role) return message;
+    const key = transcriptRowKey(old);
+    if (taken.has(key)) return message;
+    taken.add(key);
+    return { ...message, [rowKey]: key };
+  });
+}
+
 const SUPPORTED_NATIVE_SESSION_VERSION = 3;
 
 /**

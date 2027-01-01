@@ -1,4 +1,4 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useRef, type RefObject } from "react";
 
 const PRECISION_GAP_MS = 160;
 
@@ -17,7 +17,9 @@ function hasNestedScroller(target: EventTarget | null, transcript: HTMLElement) 
   return false;
 }
 
-function attachWheel(node: HTMLElement) {
+type WheelTarget = RefObject<{ scrollBy(options: ScrollToOptions): void } | null>;
+
+function attachWheel(node: HTMLElement, target?: WheelTarget) {
   let precisionUntil = 0;
 
   function onWheel(event: WheelEvent) {
@@ -47,21 +49,26 @@ function attachWheel(node: HTMLElement) {
     const step = Math.min(Math.abs(delta) * (1 + boost * weight), height * 0.8, 800);
     if (step <= Math.abs(delta)) return;
 
+    const receiver = target ? target.current : node;
+    if (!receiver) return;
+    // One relative input only. Virtuoso owns the position and any compensation
+    // for rows that change size while the gesture is in progress.
+    const top = Math.min(total - height - node.scrollTop, Math.max(-node.scrollTop, Math.sign(delta) * step));
     event.preventDefault();
-    node.scrollTop = Math.min(total - height, Math.max(0, node.scrollTop + Math.sign(delta) * step));
+    receiver.scrollBy({ top });
   }
 
   node.addEventListener("wheel", onWheel, { passive: false });
   return () => node.removeEventListener("wheel", onWheel);
 }
 
-export function useChatScroller() {
+export function useChatScroller(target?: WheelTarget) {
   const scroller = useRef<HTMLElement | null>(null);
   const detach = useRef<(() => void) | null>(null);
   const scrollerRef = useCallback((node: HTMLElement | Window | null) => {
     detach.current?.();
     scroller.current = node instanceof HTMLElement ? node : null;
-    detach.current = scroller.current ? attachWheel(scroller.current) : null;
-  }, []);
+    detach.current = scroller.current ? attachWheel(scroller.current, target) : null;
+  }, [target]);
   return { scroller, scrollerRef };
 }

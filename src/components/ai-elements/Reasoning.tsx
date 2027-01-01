@@ -51,8 +51,11 @@ export function Reasoning({
 
   useEffect(() => {
     if (isStreaming) {
-      startedAt.current ??= Date.now();
-      setUncontrolledOpen(true);
+      // A virtual remount must honor the reader's saved disclosure choice.
+      if (startedAt.current === null) {
+        startedAt.current = Date.now();
+        setUncontrolledOpen(true);
+      }
       return;
     }
     if (startedAt.current !== null) {

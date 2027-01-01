@@ -32,13 +32,17 @@ test("composer delivers each mode once and restores or discards stopped input", 
       fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey });
     };
     const click = (key: string) => fireEvent.click(ui.getByRole("button", { name: t(key) }));
+    assert.equal(state().submittedRevision, 0);
     send("first");
+    assert.equal(state().submittedRevision, 1);
     assert.equal(state().messages[0].delivery, undefined);
     send("next", true);
     send("change course");
     await waitFor(() => assert.deepEqual(state().queue.map((q) => q.kind), ["steer", "followUp"]));
+    assert.equal(state().submittedRevision, 3);
     await waitFor(() => assert.equal(state().streaming, false), { timeout: 8000 });
     assert.deepEqual(state().queue, []);
+    assert.equal(state().submittedRevision, 3, "streamed replies and queue echoes are not new submissions");
     const answers = state().messages.filter((m) => m.role === "assistant" && m.text);
     assert.equal(answers.length, 2);
     assert.match(answers[0].text, /steered mid-turn/);

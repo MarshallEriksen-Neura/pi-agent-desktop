@@ -10,14 +10,16 @@ export function Tool({
   trailing,
   children,
   defaultOpen = false,
+  onOpenChange,
 }: {
   tool: ChatToolCall;
   trailing?: ReactNode;
   children?: ReactNode;
   defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   return (
-    <Collapsible defaultOpen={defaultOpen} className="ai-elements-tool">
+    <Collapsible defaultOpen={defaultOpen} onOpenChange={onOpenChange} className="ai-elements-tool">
       <ToolHeader tool={tool} trailing={trailing} />
       <CollapsibleContent className="ai-elements-tool-content">{children}</CollapsibleContent>
     </Collapsible>

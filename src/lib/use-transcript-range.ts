@@ -1,6 +1,11 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
-import type { FlatIndexLocationWithAlign } from "react-virtuoso";
+import { useCallback, useEffect, useRef, type RefObject } from "react";
+import type { FlatIndexLocationWithAlign, VirtuosoHandle } from "react-virtuoso";
 import type { ChatMessage } from "./pi/chat";
+import { transcriptRowKey } from "./pi/session-transcript";
+
+// Virtuoso uses a strict comparison. Share it with the edge button so a
+// fractional row measurement cannot leave a down arrow at the physical end.
+export const CHAT_END_THRESHOLD = 2;
 
 // Seed the unmeasured part of a restored conversation using the reading
 // column's approximate line length and the collapsed tool card height.
@@ -41,55 +46,214 @@ export function uncoveredRange(node: HTMLElement, count: number): FlatIndexLocat
   return null;
 }
 
-export function useTranscriptRange(
-  scroller: RefObject<HTMLElement | null>, taskId: string, count: number,
-) {
-  const [repair, setRepair] = useState<{
-    taskId: string; anchor: FlatIndexLocationWithAlign; revision: number;
-  } | null>(null);
-  // Virtuoso caches sizes by index. Two conversations can have identical
-  // lengths and completely different rows, even when the React keys differ.
-  const active = repair?.taskId === taskId ? repair : null;
-  const key = JSON.stringify([taskId, active?.revision]);
-  const recovering = useRef(false);
+type ListHandle = Pick<VirtuosoHandle, "scrollTo" | "scrollBy" | "scrollToIndex">;
+type Anchor = { id: string; inset: number };
 
-  useEffect(() => {
-    recovering.current = false;
-    setRepair(null);
-  }, [taskId]);
+function readAnchor(node: HTMLElement): Anchor | null {
+  const view = node.getBoundingClientRect();
+  for (const row of node.querySelectorAll<HTMLElement>("[data-chat-key]")) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > view.top && rect.top < view.bottom) {
+      return { id: row.dataset.chatKey!, inset: view.top - rect.top };
+    }
+  }
+  return null;
+}
 
-  useEffect(() => {
-    const node = scroller.current;
-    if (!node || !count) return;
-    let timer: ReturnType<typeof setTimeout>;
-    const schedule = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (node !== scroller.current) return;
-        const next = uncoveredRange(node, count);
-        // Allow exactly one rebuild until the viewport is covered again.
-        // In particular, don't keep remounting during an initial scroll.
-        if (!next) {
-          recovering.current = false;
-          return;
+// A smaller scrollTop can also be a browser clamp or Virtuoso compensating
+// for collapsed content. Detach only for a navigation gesture or a top seek.
+export function watchTranscript(node: HTMLElement, list: ListHandle) {
+  let following = true;
+  let navigating = false;
+  let dragging = false;
+  let lastTop = node.scrollTop;
+  let anchor: Anchor | null = null;
+  let messages: ChatMessage[] = [];
+  let frame: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let repaired = false;
+
+  function atEnd() {
+    return node.scrollHeight - node.clientHeight - node.scrollTop < CHAT_END_THRESHOLD;
+  }
+
+  function checkCoverage() {
+    timer = undefined;
+    navigating = false;
+    if (!messages.length || !node.clientHeight) return;
+    // A late markdown/footer resize can move the end after the last reported
+    // virtual height. Check the actual physical boundary once after settling.
+    if (following && !atEnd() && !repaired) {
+      repaired = true;
+      list.scrollTo({ top: node.scrollHeight });
+      return;
+    }
+    const missing = uncoveredRange(node, messages.length);
+    if (!missing) {
+      repaired = false;
+      return;
+    }
+    if (repaired) return;
+    // Seek once through the existing list. Remounting would throw away all
+    // measurements as well as expansion state, and replay entrance animations.
+    repaired = true;
+    list.scrollToIndex(following ? { index: "LAST", align: "end" } : missing);
+  }
+
+  function scheduleCheck() {
+    // Token-by-token measurements must not postpone coverage checks forever.
+    if (timer === undefined) timer = setTimeout(checkCoverage, 100);
+  }
+
+  function onScroll() {
+    const top = node.scrollTop;
+    if (atEnd()) {
+      following = true;
+      anchor = null;
+    } else if (top < lastTop && (navigating || dragging)) {
+      following = false;
+    }
+    lastTop = top;
+    if (!following) anchor = readAnchor(node);
+    clearTimeout(timer);
+    timer = undefined;
+    scheduleCheck();
+  }
+
+  function onInput(event: Event) {
+    // Clicking an expandable tool or selecting text is not a scrollbar drag.
+    if (event.type === "pointerdown") {
+      if (event.target !== node) return;
+      dragging = true;
+    }
+    if (event instanceof KeyboardEvent && !["ArrowUp", "PageUp", "Home", " "].includes(event.key)) return;
+    if (event instanceof WheelEvent && (!event.deltaY || event.ctrlKey || event.metaKey)) return;
+    navigating = !(event instanceof WheelEvent) || event.deltaY < 0;
+    repaired = false;
+    clearTimeout(timer);
+    timer = undefined;
+    scheduleCheck();
+  }
+
+  function endDrag() {
+    dragging = false;
+  }
+
+  function align() {
+    frame = undefined;
+    if (!node.clientHeight || !messages.length) return;
+    // A wheel/drag can synchronously change the offset before the browser
+    // dispatches scroll. Never undo that input in a pending measurement frame.
+    if (node.scrollTop !== lastTop) onScroll();
+    if (following) {
+      // Observe the physical end, including the measured footer. Avoid
+      // scrollToIndex retries that can reclaim the viewport after user input.
+      if (!atEnd()) {
+        list.scrollTo({ top: node.scrollHeight });
+        lastTop = node.scrollTop;
+      }
+    } else if (anchor) {
+      const { id, inset } = anchor;
+      const row = Array.from(node.querySelectorAll<HTMLElement>("[data-chat-key]"))
+        .find((item) => item.dataset.chatKey === id);
+      if (row) {
+        const delta = row.getBoundingClientRect().top - node.getBoundingClientRect().top + inset;
+        if (Math.abs(delta) > 1) list.scrollBy({ top: delta });
+      }
+    }
+    scheduleCheck();
+  }
+
+  function measured() {
+    if (frame === undefined) frame = requestAnimationFrame(align);
+  }
+
+  const observer = new ResizeObserver(measured);
+  observer.observe(node);
+  for (const el of node.querySelectorAll("[data-chat-list], [data-chat-footer]")) observer.observe(el);
+  node.addEventListener("scroll", onScroll, { passive: true });
+  node.addEventListener("wheel", onInput, { passive: true });
+  node.addEventListener("touchmove", onInput, { passive: true });
+  node.addEventListener("pointerdown", onInput);
+  window.addEventListener("pointerup", endDrag);
+  window.addEventListener("pointercancel", endDrag);
+  window.addEventListener("blur", endDrag);
+  node.addEventListener("keydown", onInput);
+
+  function seek(end: boolean) {
+    following = end;
+    navigating = false;
+    dragging = false;
+    lastTop = node.scrollTop;
+    anchor = null;
+    repaired = false;
+    if (end) measured();
+    else list.scrollTo({ top: 0 });
+  }
+
+  return {
+    seek,
+    measured,
+    update(next: ChatMessage[], submitted: boolean) {
+      const previous = messages;
+      messages = next;
+      if (submitted || !previous.length) {
+        seek(true);
+        return;
+      }
+      // A cache/authority replacement may insert history above the viewport.
+      // Restore by logical identity, not by the previous array position.
+      if (!following && anchor && previous !== next && (previous.length !== next.length ||
+          previous[0] !== next[0])) {
+        const { id, inset } = anchor;
+        const at = previous.findIndex((message) => transcriptRowKey(message) === id);
+        if (at >= 0 && (!next[at] || transcriptRowKey(next[at]) !== id)) {
+          const index = next.findIndex((message) => transcriptRowKey(message) === id);
+          if (index >= 0) list.scrollToIndex({ index, align: "start", offset: inset });
+          else anchor = null;
         }
-        if (recovering.current) return;
-        recovering.current = true;
-        setRepair((prev) => ({
-          taskId, anchor: next, revision: (prev?.revision ?? 0) + 1,
-        }));
-      }, 100);
-    };
-    node.addEventListener("scroll", schedule, { passive: true });
-    const observer = new ResizeObserver(schedule);
-    observer.observe(node);
-    schedule();
-    return () => {
+      }
+      if (previous.length !== next.length) measured();
+    },
+    detach() {
+      if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
       observer.disconnect();
-      node.removeEventListener("scroll", schedule);
-    };
-  }, [scroller, key, count, taskId]);
+      node.removeEventListener("scroll", onScroll);
+      node.removeEventListener("wheel", onInput);
+      node.removeEventListener("touchmove", onInput);
+      node.removeEventListener("pointerdown", onInput);
+      window.removeEventListener("pointerup", endDrag);
+      window.removeEventListener("pointercancel", endDrag);
+      window.removeEventListener("blur", endDrag);
+      node.removeEventListener("keydown", onInput);
+    },
+  };
+}
 
-  return { key, anchor: active?.anchor };
+export function useTranscriptRange(
+  scroller: RefObject<HTMLElement | null>, list: RefObject<VirtuosoHandle | null>,
+  taskId: string, messages: ChatMessage[], submittedRevision: number,
+) {
+  const controller = useRef<ReturnType<typeof watchTranscript> | null>(null);
+  const revision = useRef(submittedRevision);
+  useEffect(() => {
+    const node = scroller.current;
+    const handle = list.current;
+    if (!node || !handle) return;
+    const active = watchTranscript(node, handle);
+    controller.current = active;
+    return () => {
+      active.detach();
+      controller.current = null;
+    };
+  }, [scroller, list, taskId]);
+  useEffect(() => {
+    controller.current?.update(messages, revision.current !== submittedRevision);
+    revision.current = submittedRevision;
+  }, [taskId, messages, submittedRevision]);
+
+  const seek = useCallback((end: boolean) => controller.current?.seek(end), []);
+  const measured = useCallback(() => controller.current?.measured(), []);
+  return { seek, measured };
 }

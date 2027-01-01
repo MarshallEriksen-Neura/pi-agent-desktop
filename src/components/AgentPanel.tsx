@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { Virtuoso, type VirtuosoHandle, type Components } from "react-virtuoso";
+import { Virtuoso, type VirtuosoHandle, type Components, type ListProps } from "react-virtuoso";
 import {
   Collapsible,
   CollapsibleTrigger,
@@ -12,7 +12,7 @@ import { Spinner } from "@appica/ui-react/spinner";
 import { AGENT_PANEL_WIDTH_DEFAULT, useUI } from "@/lib/store";
 import { useAppearance } from "@/lib/appearance";
 import { chatThumbHeight, useChatScroller } from "@/lib/use-chat-scroller";
-import { estimateMessageHeight, useTranscriptRange } from "@/lib/use-transcript-range";
+import { CHAT_END_THRESHOLD, estimateMessageHeight, useTranscriptRange } from "@/lib/use-transcript-range";
 import {
   effectiveBindings,
   isMacPlatform,
@@ -29,6 +29,8 @@ import { useFileInspector } from "@/lib/file-inspector";
 import { useRemoteConversations } from "@/lib/remote-conversations/store";
 import { useSubagents } from "@/lib/pi/subagents";
 import { useExtUi } from "@/lib/pi/ext-ui";
+import { useChatDisclosure } from "@/lib/pi/chat-disclosure";
+import { transcriptRowKey } from "@/lib/pi/session-transcript";
 import { useT } from "@/lib/i18n";
 import { useImageComposer } from "./ImageGenerationControls";
 import { composeLongTextPrompt, isLongText } from "@/lib/long-text";
@@ -74,10 +76,47 @@ import {
 const DESCEND_SPRING = { type: "spring" as const, stiffness: 300, damping: 30 };
 /** Same layout change with the motion removed, for reduced-motion users. */
 const DESCEND_INSTANT = { duration: 0 };
-// Virtuoso rounds each row to a pixel. Let the browser clamp the accumulated
-// rounding difference at the physical bottom when explicitly seeking the end.
-const BOTTOM_THRESHOLD = 48;
-const LAST_MESSAGE = { index: "LAST", align: "end", offset: BOTTOM_THRESHOLD } as const;
+type TranscriptContext = { waitingForFirstToken: boolean; busy: boolean; fontScale: number };
+
+function TranscriptFooter({ context }: { context: TranscriptContext }) {
+  const { waitingForFirstToken, busy, fontScale } = context;
+  const t = useT();
+  return (
+    <div data-chat-footer="" className="sd-measure" style={{ display: "flow-root", padding: "0 12px 6px", zoom: fontScale }}>
+      <AnimatePresence>
+        {waitingForFirstToken && (
+          <motion.div
+            initial={{ opacity: 0, y: -3 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0 }}
+            transition={{ type: "spring", stiffness: 420, damping: 32 }}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 7,
+              padding: "4px 2px",
+            }}
+          >
+            <PiSpark size={13} />
+            <ShimmerText style={{ fontSize: 12, lineHeight: 1.45 }}>
+              {t("agent.loading")}
+            </ShimmerText>
+          </motion.div>
+        )}
+      </AnimatePresence>
+      {/* the turn's closing line — what it changed, and a way in */}
+      <TurnChangesRow busy={busy} />
+    </div>
+  );
+}
+
+// Component types must stay stable when a streaming token updates the panel.
+const TRANSCRIPT_COMPONENTS = {
+  List: ({ context: _context, ...props }: ListProps & { context: TranscriptContext }) => (
+    <div {...props} data-chat-list="" />
+  ),
+  Footer: TranscriptFooter,
+} satisfies Components<ChatMessage, TranscriptContext>;
 
 /**
  * Right rail — the chat surface.
@@ -97,7 +136,7 @@ export function AgentPanel({ width }: { width?: number } = {}) {
 /** The local pi conversation stream. */
 function LocalAgentPanel({ width }: { width?: number }) {
   const { agentRunning, startDemo } = useUI();
-  const { messages, streaming, compacting, generatingImage, generateImage, send, steer, followUp, abort, queue, stopping, withdrawn, dismissWithdrawn } = useChat();
+  const { messages, submittedRevision, streaming, compacting, generatingImage, generateImage, send, steer, followUp, abort, queue, stopping, withdrawn, dismissWithdrawn } = useChat();
   /** how ⌘⏎ delivers a message typed while a turn is already running */
   const [delivery, setDelivery] = useState<DeliveryMode>("steer");
   const notice = useChat((s) => s.compactionNotice);
@@ -126,12 +165,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const [isAtTop, setIsAtTop] = useState(true);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
-  // Virtuoso measures rows and the viewport with getBoundingClientRect(), but
-  // scrollTop and spacer padding use layout pixels. Cancel the root zoom on
-  // the scroller and restore it inside the measured rows and footer. Otherwise
-  // a tall message can leave an entire viewport of phantom space below it.
+  // Keep viewport offsets and our row anchor measurements in the same units.
+  // Only the content inside each row and the footer inherit the text scale.
   const fontScale = useAppearance((s) => s.fontScale);
-  const { scroller, scrollerRef } = useChatScroller();
+  const { scroller, scrollerRef } = useChatScroller(virtuosoRef);
+  const disclosureState = useChatDisclosure(taskId);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // "Waiting for first token": streaming is on, but the AI hasn't produced any
@@ -154,13 +192,14 @@ function LocalAgentPanel({ width }: { width?: number }) {
      `message_start` and several of them render nothing (tool-result carriers,
      no-op start/end pairs) — each one still cost its own Virtuoso row and its
      own vertical margin, which is what put unexplained dead space between two
-     groups of tool rows. Dropping them here also keeps `animateIn` pointed at
-     the last *visible* message rather than an invisible one. */
+     groups of tool rows. */
   const visible = useMemo(() => messages.filter(hasRenderableContent), [messages]);
-  const range = useTranscriptRange(scroller, taskId, visible.length);
+  const range = useTranscriptRange(scroller, virtuosoRef, taskId, visible, submittedRevision);
+  // Virtuoso reads estimates only when seeding an empty size tree. A token
+  // changes row content, never the seed for an already measured list.
   const heightEstimates = useMemo(
     () => visible.map((message) => estimateMessageHeight(message, fontScale)),
-    [visible, fontScale],
+    [taskId, visible.length, fontScale],
   );
 
   /* Nothing to show and nothing on the way: the brand block takes the panel and
@@ -174,18 +213,6 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const reducedMotion = useReducedMotion();
   const descend = reducedMotion ? DESCEND_INSTANT : DESCEND_SPRING;
 
-  /* Sending pins the transcript to the bottom, whatever it was showing before.
-     `followOutput` can't cover this: it only follows a view that is *already* at
-     the bottom, and typing is exactly what takes the view off it — the composer
-     grows from 2 rows to 12 as the draft wraps, each row shrinking the scroller
-     above it while its scrollTop stays put, so a few lines of typing is enough to
-     push the last message under the fold. Submitting then appended the reply into
-     that gap and left it there.
-
-     Keyed on the last *user* message id, so every path that hands pi a prompt is
-     covered (composer, palette, zen mode, steer, follow-up) without each having to
-     remember to scroll — and a plain token arriving mid-reply doesn't re-pin a
-     reader who has deliberately scrolled away. */
   const lastUser = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === "user") return messages[i];
@@ -201,15 +228,6 @@ function LocalAgentPanel({ width }: { width?: number }) {
   const recoveryOpen = recoveryToggle?.taskId === taskId && recoveryToggle.userId === lastUserId
     ? recoveryToggle.open
     : !lastUser || lastUser.deliveryStatus === "withdrawn";
-
-  useEffect(() => {
-    if (lastUserId === null) return;
-    // Keep the target attached to the last message through remeasurement.
-    const frame = requestAnimationFrame(() => {
-      virtuosoRef.current?.scrollToIndex(LAST_MESSAGE);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [taskId, lastUserId]);
 
   /* an extension pushed text into the editor (set_editor_text) — pi treats this
      as replacing the draft, so mirror that and consume it so it applies once. */
@@ -424,13 +442,11 @@ function LocalAgentPanel({ width }: { width?: number }) {
   }, [busy, compacting, piStatus, plan, t]);
 
   const canScroll = !(isAtTop && isAtBottom);
-  const scrollToEdge = () => {
-    // Keep targeting the last row as newly measured messages move the bottom.
-    virtuosoRef.current?.scrollToIndex({
-      ...(isAtBottom ? { index: 0 } : LAST_MESSAGE),
-      behavior: reducedMotion ? "auto" : "smooth",
-    });
-  };
+  const scrollToEdge = () => range.seek(!isAtBottom);
+  const transcriptContext = useMemo(
+    () => ({ waitingForFirstToken, busy, fontScale }),
+    [waitingForFirstToken, busy, fontScale],
+  );
 
   return (
     <aside
@@ -524,99 +540,30 @@ function LocalAgentPanel({ width }: { width?: number }) {
           overflow: isEmpty ? "hidden" : undefined,
         }}
       >
-        <Virtuoso<ChatMessage>
-          key={range.key}
-          initialTopMostItemIndex={range.anchor}
+        <Virtuoso<ChatMessage, TranscriptContext>
+          key={taskId}
           ref={virtuosoRef}
           scrollerRef={scrollerRef}
           data={visible}
           atTopStateChange={setIsAtTop}
           atBottomStateChange={setIsAtBottom}
-          // Follow new content only while the view is already at the bottom —
-          // scrolling up to read history is never interrupted. `auto` (not
-          // `smooth`): a smooth scroll animates for ~1s, which tokens outpace, so
-          // the view falls behind its own target and drifts off the bottom. An
-          // instant jump per chunk is what actually reads as staying pinned.
-          //
-          // Deliberately not gated on `streaming` any more. Messages also land
-          // outside a run — a connection error, a queued follow-up's echo, a
-          // transcript restored on session switch — and those used to append below
-          // the fold with nothing to bring them into view.
-          followOutput={(atBottom) => (atBottom ? "auto" : false)}
-          // Virtuoso's stock 4px threshold is too tight for this transcript.
-          // MessageBubble spaces itself with margins that row measurement rounds
-          // off (see the flow-root note in itemContent), so the scroller can sit a
-          // few px short of its own end and report `atBottom: false` while it looks
-          // parked at the bottom — which silently disables the follow above for the
-          // rest of the session. 48px absorbs that drift and is still far under one
-          // message height, so a deliberate scroll up still detaches.
-          atBottomThreshold={BOTTOM_THRESHOLD}
+          atBottomThreshold={CHAT_END_THRESHOLD}
+          totalListHeightChanged={range.measured}
+          followOutput={false}
           // A tall first item must not set the estimate for the entire session.
           // Keep actual neighbors mounted even if one row spans several screens.
           heightEstimates={heightEstimates}
           increaseViewportBy={900}
           minOverscanItemCount={4}
-          computeItemKey={(_index, m) => m.id}
+          computeItemKey={(_index, m) => transcriptRowKey(m)}
           className="material chat-transcript"
           style={{
             height: "100%", zoom: 1 / fontScale,
             "--chat-thumb": `${chatThumbHeight(visible.length)}px`,
           } as React.CSSProperties}
-          components={
-            {
-              // Top of the scroll area (does NOT stick) — only the empty-state
-              // hint. Neither subagents nor tool activity get a surface here:
-              // every tool call is already a row inside the assistant message
-              // that made it (see ToolRow in MessageBubble), and subagents are
-              // followed and opened from those same rows. A strip up here used
-              // to mirror the very same `tool_execution_*` stream, so a running
-              // command was drawn twice — once at the top of the scroll area,
-              // once in place.
-              //
-              // Renders nothing once there is a transcript: an empty wrapper
-              // would still hand Virtuoso its padding as header height, leaving
-              // a dead band above the first message.
-              // The empty state is no longer a scroll-area header — it is the
-              // centered brand block below, which sits outside Virtuoso so the
-              // composer can rise to meet it.
-              Header: () => null,
-              // Bottom of the scroll area — one compact line while the turn has
-              // produced nothing visible yet, so it reads as the first row of the
-              // activity list rather than a loading panel.
-              Footer: () => (
-              <div className="sd-measure" style={{ display: "flow-root", padding: "0 12px 6px", zoom: fontScale }}>
-                <AnimatePresence>
-                  {waitingForFirstToken && (
-                    <motion.div
-                      initial={{ opacity: 0, y: -3 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0 }}
-                      transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 7,
-                        padding: "4px 2px",
-                      }}
-                    >
-                      <PiSpark size={13} />
-                      <ShimmerText style={{ fontSize: 12, lineHeight: 1.45 }}>
-                        {t("agent.loading")}
-                      </ShimmerText>
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-                {/* the turn's closing line — what it changed, and a way in */}
-                <TurnChangesRow busy={busy} />
-              </div>
-            ),
-            } satisfies Components<ChatMessage>
-          }
+          context={transcriptContext}
+          components={TRANSCRIPT_COMPONENTS}
           itemContent={(index, m) => (
-            // Only the latest message plays the entrance animation — historical
-            // messages use initial={false} so virtualized re-mounts on scroll
-            // don't replay the fade-in.
-            //
             // `flow-root` is load-bearing, not cosmetic. Virtuoso sizes each row with
             // getBoundingClientRect(), which never includes margins. MessageBubble
             // spaces itself with vertical margins and this wrapper has no vertical
@@ -624,11 +571,19 @@ function LocalAgentPanel({ width }: { width?: number }) {
             // straight out of the box Virtuoso measures. Every row then under-reports
             // by ~7px: the bottom spacer comes out short, scrollHeight grows as you
             // arrive, and the transcript can never reach its own end.
-            <div data-chat-row={index} className="sd-measure" style={{ display: "flow-root", padding: "0 12px", zoom: fontScale }}>
+            <div
+              data-chat-row={index}
+              data-chat-key={transcriptRowKey(m)}
+              className="sd-measure"
+              style={{ display: "flow-root", padding: "0 12px", zoom: fontScale }}
+            >
               <MessageBubble
-                key={m.id}
+                key={transcriptRowKey(m)}
                 m={m}
-                animateIn={index === visible.length - 1}
+                disclosureState={disclosureState}
+                // The newest reply also remounts on scroll. Fading it in
+                // from transparent would hide its contents for a frame.
+                animateIn={false}
                 // continues the previous assistant message's turn — see the
                 // margin note in AssistantMessage
                 tight={visible[index - 1]?.role === "assistant"}

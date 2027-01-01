@@ -130,6 +130,8 @@ export interface CompactionNotice {
 
 interface ChatStore {
   messages: ChatMessage[];
+  /** Explicit local submissions only. Replaying history or receiving an echo must not steal the viewport. */
+  submittedRevision: number;
   streaming: boolean;
   compacting?: CompactionReason;
   compactionNotice?: CompactionNotice;
@@ -600,6 +602,7 @@ export function createChatStore(taskId: string) {
       // Optimistic: the bubble and the queue chip appear immediately. pi confirms
       // via `queue_update`, but nothing in the spec promises it will send one.
       set((s) => ({
+        submittedRevision: s.submittedRevision + 1,
         messages: [
           ...s.messages,
           {
@@ -805,6 +808,7 @@ export function createChatStore(taskId: string) {
         finish({ isError: true, errorText: imageGenerationError("cancelled") });
       }, { once: true });
       set({
+        submittedRevision: state.submittedRevision + 1,
         generatingImage: true, streaming: true,
         messages: [...state.messages.slice(0, retryAt), user, assistant],
         activeRetries: dropLoadingRetries(state.activeRetries),
@@ -834,6 +838,7 @@ export function createChatStore(taskId: string) {
 
     return {
       messages: [],
+      submittedRevision: 0,
       generatingImage: false,
       generateImage: (request) => runImage(request),
       streaming: false,
@@ -1418,6 +1423,7 @@ export function createChatStore(taskId: string) {
         const piUsable = piStatus === "ready" || piStatus === "running";
         if (!piUsable) {
           set((s) => ({
+            submittedRevision: s.submittedRevision + 1,
             messages: [
               ...s.messages,
               {
@@ -1446,6 +1452,7 @@ export function createChatStore(taskId: string) {
 
         const userMessageId = nid();
         set((s) => ({
+          submittedRevision: s.submittedRevision + 1,
           messages: [
             ...s.messages,
             {
@@ -1494,12 +1501,13 @@ export function createChatStore(taskId: string) {
         const kept = s.messages.slice(0, at + 1);
         const piStatus = piStore().getState().status;
         if (piStatus !== "ready" && piStatus !== "running") {
-          set({ messages: kept, activeRetries: dropLoadingRetries(s.activeRetries) });
+          set({ submittedRevision: s.submittedRevision + 1, messages: kept, activeRetries: dropLoadingRetries(s.activeRetries) });
           set(appendAssistantError(t("agent.piUnavailable")));
           return;
         }
 
         set({
+          submittedRevision: s.submittedRevision + 1,
           messages: kept,
           streaming: true,
           activeRetries: dropLoadingRetries(s.activeRetries),

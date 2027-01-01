@@ -7,6 +7,7 @@ import {
 import { getChatStore, clearChatStores, type ChatMessage } from "../../src/lib/pi/chat";
 import { getPiStore, resetPiStoreForTests } from "../../src/lib/pi/store";
 import { setActiveTaskId } from "../../src/lib/pi/task-context";
+import { transcriptRowKey } from "../../src/lib/pi/session-transcript";
 import type { SessionRepositoryPort } from "../../src/lib/backend/ports";
 import type { PiProcessExit, PiProcessPort } from "../../src/lib/backend/ports/pi-process";
 import { readCurrentPiSessionPath } from "../../src/lib/orchestration/session-lifecycle";
@@ -138,6 +139,7 @@ test("switching away and back rebuilds the chat client and restores autosave", a
     await useSessions.getState().switchSession("first");
     const original = getChatStore("first");
     await original.getState().send("before switching");
+    const firstKey = transcriptRowKey(original.getState().messages[0]);
     original.setState({ streaming: false });
     await useSessions.getState().switchSession("second");
     assert.equal(processes[0].stopped, true, "idle process was reclaimed");
@@ -147,8 +149,11 @@ test("switching away and back rebuilds the chat client and restores autosave", a
     const replacement = getChatStore("first");
     assert.notEqual(replacement, original);
     assert.equal(replacement.getState().messages[0].text, "before switching");
+    assert.equal(replacement.getState().messages[0].id, "entry-0", "fork uses the native ID");
+    assert.equal(transcriptRowKey(replacement.getState().messages[0]), firstKey);
     assert.equal(getPiStore("first").getState().status, "ready");
     await replacement.getState().send("after returning");
+    assert.notEqual(transcriptRowKey(replacement.getState().messages.at(-1)!), firstKey);
     assert.equal(replacement.getState().messages.some((message) => message.isError), false);
     assert.equal(processes.at(-1)?.sent.filter((command) => command.type === "prompt").length, 1);
     await flushActiveSession();
@@ -192,6 +197,55 @@ test("switching away and back rebuilds the chat client and restores autosave", a
     configureSessionDependenciesForTests(null);
     resetBackendContainerForTests();
     useSessions.setState({ sessions: [], activeId: null });
+    setActiveTaskId("default");
+  }
+});
+
+test("late JSONL and RPC history cannot clear a streaming or just completed turn", async () => {
+  const previous = useSessions.getState();
+  const sessions: ChatSessionMeta[] = ["late-file", "late-rpc"].map((id) => ({
+    id, name: id, sessionPath: id + ".jsonl", preview: "", projectRoot: "D:/project",
+    executionBinding: { kind: "local", targetId: "local" }, createdAt: 1, updatedAt: 1,
+  }));
+  const entry = { type: "message", id: "stale", parentId: null, message: { role: "user", content: "stale" } };
+  const answer: ChatMessage = { id: "msg-1", role: "assistant", text: "fresh", tools: [], thinking: "", streaming: false };
+  const repository = {
+    list: async () => sessions, delete: async () => {}, load: async () => [], save: async () => {},
+    readNativeTranscript: async (_scope, path) => {
+      if (path !== "late-file.jsonl") return null;
+      getChatStore("late-file").setState({ streaming: true, messages: [{ ...answer, streaming: true }] });
+      return [JSON.stringify({ type: "session", version: 3 }), JSON.stringify(entry)].join("\n");
+    },
+  } satisfies Partial<SessionRepositoryPort> as unknown as SessionRepositoryPort;
+  configureSessionDependenciesForTests({ repository, desktopFeatures: true, projectRoot: () => "D:/project" });
+  configureBrowserBackend({
+    createPiProcess: (taskId = "default") => new class extends StateProcess {
+      override async send(command: PiCommand) {
+        if (command.type === "get_entries") {
+          getChatStore(taskId).setState({ streaming: false, messages: [answer] });
+          this.transcript = { entries: [entry], leafId: entry.id };
+        }
+        await super.send(command);
+      }
+    }({ sessionFile: taskId + ".jsonl" }, taskId),
+  } satisfies Partial<BackendPorts> as unknown as BackendPorts);
+  useSessions.setState({ sessions, activeId: null, projectRoot: "D:/project" });
+  try {
+    await useSessions.getState().switchSession("late-file");
+    assert.equal(getChatStore("late-file").getState().streaming, true);
+    assert.equal(getChatStore("late-file").getState().messages[0].text, "fresh");
+    getChatStore("late-file").setState({ streaming: false });
+    await useSessions.getState().switchSession("late-rpc");
+    assert.equal(getChatStore("late-rpc").getState().messages[0].text, "fresh");
+  } finally {
+    useSessions.setState({ activeId: null });
+    for (const { id } of sessions) await useSessions.getState().deleteSession(id);
+    resetPiStoreForTests();
+    clearChatStores();
+    resetPiClientForTests();
+    configureSessionDependenciesForTests(null);
+    resetBackendContainerForTests();
+    useSessions.setState(previous);
     setActiveTaskId("default");
   }
 });

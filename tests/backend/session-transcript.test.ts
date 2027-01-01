@@ -3,10 +3,48 @@ import test from "node:test";
 import {
   activeSessionBranch,
   nativeSnapshotFromJsonl,
+  preserveTranscriptRowKeys,
   SessionTranscriptError,
   sessionEntriesToChatMessages,
+  transcriptRowKey,
   type PiEntriesSnapshot,
 } from "../../src/lib/pi/session-transcript";
+import type { ChatMessage } from "../../src/lib/pi/chat";
+
+test("native hydration preserves provisional UI keys without replacing Pi entry IDs", () => {
+  const native = sessionEntriesToChatMessages({ leafId: "u2", entries: [
+    entry("u1", null, { role: "user", content: "continue" }),
+    entry("a1", "u1", { role: "assistant", content: [{ type: "toolCall", id: "tool", name: "read" }] }),
+    entry("u2", "a1", { role: "user", content: "continue" }),
+  ] });
+  const cached = native.map((message, i) => ({ ...message, id: `msg-${i + 1}` }));
+  cached[1].tools = [{ ...cached[1].tools[0], status: "error" }];
+  const restored = preserveTranscriptRowKeys(native, cached);
+  assert.deepEqual(restored.map((m) => m.id), ["u1", "a1", "u2"]);
+  assert.deepEqual(restored.map(transcriptRowKey), ["msg-1", "msg-2", "msg-3"]);
+  assert.equal(restored[1].tools[0].status, "running");
+  assert.equal(JSON.stringify(restored), JSON.stringify(native), "UI aliases are not persisted");
+  const rpc = preserveTranscriptRowKeys(native, restored.map((m) => ({ ...m })));
+  assert.deepEqual(rpc.map(transcriptRowKey), restored.map(transcriptRowKey));
+});
+
+test("a different branch, changed attachment or tool, and reserved native IDs cannot steal UI keys", () => {
+  const user: ChatMessage = { id: "u", role: "user", text: "again", tools: [], thinking: "", streaming: false };
+  const assistant: ChatMessage = {
+    ...user, id: "a", role: "assistant", text: "", tools: [{ id: "read", name: "read", status: "done" }],
+  };
+  const cached = [{ ...user, id: "msg-1" }, { ...assistant, id: "msg-2" }];
+  for (const changed of [
+    { ...user, text: "different" }, { ...user, images: ["new-attachment"] },
+  ]) {
+    assert.deepEqual(preserveTranscriptRowKeys([changed, assistant], cached).map(transcriptRowKey), ["u", "a"]);
+  }
+  const changedTool = { ...assistant, tools: [{ ...assistant.tools[0], id: "other" }] };
+  assert.deepEqual(preserveTranscriptRowKeys([user, changedTool], cached).map(transcriptRowKey), ["msg-1", "a"]);
+  assert.equal(transcriptRowKey(preserveTranscriptRowKeys([user], [{ ...user, id: "other-native" }])[0]), "u");
+  const collision = preserveTranscriptRowKeys([user, { ...assistant, id: "msg-1" }], cached);
+  assert.deepEqual(collision.map(transcriptRowKey), ["u", "msg-1"]);
+});
 
 function entry(
   id: string,

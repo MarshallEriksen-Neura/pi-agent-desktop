@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { Collapsible, CollapsibleTrigger, CollapsibleContent } from "@appica/ui-react/collapsible";
 import { Spinner } from "@appica/ui-react/spinner";
@@ -49,6 +49,8 @@ import { ImageLightbox } from "./ImageLightbox";
 import { ToolOutput } from "./ToolOutput";
 import { LongTextModal } from "./LongTextModal";
 import { useChat, type ChatMessage } from "@/lib/pi/chat";
+import type { ChatDisclosure } from "@/lib/pi/chat-disclosure";
+import { transcriptRowKey } from "@/lib/pi/session-transcript";
 import {
   Reasoning,
   ReasoningContent,
@@ -67,6 +69,7 @@ const StreamdownRenderer = dynamic(
 
 interface MessageBubbleProps {
   m: ChatMessage;
+  disclosureState?: ChatDisclosure;
   /** Play the entrance animation. Set false for historical messages so
    *  virtualized re-mounts don't replay the entrance on scroll. */
   animateIn?: boolean;
@@ -131,7 +134,11 @@ export function hasRenderableContent(m: ChatMessage): boolean {
   );
 }
 
-export function MessageBubble({ m, animateIn = true, tight = false }: MessageBubbleProps) {
+// Streaming updates replace the active message only. Leave the other measured
+// bubbles alone, including their Markdown trees and open tool cards.
+export const MessageBubble = memo(function MessageBubble({
+  m, animateIn = true, tight = false, disclosureState,
+}: MessageBubbleProps) {
   const t = useT();
   const [previewSrc, setPreviewSrc] = useState<string | null>(null);
   const [longTextOpen, setLongTextOpen] = useState(false);
@@ -214,7 +221,13 @@ export function MessageBubble({ m, animateIn = true, tight = false }: MessageBub
           </div>
         )}
         {hasText(m) && (
-          <>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 4, width: "100%" }}>
+            <BubbleCopyButton
+              text={m.text}
+              visible={showCopy}
+              onEnter={keepCopy}
+              onLeave={hideCopySoon}
+            />
             {userLongText ? (
               <button
                 type="button"
@@ -315,14 +328,7 @@ export function MessageBubble({ m, animateIn = true, tight = false }: MessageBub
                 {m.text}
               </div>
             )}
-            <BubbleCopyButton
-              text={m.text}
-              visible={showCopy}
-              align="end"
-              onEnter={keepCopy}
-              onLeave={hideCopySoon}
-            />
-          </>
+          </div>
         )}
         </motion.div>
         <ImageLightbox src={previewSrc} onClose={() => setPreviewSrc(null)} />
@@ -337,9 +343,9 @@ export function MessageBubble({ m, animateIn = true, tight = false }: MessageBub
   }
 
   return (
-    <AssistantMessage m={m} animateIn={animateIn} tight={tight} />
+    <AssistantMessage m={m} animateIn={animateIn} tight={tight} disclosureState={disclosureState} />
   );
-}
+});
 
 /** Hover-reveal state with a grace window so the pointer can cross the small
  *  gap between the bubble and its floating copy button without it vanishing. */
@@ -363,17 +369,16 @@ function useHoverReveal(): [boolean, () => void, () => void, () => void] {
   return [visible, show, scheduleHide, keep];
 }
 
-/** Floating copy pill that fades in below a bubble on hover. */
+/** Keep the hover action within the measured row. Even an opacity-zero
+ * absolute button below the last message extends the browser's scrollHeight. */
 function BubbleCopyButton({
   text,
   visible,
-  align,
   onEnter,
   onLeave,
 }: {
   text: string;
   visible: boolean;
-  align: "start" | "end";
   onEnter: () => void;
   onLeave: () => void;
 }) {
@@ -394,6 +399,7 @@ function BubbleCopyButton({
       animate={{ opacity: visible ? 1 : 0, y: visible ? 0 : -2 }}
       transition={{ duration: 0.12 }}
       aria-label={t("message.copy")}
+      title={t(copied ? "message.copied" : "message.copy")}
       onMouseEnter={(e) => {
         onEnter();
         (e.currentTarget as HTMLButtonElement).style.background = "var(--bg-sunken)";
@@ -403,15 +409,12 @@ function BubbleCopyButton({
         (e.currentTarget as HTMLButtonElement).style.background = "var(--bg-base)";
       }}
       style={{
-        position: "absolute",
-        top: "100%",
-        marginTop: 3,
-        ...(align === "end" ? { right: 0 } : { left: 0 }),
-        zIndex: 3,
+        flexShrink: 0,
+        width: 24,
+        height: 24,
         display: "inline-flex",
         alignItems: "center",
-        gap: 5,
-        padding: "3px 8px",
+        justifyContent: "center",
         borderRadius: 6,
         border: "1px solid var(--separator)",
         background: "var(--bg-base)",
@@ -424,7 +427,6 @@ function BubbleCopyButton({
       }}
     >
       {copied ? <Check size={12} /> : <Copy size={12} />}
-      {t(copied ? "message.copied" : "message.copy")}
     </motion.button>
   );
 }
@@ -433,10 +435,12 @@ function AssistantMessage({
   m,
   animateIn,
   tight,
+  disclosureState,
 }: {
   m: ChatMessage;
   animateIn: boolean;
   tight: boolean;
+  disclosureState?: ChatDisclosure;
 }) {
   const t = useT();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -478,7 +482,12 @@ function AssistantMessage({
       }}
       onMouseLeave={hideCopySoon}
     >
-      {m.thinking && <ThinkingBlock text={m.thinking} done={!m.streaming} />}
+      {m.thinking && <ThinkingBlock
+        text={m.thinking}
+        done={!m.streaming}
+        rowKey={transcriptRowKey(m)}
+        disclosureState={disclosureState}
+      />}
 
       {m.isError && <ErrorNotice m={m} />}
 
@@ -495,6 +504,8 @@ function AssistantMessage({
             {!m.imageGeneration && (
               <ToolRow
                 tool={row.tool}
+                rowKey={transcriptRowKey(m)}
+                disclosureState={disclosureState}
                 // Only animate the freshly-started row, never a virtualized re-mount.
                 animateIn={animateIn && i === rows.length - 1}
               />
@@ -514,8 +525,18 @@ function AssistantMessage({
             <StreamdownRenderer text={m.text} animating={m.streaming} />
           </div>
 
-          {!m.streaming && hasText(m) && (
-            <div style={{ position: "relative", flexShrink: 0 }}>
+          {/* Reserve the same action column while streaming so finishing the
+              reply cannot rewrap all its paragraphs in a narrower column. */}
+          {m.streaming ? (
+            <div aria-hidden style={{ flex: "0 0 48px" }} />
+          ) : (
+            <div style={{ position: "sticky", top: 0, display: "flex", flex: "0 0 48px" }}>
+              <BubbleCopyButton
+                text={m.text}
+                visible={showCopy}
+                onEnter={keepCopy}
+                onLeave={hideCopySoon}
+              />
               <motion.button
                 onClick={() => setMenuOpen(!menuOpen)}
                 whileTap={{ scale: 0.88 }}
@@ -622,16 +643,6 @@ function AssistantMessage({
             </div>
           )}
         </div>
-      )}
-
-      {!m.streaming && hasText(m) && (
-        <BubbleCopyButton
-          text={m.text}
-          visible={showCopy}
-          align="start"
-          onEnter={keepCopy}
-          onLeave={hideCopySoon}
-        />
       )}
     </motion.div>
   );
@@ -746,7 +757,9 @@ function LegacyToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boo
  * rows remain inside the content area so file, diff, and subagent interactions
  * keep working and can be restored as the default without losing code.
  */
-function ToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }) {
+function ToolRow({ tool, animateIn, disclosureState, rowKey }: {
+  tool: ChatToolCall; animateIn: boolean; disclosureState?: ChatDisclosure; rowKey: string;
+}) {
   const t = useT();
   if (!USE_AI_ELEMENTS_CHAT_PARTS) {
     return <LegacyToolRow tool={tool} animateIn={animateIn} />;
@@ -755,9 +768,15 @@ function ToolRow({ tool, animateIn }: { tool: ChatToolCall; animateIn: boolean }
   const specialized = isSubagentTool(tool.name) || EDIT_TOOL.test(tool.name) || kind === "read";
   const command = kind === "bash" ? argCommand(tool.args) : undefined;
   const detail = specialized ? undefined : toolDetail(tool.args);
+  const disclosureKey = JSON.stringify([rowKey, tool.id]);
   return (
     <ElementsTool
       tool={tool}
+      defaultOpen={disclosureState?.tools.has(disclosureKey)}
+      onOpenChange={(open) => {
+        if (open) disclosureState?.tools.add(disclosureKey);
+        else disclosureState?.tools.delete(disclosureKey);
+      }}
       trailing={command && (
         <code className="ai-elements-command-preview">{shellPrompt(tool.name)} {command}</code>
       )}
@@ -1165,12 +1184,26 @@ function LegacyThinkingBlock({ text, done }: { text: string; done: boolean }) {
 }
 
 /** AI Elements-style reasoning shell. Legacy ThinkingBlock remains above. */
-function ThinkingBlock({ text, done }: { text: string; done: boolean }) {
+function ThinkingBlock({ text, done, rowKey, disclosureState }: {
+  text: string; done: boolean; rowKey: string; disclosureState?: ChatDisclosure;
+}) {
+  // A live thought auto-collapses on completion. Remember that outcome even
+  // if it finishes while the user is reading a different part of the list.
+  const saved = disclosureState?.thoughts.get(rowKey);
+  useEffect(() => {
+    if (!done && !disclosureState?.thoughts.has(rowKey)) {
+      disclosureState?.thoughts.set(rowKey, { open: true, streaming: true });
+    }
+  }, [disclosureState, rowKey, done]);
   if (!USE_AI_ELEMENTS_CHAT_PARTS) {
     return <LegacyThinkingBlock text={text} done={done} />;
   }
   return (
-    <Reasoning isStreaming={!done} defaultOpen>
+    <Reasoning
+      isStreaming={!done}
+      defaultOpen={saved?.streaming && done ? false : saved?.open ?? true}
+      onOpenChange={(open) => disclosureState?.thoughts.set(rowKey, { open, streaming: !done })}
+    >
       <ReasoningTrigger />
       <ReasoningContent>{text}</ReasoningContent>
     </Reasoning>
